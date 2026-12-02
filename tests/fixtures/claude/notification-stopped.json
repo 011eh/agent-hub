@@ -1,0 +1,10 @@
+{
+  "type": "user",
+  "uuid": "notification-stopped",
+  "sessionId": "session-example",
+  "timestamp": "2026-11-01T00:00:02.000Z",
+  "message": {
+    "role": "user",
+    "content": "<task-notification>\n<task-id>shell-example</task-id>\n<tool-use-id>call-background-shell</tool-use-id>\n<status>stopped</status>\n<summary>Task stopped</summary>\n<note><content></note>\n</task-notification>"
+  }
+}

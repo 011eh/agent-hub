@@ -1,0 +1,10 @@
+{
+  "type": "user",
+  "uuid": "notification-failed",
+  "sessionId": "session-example",
+  "timestamp": "2026-11-01T00:00:02.000Z",
+  "message": {
+    "role": "user",
+    "content": "<task-notification>\n<task-id>shell-example</task-id>\n<tool-use-id>call-background-shell</tool-use-id>\n<output-file><tmp>/tasks/shell-example.output</output-file>\n<status>failed</status>\n<summary>Task failed</summary>\n</task-notification>"
+  }
+}

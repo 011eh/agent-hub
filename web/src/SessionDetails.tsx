@@ -1,0 +1,136 @@
+import { dateLocale } from "./strings";
+import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import type { AccountLimits, MachineMeta, SessionMeta, TokenUsage } from "./model";
+import { api, useCatalog } from "./data";
+import { machineDisplayName } from "./MachineBadge";
+import { CopyButton } from "./components";
+import { Icon } from "./icons";
+import { detailText as s, text } from "./strings";
+import { contextText } from "./strings";
+import { ContextBreakdown } from "./ContextBreakdown";
+import { formatTokens } from "./utils";
+
+export function formatDuration(value: number) {
+  const minutes = Math.floor(value / 60000);
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  if (minutes) return `${minutes}m ${Math.floor(value / 1000) % 60}s`;
+  return `${Math.floor(value / 1000)}s`;
+}
+const exactTime = (value: string) => new Date(value).toLocaleString(dateLocale, { hour12: false });
+
+function useLimits(active: boolean) {
+  const [limits, setLimits] = useState<AccountLimits[]>();
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (!active) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let controller: AbortController;
+    const refresh = async () => {
+      if (disposed || document.hidden) return;
+      controller = new AbortController();
+      try {
+        const value = await api<AccountLimits[]>("/api/limits", controller.signal);
+        if (!disposed) { setLimits(value); setError(""); }
+      } catch (reason) {
+        if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : s.limitsError);
+      } finally { if (!disposed) timer = setTimeout(() => void refresh(), 5000); }
+    };
+    const visible = () => { clearTimeout(timer); controller?.abort(); if (!document.hidden) void refresh(); };
+    document.addEventListener("visibilitychange", visible);
+    void refresh();
+    return () => { disposed = true; clearTimeout(timer); controller?.abort(); document.removeEventListener("visibilitychange", visible); };
+  }, [active, retry]);
+  return { limits, error, retry: () => setRetry(value => value + 1) };
+}
+
+export function QuotaBars({ limits }: { limits: AccountLimits }) {
+  const windows = [limits.primary, limits.secondary].filter(value => value && value.windowMinutes > 0 && Number.isFinite(value.usedPercent));
+  if (!windows.length) return null;
+  return <div className="quota-bars">{windows.map((window, index) => {
+    const remaining = Math.max(0, Math.min(100, 100 - window!.usedPercent));
+    const label = window!.windowMinutes === 10080 ? s.sevenDay : window!.windowMinutes === 300 ? s.fiveHour : `${formatDuration(window!.windowMinutes * 60000)}`;
+    return <div className="quota-window" key={index}>
+      <div className="quota-caption"><span>{label}</span><span>{s.remaining} <strong>{+remaining.toFixed(1)}%</strong></span></div>
+      <div className="quota-track" role="meter" aria-label={`${label} ${s.remaining}`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={remaining}><span style={{ transform: `scaleX(${remaining / 100})` }} /></div>
+      {window!.resetsAt ? <time dateTime={window!.resetsAt} title={exactTime(window!.resetsAt)}>{new Date(window!.resetsAt).toLocaleTimeString(dateLocale, { hour: "2-digit", minute: "2-digit", hour12: false })} {s.reset}</time> : null}
+    </div>;
+  })}</div>;
+}
+
+export function AccountQuotas({ machine, kind, machines, active = true }: { machine?: string; kind?: string; machines?: MachineMeta[]; active?: boolean }) {
+  const { limits, error, retry } = useLimits(active);
+  const reported = limits?.filter(value => (!machine || value.machine === machine) && (!kind || value.kind === kind) && (value.primary || value.secondary));
+  if (!error && limits && !reported?.length && machine) return null;
+  return <section className={`account-quotas ${machine ? "" : "system-section"}`} aria-label={s.quota}>
+    <h2>{s.quota}</h2>
+    {error ? <div className="inline-error" role="status"><span title={error}>{s.limitsError}</span><button className="text-button" onClick={retry}>{text.retry}</button></div> : null}
+    {!limits && !error ? <div className="quota-skeleton" role="status" aria-label={text.loading} /> : null}
+    {reported?.map(value => {
+      const peer = machines?.find(item => item.name === value.machine);
+      return <div className="account-quota" key={`${value.machine}:${value.kind}`}>
+        {!machine ? <div className="quota-account-heading"><strong title={value.machine}>{peer?.label || value.machine}</strong><span>{value.kind}{peer && !peer.online ? ` · ${text.offline} · ${text.stale}` : ""}</span></div> : null}
+        <QuotaBars limits={value} />
+        <span className="quota-updated" title={exactTime(value.updatedAt)}>{s.updated} {new Date(value.updatedAt).toLocaleTimeString(dateLocale, { hour: "2-digit", minute: "2-digit", hour12: false })}</span>
+      </div>;
+    })}
+    {limits && !reported?.length && !machine ? <p className="system-empty">{s.noLimits}</p> : null}
+  </section>;
+}
+
+function Row({ label, children, title, copy }: { label: string; children?: ReactNode; title?: string; copy?: string }) {
+  if (children === undefined || children === null || children === "") return null;
+  return <div className="detail-row"><dt>{label}</dt><dd title={title ?? (typeof children === "string" ? children : undefined)}><span>{children}</span>{copy ? <CopyButton value={copy} /> : null}</dd></div>;
+}
+
+function Tokens({ usage }: { usage: TokenUsage }) {
+  return <dl className="detail-token-grid">{(["input", "output", "cachedInput", "cacheWriteInput", "reasoningOutput", "total"] as const).map(key => usage[key] === undefined ? null : <div key={key}><dt>{s[key]}</dt><dd title={usage[key]!.toLocaleString("en-US")}>{formatTokens(usage[key]!)}</dd></div>)}</dl>;
+}
+
+export function SessionDetailsPanel({ session, focusContext, onClose }: { session: SessionMeta; focusContext: boolean; onClose: () => void }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  const contextHeading = useRef<HTMLHeadingElement>(null);
+  const details = session.details;
+  const context = session.context;
+  const machineName = machineDisplayName(useCatalog().machines.find(machine => machine.name === session.machine), session.machine);
+  useEffect(() => { (focusContext ? contextHeading.current : heading.current)?.focus(); }, [focusContext]);
+  if (focusContext) return <div className="session-details-panel context-popover" id="session-details" role="dialog" aria-labelledby="context-breakdown-heading">
+    <div className="details-heading"><h2 id="context-breakdown-heading" ref={contextHeading} tabIndex={-1}>{contextText.heading}</h2><button className="header-icon-button" onClick={onClose} aria-label={contextText.close} title={contextText.close}><Icon name="x" size={15} /></button></div>
+    <div className="details-scroll"><ContextBreakdown context={context} stale={session.stale} /></div>
+  </div>;
+  const model = [details?.model?.displayName, details?.model?.id].filter((value, index, values) => value && values.indexOf(value) === index).join(" · ");
+  const provider = details?.provider;
+  const providerLabel = provider?.host ? [provider.id, provider.host].filter(Boolean).join(" · ") : provider?.id === "anthropic" ? s.anthropic : provider?.id;
+  return <div className="session-details-panel" id="session-details" role="dialog" aria-labelledby="session-details-heading">
+    <div className="details-heading"><div><h2 id="session-details-heading" tabIndex={-1} ref={heading}>{s.heading}</h2><span>{session.kind} · {machineName}</span></div><button className="header-icon-button" onClick={onClose} aria-label={s.close} title={s.close}><Icon name="x" size={15} /></button></div>
+    <div className="details-scroll">
+      <dl className="detail-rows">
+        <Row label={s.model}>{model}</Row>
+        <Row label={s.provider}>{providerLabel}</Row>
+        <Row label={s.version}>{details?.clientVersion}</Row>
+        <Row label={s.effort}>{details?.effort}</Row>
+        <Row label={s.style}>{details?.outputStyle}</Row>
+        <Row label={s.approval}>{details?.approvalPolicy}</Row>
+        <Row label={s.sandbox}>{details?.sandbox}</Row>
+        <Row label={s.originator}>{details?.originator}</Row>
+        <Row label={s.source}>{details?.source}</Row>
+        <Row label={session.kind === "codex" ? s.turnDuration : s.duration}>{details?.durationMs === undefined ? undefined : formatDuration(details.durationMs)}</Row>
+        <Row label={s.apiDuration}>{details?.apiDurationMs === undefined ? undefined : formatDuration(details.apiDurationMs)}</Row>
+        <Row label={provider?.host ? s.estimatedCost : s.cost} title={provider?.host ? s.costHint : undefined}>{details?.costUsd === undefined ? undefined : `$${details.costUsd.toFixed(2)}`}</Row>
+        {details?.linesAdded !== undefined || details?.linesRemoved !== undefined ? <Row label={s.lines}><span className="detail-line-counts">{details.linesAdded !== undefined ? <span className="lines-added">+{details.linesAdded.toLocaleString(dateLocale)}</span> : null}{details.linesRemoved !== undefined ? <span className="lines-removed">−{details.linesRemoved.toLocaleString(dateLocale)}</span> : null}</span></Row> : null}
+      </dl>
+      {details?.tokens ? <section className="detail-section"><h3>{s.tokens}</h3><Tokens usage={details.tokens} /></section> : null}
+      {details?.lastRequestTokens ? <details className="last-request detail-section"><summary>{s.lastRequest}<Icon name="chevronRight" /></summary><Tokens usage={details.lastRequestTokens} /></details> : null}
+      {context || details?.contextWindow ? <section className="detail-section context-details"><h3>{s.context}</h3><ContextBreakdown context={context} stale={session.stale} /></section> : null}
+      <AccountQuotas machine={session.machine} kind={session.kind} />
+      <section className="detail-section detail-session-meta"><dl className="detail-rows">
+        <Row label={s.directory} copy={session.cwd}>{session.cwd}</Row>
+        <Row label={s.sessionId} copy={session.nativeId}>{session.nativeId}</Row>
+        <Row label={s.started}>{session.startedAt ? exactTime(session.startedAt) : undefined}</Row>
+        <Row label={s.updated}>{details?.updatedAt ? exactTime(details.updatedAt) : undefined}</Row>
+      </dl></section>
+    </div>
+  </div>;
+}

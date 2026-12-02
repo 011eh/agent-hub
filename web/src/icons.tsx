@@ -1,0 +1,88 @@
+// Inline stroke icons (24px grid, Lucide-compatible paths) so the UI does not
+// depend on font glyph coverage or an icon package.
+import type { SVGProps } from "react";
+
+const paths = {
+  search: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm10 2-4.35-4.35",
+  check: "M20 6 9 17l-5-5",
+  x: "M18 6 6 18M6 6l12 12",
+  stop: "M6 6h12v12H6z",
+  power: "M12 2v10M5.64 5.64a9 9 0 1 0 12.72 0",
+  chevronRight: "m9 18 6-6-6-6",
+  chevronDown: "m6 9 6 6 6-6",
+  copy: "M8 8h12v12H8zM16 8V4H4v12h4",
+  terminal: "m4 17 6-6-6-6m8 14h8",
+  wrench:
+    "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z",
+  lightbulb:
+    "M9 18h6m-5 4h4M12 2a7 7 0 0 0-4 12.74V16h8v-1.26A7 7 0 0 0 12 2Z",
+  layers: "m12 2 10 5-10 5L2 7l10-5Zm-10 10 10 5 10-5M2 17l10 5 10-5",
+  sun: "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0-14v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41",
+  moon: "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z",
+  monitor: "M3 4h18v12H3zM8 20h8m-4-4v4",
+  arrowDown: "M12 5v14m7-7-7 7-7-7",
+  arrowUp: "M12 19V5m-7 7 7-7 7 7",
+  squarePen: "M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M16 3l5 5M9 15l1-5L19 1l5 5-9 9-6 1Z",
+  plus: "M12 5v14M5 12h14",
+  folder: "M3 5h6l2 3h10v12H3z",
+  shield: "M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7z",
+  arrowLeft: "M19 12H5m7 7-7-7 7-7",
+  user: "M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z",
+  sparkles:
+    "M9.94 14.06 12 21l2.06-6.94L21 12l-6.94-2.06L12 3 9.94 9.94 3 12l6.94 2.06Z",
+  alertCircle: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Zm0-14v4m0 4h.01",
+  alert: "M12 9v4m0 4h.01M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z",
+  list: "M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01",
+  server: "M3 3h18v8H3zM3 13h18v8H3zM7 7h.01M7 17h.01",
+  desktop: "M3 4h18v12H3zM8 20h8m-4-4v4",
+  laptop: "M5 5h14v10H5zM3 19h18",
+  cloud: "M6 18h12a4 4 0 0 0 .4-7.98A6 6 0 0 0 6.1 8.3 4.5 4.5 0 0 0 6 18Z",
+  file: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Zm0 0v6h6",
+  refresh: "M21 12a9 9 0 1 1-3-6.7L21 8m0-5v5h-5",
+  hub: "M12 5.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9",
+  more: "M5 12h.01M12 12h.01M19 12h.01",
+} as const;
+
+export type IconName = keyof typeof paths;
+
+export function Icon({
+  name,
+  size = 14,
+  className,
+  ...rest
+}: { name: IconName; size?: number } & SVGProps<SVGSVGElement>) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      className={`icon ${className ?? ""}`}
+      {...rest}
+    >
+      <path d={paths[name]} />
+    </svg>
+  );
+}
+
+export function Spinner({ size = 14 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className="icon spinner"
+    >
+      <circle cx="12" cy="12" r="9" stroke="currentColor" strokeOpacity=".2" strokeWidth="2.5" />
+      <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+    </svg>
+  );
+}

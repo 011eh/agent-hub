@@ -1,0 +1,10 @@
+{
+  "type": "user",
+  "uuid": "notification-completed",
+  "sessionId": "session-example",
+  "timestamp": "2026-11-01T00:00:02.000Z",
+  "message": {
+    "role": "user",
+    "content": "<task-notification>\n<task-id>shell-example</task-id>\n<tool-use-id>call-background-shell</tool-use-id>\n<output-file><tmp>/tasks/shell-example.output</output-file>\n<status>completed</status>\n<summary>Task completed</summary>\n</task-notification>"
+  }
+}

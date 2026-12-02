@@ -1,0 +1,7 @@
+{"timestamp":"2026-11-26T06:00:00.000Z","type":"session_meta","payload":{"id":"user-formats","cwd":"D:/work/project"}}
+{"timestamp":"2026-11-26T06:01:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Inspect the startup index"}]}}
+{"timestamp":"2026-11-26T06:02:00.000Z","type":"event_msg","payload":{"type":"user_message","message":"Check legacy user messages","turn_id":"legacy"}}
+{"timestamp":"2026-11-26T06:03:00.000Z","type":"event_msg","payload":{"type":"user_message","message":[{"type":"input_text","text":"Check structured legacy input"}],"turn_id":"structured"}}
+{"timestamp":"2026-11-26T06:04:00.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"normalized","content":[{"type":"text","text":"Check normalized user items"}]},"turn_id":"normalized-turn"}}
+{"timestamp":"2026-11-26T06:05:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>Injected context</environment_context>"}]}}
+{"timestamp":"2026-11-26T06:06:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"/model gpt-5"}]}}

@@ -1,0 +1,291 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+import { getEventListeners } from "node:events";
+import { hostname } from "node:os";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { fixture, meta, message } from "./helpers.ts";
+import { HubTools, truncate, MAX_TEXT } from "../src/mcp/tools.ts";
+import { HubAggregator } from "../src/core/aggregator.ts";
+import { HubStore } from "../src/core/store.ts";
+import { HubHttpServer } from "../src/http/server.ts";
+import { FakeSource } from "../src/sources/fake/index.ts";
+import { config } from "./helpers.ts";
+
+async function connect(t: TestContext, url: string) {
+  const client = new Client({ name: "hub-http-test", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL("/mcp", url));
+  t.after(() => client.close());
+  await client.connect(transport);
+  assert.equal(transport.sessionId, undefined);
+  return client;
+}
+
+async function call(client: Client, name: string, args: Record<string, unknown>) {
+  const result = await client.callTool({ name, arguments: args });
+  assert.ok(!result.isError, JSON.stringify(result));
+  const text = (result.content as { type: string; text: string }[]).filter(item => item.type === "text").map(item => item.text).join("");
+  assert.ok(text.length <= MAX_TEXT, `${name} exceeded the serialized text budget`);
+  return JSON.parse(text);
+}
+
+async function until(condition: () => boolean) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (condition()) return;
+    await delay(10);
+  }
+  assert.fail("Condition did not become true");
+}
+
+test("MCP HTTP initializes, lists and executes all tools with paging and bounded escaped text", async t => {
+  const hub = await fixture({ machineLabel: "Local workstation" });
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  const tools = (await client.listTools()).tools;
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ["cancel_job", "close_session", "dispatch", "get_job", "get_session", "list_sessions", "tail_output", "wait_for"]);
+  assert.match(tools.find(tool => tool.name === "wait_for")!.description!, /Call again to keep waiting/);
+  const instructions = client.getInstructions() ?? "";
+  for (const usage of ["hub-dispatch.mjs run", "wait <jobId>", "wait-session <sessionId>", "get_job", "approvalPolicy", "close_session"]) assert.ok(instructions.includes(usage), `instructions mention ${usage}`);
+  assert.ok(tools.find(tool => tool.name === "list_sessions")!.inputSchema.properties?.includeEmpty);
+  for (let seq = 1; seq <= 600; seq++) hub.store.append(message(hub.id, seq, `line ${seq}`));
+  const listed = await call(client, "list_sessions", { kind: "fake", machine: "local", status: "unknown", limit: 1 });
+  assert.equal(listed.nextOffset, 1);
+  assert.equal(listed.hasMore, false);
+  assert.equal(listed.machines.length, 1);
+  assert.deepEqual({ name: listed.machines[0].name, label: listed.machines[0].label, hostname: listed.machines[0].hostname, online: listed.machines[0].online }, {
+    name: "local", label: "Local workstation", hostname: hostname(), online: true,
+  });
+  hub.store.upsertSession(meta("local", "second"));
+  const next = await call(client, "list_sessions", { offset: listed.nextOffset, limit: 1 });
+  assert.equal(next.sessions[0].id, "local:fake:second");
+  const first = await call(client, "get_session", { id: hub.id, since: 598, limit: 1 });
+  assert.equal(first.nextCursor, 599);
+  assert.equal(first.hasMore, true);
+  const second = await call(client, "get_session", { id: hub.id, since: first.nextCursor, limit: 1 });
+  assert.equal(second.events[0].seq, 600);
+  assert.equal(second.hasMore, false);
+  const tail = await call(client, "tail_output", { id: hub.id, lines: 3 });
+  assert.equal(tail.output, "line 598\nline 599\nline 600");
+  assert.equal(tail.nextCursor, 600);
+  assert.equal(tail.olderEventsOmitted, true);
+  hub.store.append(message(hub.id, 601, "\u0001".repeat(50000)));
+  assert.match((await call(client, "tail_output", { id: hub.id, lines: 1 })).output, /truncated/);
+  const timeout = await call(client, "wait_for", { id: hub.id, status: "idle", timeoutSec: 0.02 });
+  assert.equal(timeout.matched, false);
+  assert.equal(timeout.timedOut, true);
+  assert.equal(timeout.session.status, "unknown");
+  const read = t.mock.method(HubAggregator.prototype, "session");
+  const waiting = call(client, "wait_for", { id: hub.id, status: "idle", timeoutSec: 2 });
+  await until(() => read.mock.callCount() > 0);
+  hub.store.upsertSession({ ...hub.store.sessions.get(hub.id)!, status: "idle" });
+  assert.equal((await waiting).matched, true);
+  assert.equal(truncate("short"), "short");
+});
+
+test("MCP large pages remain bounded and advance cursors", async t => {
+  const hub = await fixture();
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  for (let index = 0; index < 100; index++) hub.store.upsertSession({ ...meta("local", `large-${index}`), title: "\u0001".repeat(50000), cwd: "\u0002".repeat(50000) });
+  const list = await call(client, "list_sessions", { limit: 100 });
+  assert.ok(list.hasMore && list.nextOffset > 0 && list.nextOffset < 100);
+  const next = await call(client, "list_sessions", { limit: 100, offset: list.nextOffset });
+  assert.notEqual(next.sessions[0].id, list.sessions[0].id);
+  for (let seq = 1; seq <= 100; seq++) hub.store.append(message(hub.id, seq, "\u0001".repeat(50000)));
+  const detail = await call(client, "get_session", { id: hub.id, limit: 100 });
+  assert.ok(detail.hasMore && detail.nextCursor > 0 && detail.nextCursor < 100);
+  const more = await call(client, "get_session", { id: hub.id, since: detail.nextCursor, limit: 100 });
+  assert.equal(more.events[0].seq, detail.nextCursor + 1);
+});
+
+test("MCP includes peer sessions and offline machine state", async t => {
+  const peer = await fixture({ machine: "peer", machineLabel: "Build laptop" });
+  t.after(() => peer.close());
+  peer.store.append(message(peer.id, 1, "peer output"));
+  const hub = await fixture({ peers: [
+    { name: "peer", url: peer.url, token: "test" },
+    { name: "offline", url: "http://127.0.0.1:1", token: "test" },
+  ] });
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  const listed = await call(client, "list_sessions", {});
+  const http = await fetch(`${hub.url}/api/sessions`).then(response => response.json());
+  assert.deepEqual(listed.sessions.map((session: { id: string }) => session.id), http.map((session: { sessionId: string }) => session.sessionId));
+  assert.ok(listed.machines.find((machine: { name: string; label: string; online: boolean }) => machine.name === "peer" && machine.label === "Build laptop" && machine.online));
+  assert.ok(listed.machines.find((machine: { name: string; online: boolean; lastError?: string }) => machine.name === "offline" && !machine.online && machine.lastError));
+  assert.equal((await call(client, "get_session", { id: peer.id })).events[0].text, "peer output");
+  assert.equal((await call(client, "tail_output", { id: peer.id, lines: 1 })).output, "peer output");
+  assert.equal((await call(client, "wait_for", { id: peer.id, status: "unknown" })).matched, true);
+  await peer.server.close();
+  await hub.server.peers.refresh();
+  const cached = await call(client, "list_sessions", {});
+  assert.ok(cached.sessions.some((session: { id: string }) => session.id === peer.id));
+  assert.equal(cached.machines.find((machine: { name: string }) => machine.name === "peer").online, false);
+});
+
+test("MCP wait_for defaults to 30 seconds and clamps larger requests to 50 seconds", async t => {
+  const hub = await fixture();
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  const original = HubAggregator.prototype.session;
+  let reads = 0;
+  t.mock.method(HubAggregator.prototype, "session", function (this: HubAggregator, ...args: Parameters<typeof original>) {
+    reads++;
+    return original.apply(this, args);
+  });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    for (const [timeoutSec, milliseconds] of [[1000, 50000], [undefined, 30000]] as const) {
+      reads = 0;
+      let settled = false;
+      const waiting = call(client, "wait_for", { id: hub.id, status: "idle", ...(timeoutSec === undefined ? {} : { timeoutSec }) }).then(result => { settled = true; return result; });
+      await until(() => reads > 0);
+      t.mock.timers.tick(milliseconds - 1);
+      await until(() => reads > 1);
+      assert.equal(settled, false);
+      t.mock.timers.tick(1);
+      const result = await waiting;
+      assert.equal(result.matched, false);
+      assert.equal(result.timedOut, true);
+      assert.equal(result.session.status, "unknown");
+    }
+  } finally { t.mock.timers.reset(); }
+});
+
+test("aborting an SDK HTTP wait releases polling and signal listeners", async t => {
+  const hub = await fixture();
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  const original = HubTools.prototype.waitFor;
+  let active = 0;
+  let signal: AbortSignal | undefined;
+  t.mock.method(HubTools.prototype, "waitFor", async function (this: HubTools, ...args: Parameters<typeof original>) {
+    active++;
+    signal = args[3];
+    try { return await original.apply(this, args); }
+    finally { active--; }
+  });
+  const read = t.mock.method(HubAggregator.prototype, "session");
+  const waiting = client.callTool({ name: "wait_for", arguments: { id: hub.id, status: "idle", timeoutSec: 50 } });
+  const rejected = assert.rejects(waiting);
+  await until(() => active === 1 && Boolean(signal && getEventListeners(signal, "abort").length));
+  await client.close();
+  await rejected;
+  await until(() => active === 0);
+  assert.equal(signal!.aborted, true);
+  assert.equal(getEventListeners(signal!, "abort").length, 0);
+  const reads = read.mock.callCount();
+  await delay(600);
+  assert.equal(read.mock.callCount(), reads);
+  const reconnected = await connect(t, hub.url);
+  assert.equal((await call(reconnected, "list_sessions", {})).sessions[0].id, hub.id);
+});
+
+test("MCP GET/DELETE return 405 and LAN MCP is 404", async t => {
+  const hub = await fixture({ lan: { listen: "0.0.0.0:0", token: "secret" } });
+  t.after(() => hub.close());
+  for (const method of ["GET", "DELETE"]) {
+    const response = await fetch(`${hub.url}/mcp`, { method });
+    assert.equal(response.status, 405);
+    assert.equal(response.headers.get("allow"), "POST");
+  }
+  for (const token of ["", "?token=secret"]) {
+    for (const method of ["GET", "POST", "DELETE"]) {
+      const response = await fetch(`http://127.0.0.1:${hub.lanPort}/mcp${token}`, { method });
+      assert.equal(response.status, 404);
+    }
+  }
+});
+
+test("MCP dispatch, get_job and cancel_job use the shared job runner", async t => {
+  const source = new FakeSource("local", 10, false, "codex");
+  const store = new HubStore(":memory:", [source]);
+  for (const meta of await source.listSessions()) store.upsertSession(meta);
+  await source.start(event => store.append(event), meta => store.upsertSession(meta));
+  const server = new HubHttpServer(store, config({ fake: false }));
+  const { port } = await server.listen();
+  const url = `http://127.0.0.1:${port}`;
+  t.after(async () => { await server.close(); await source.stop(); store.close(); });
+  const client = await connect(t, url);
+  const approvalPolicy = { granular: { sandbox_approval: false, rules: true, mcp_elicitations: true, request_permissions: false, skill_approval: false } };
+  const job = await call(client, "dispatch", { kind: "codex", cwd: process.cwd(), prompt: "[approval] task", tag: "mcp", approvalPolicy, sandbox: "workspace-write" });
+  assert.equal(job.kind, "codex");
+  assert.equal(job.tag, "mcp");
+  assert.deepEqual(job.approvalPolicy, approvalPolicy);
+  assert.equal(job.sandbox, "workspace-write");
+  for (const input of [
+    { kind: "claude", cwd: process.cwd(), prompt: "invalid", approvalPolicy: "never" },
+    { kind: "codex", cwd: process.cwd(), prompt: "invalid", approvalPolicy: { granular: { rules: true } } },
+    { kind: "claude", cwd: process.cwd(), prompt: "invalid", sandbox: "workspace-write" },
+    { kind: "codex", cwd: process.cwd(), prompt: "invalid", sandbox: "workspaceWrite" },
+  ]) assert.equal((await client.callTool({ name: "dispatch", arguments: input })).isError, true);
+  const found = await call(client, "get_job", { id: job.id });
+  assert.ok(found.sessionId);
+  assert.equal(found.state, "running");
+  const override = await call(client, "dispatch", { sessionId: found.sessionId, prompt: "override", sandbox: "read-only", model: "example", effort: "high", approvalPolicy: "never" });
+  assert.equal(override.sandbox, "read-only");
+  assert.equal(override.model, "example");
+  assert.equal(override.effort, "high");
+  assert.equal(override.approvalPolicy, "never");
+  const followup = await call(client, "dispatch", { sessionId: found.sessionId, prompt: "next" });
+  assert.equal(followup.sessionId, found.sessionId);
+  assert.equal(followup.state, "queued");
+  const cancelled = await call(client, "cancel_job", { id: job.id });
+  assert.equal(cancelled.state, "cancelled");
+  assert.equal(cancelled.exitCode, 130);
+  const http = await (await fetch(`${url}/api/jobs/${job.id}`)).json();
+  assert.deepEqual(await call(client, "get_job", { id: job.id }), http);
+  const missing = await client.callTool({ name: "get_job", arguments: { id: "missing" } });
+  assert.equal(missing.isError, true);
+  store.saveJob({ ...server.jobs.get(job.id), finalText: "\u0001".repeat(50000) });
+  assert.match((await call(client, "get_job", { id: job.id })).finalText, /\[truncated\]/);
+  assert.equal(store.getJob(job.id)?.finalText?.length, 50000);
+});
+
+test("MCP close_session cancels work and releases control while retaining session history", async t => {
+  const source = new FakeSource("local", 10, false, "codex");
+  const store = new HubStore(":memory:", [source]);
+  for (const meta of await source.listSessions()) store.upsertSession(meta);
+  await source.start(event => store.append(event), meta => store.upsertSession(meta));
+  const closed: string[] = [];
+  Object.assign(source.control, { close: async (nativeId: string) => { closed.push(nativeId); } });
+  const server = new HubHttpServer(store, config({ fake: false, peers: [{ name: "remote", url: "http://127.0.0.1:9", token: "secret", enabled: false }] }));
+  const { port } = await server.listen();
+  t.after(async () => { await server.close(); await source.stop(); store.close(); });
+  const client = await connect(t, `http://127.0.0.1:${port}`);
+  const job = await call(client, "dispatch", { kind: "codex", cwd: process.cwd(), prompt: "[approval] hold" });
+  await until(() => !!store.getJob(job.id)?.sessionId);
+  const sessionId = store.getJob(job.id)!.sessionId!;
+  const queued = await call(client, "dispatch", { sessionId, prompt: "queued" });
+  const before = await store.readEvents(sessionId);
+  assert.deepEqual(await call(client, "close_session", { sessionId }), { sessionId, closed: true });
+  assert.deepEqual(closed, [store.sessions.get(sessionId)!.nativeId]);
+  for (const id of [job.id, queued.id]) assert.equal(store.getJob(id)!.state, "cancelled");
+  assert.ok((await store.readEvents(sessionId)).items.length >= before.items.length);
+  for (const id of ["remote:codex:session", "missing"]) assert.equal((await client.callTool({ name: "close_session", arguments: { sessionId: id } })).isError, true);
+});
+
+test("MCP Claude follow-ups accept permission modes, model, effort and structured items with terminal confirmation", async t => {
+  const source = new FakeSource("local", 10, false, "claude");
+  const store = new HubStore(":memory:", [source]);
+  for (const meta of await source.listSessions()) store.upsertSession(meta);
+  await source.start(event => store.append(event), meta => store.upsertSession(meta));
+  const server = new HubHttpServer(store, config({ fake: false }));
+  const { port } = await server.listen();
+  t.after(async () => { await server.close(); await source.stop(); store.close(); });
+  const client = await connect(t, `http://127.0.0.1:${port}`);
+  const first = await call(client, "dispatch", { kind: "claude", cwd: process.cwd(), prompt: "[approval] first", permissionMode: "plan" });
+  await until(() => !!store.getJob(first.id)?.sessionId);
+  const sessionId = store.getJob(first.id)!.sessionId!;
+  Object.assign(source, { refreshTerminal: async () => ({ state: "open", holder: "terminal" }) });
+  const blocked = await client.callTool({ name: "dispatch", arguments: { sessionId, prompt: "next" } });
+  assert.equal(blocked.isError, true);
+  const next = await call(client, "dispatch", { sessionId, prompt: "", permissionMode: "acceptEdits", model: "sonnet", effort: "high", confirmTerminal: true, items: [{ type: "command", name: "inspect" }] });
+  assert.equal(next.state, "queued");
+  assert.equal(next.permissionMode, "acceptEdits");
+  assert.equal(next.model, "sonnet");
+  assert.equal(next.effort, "high");
+  assert.equal(next.confirmTerminal, true);
+  assert.deepEqual(next.items, [{ type: "command", name: "inspect" }]);
+});

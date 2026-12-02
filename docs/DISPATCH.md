@@ -1,0 +1,180 @@
+# Dispatch and control
+
+AgentHub can start agent work (dispatch) and control sessions it can reach: send follow-up prompts, interrupt turns and answer approvals. Observation of all other sessions stays read-only.
+
+Types live in `src/model/index.ts`: `SourceControl`, `TurnHandle`, `TurnResult`, `ControlError`, `Job`, `PendingApproval`, `ApprovalDecision`.
+
+## What is controllable
+
+| Session | Start | Follow-up | Interrupt | Approvals |
+|---|---|---|---|---|
+| Codex thread on the configured app-server (dispatched or regular, e.g. IDE/desktop) | yes | yes (idle) | yes | yes |
+| Codex TUI/exec session seen only through rollout files | no | yes (idle): `thread/resume` by thread id on the configured app-server, then it is an app-server thread | after resume | after resume |
+| Claude session started by the hub (stream-json child process) | yes | yes (idle) | yes | yes |
+| Claude session started elsewhere (terminal, IDE) | no | yes (idle): the hub spawns the stream-json child with `--resume <id>`, then it is a hub session | after resume | after resume |
+| agy job | yes | no | yes (kill) | no |
+| Session of an enabled, online peer | no | yes (idle, forwarded) | yes (forwarded) | yes (forwarded) |
+
+Follow-ups to sessions not started by the hub are subject to the terminal check below.
+
+Codex approvals use one mechanism for dispatched and regular threads: the hub is a client of the same app-server and answers the server request; the first answer wins (`serverRequest/resolved`). Regular Claude sessions are excluded because a blocking permission hook would hold the terminal's own dialog.
+
+`SessionMeta.capabilities.control` is per session and reflects `SourceControl.controllable(nativeId)`. `SessionMeta.pendingApprovals` lists unanswered requests of controllable sessions; `approval_request` events carry `requestId` and `options`.
+
+## Source drivers
+
+### Codex (`src/sources/codex/control.ts`)
+
+- Uses the first `sources.codex.appServerUrls` entry. A loopback first URL starts a detached app-server automatically by default. Set `sources.codex.appServer.autoStart` to `false` when another process owns its lifecycle. If no connection becomes available, control returns `ControlError("unavailable")`.
+- start uses `thread/start` with cwd, model, effort, approvalPolicy and sandbox when given, then `turn/start` with the prompt. Follow-up uses `thread/resume` when not attached, then `turn/start`. The driver remembers explicit approval and sandbox settings per hub-started thread and sends them on resume and every turn. Thread requests use the `sandbox` mode string. Turn requests use `sandboxPolicy`, mapped to `readOnly` with network access disabled, `workspaceWrite` with network access disabled, no extra writable roots and both temporary-directory exclusions false, or `dangerFullAccess`. A running turn → `busy`.
+- interrupt: `turn/interrupt` for the running turn.
+- Approvals: the observer records server requests with their JSON-RPC id as `requestId`; `respond` sends the JSON-RPC result mapped from the decision for that request method (command execution, file change, permissions; `requestUserInput`/elicitation answer `cancel` or `decline` only). Unknown server requests stay unanswered.
+- TurnResult from `turn/completed`: final agent message, status `failed` with error info; transient = disconnect/429/5xx-class error info; quota = usage-limit class.
+- Connection drops: the app-server usually keeps running turns when the hub's WebSocket drops, so a running turn is not failed at once. It waits up to `sources.codex.controlRecoverMs` (default 60 s; 0 fails at once). After the reconnect the driver calls `thread/resume`: an active thread is re-attached and the turn keeps waiting for `turn/completed`; an idle thread settles with the turn's result from `thread/read` (`includeTurns`), or as transient when the turn is missing. Without a reconnect inside the window the turn fails as transient and the job retry applies. Pending approvals are dropped from the hub on disconnect; whether the app-server re-sends an open request to the reconnected client has not been verified.
+- Thread listing: the observer lists threads after `initialize`. A failed or slow `thread/list` page keeps the connection and is retried with backoff; only a failed `initialize` closes the socket.
+
+The source option can be added to the example configuration as `"appServer": { "autoStart": false }` under `sources.codex` when the Codex app-server is started separately. `command` and `args` are optional overrides for the detached process.
+
+### Claude (`src/sources/claude/control.ts`)
+
+- start: spawn `claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio [--model] [--effort]` in cwd with a generated `--session-id`; the prompt is written as a stream-json user message. The process stays alive for follow-ups; it exits after `dispatch.claudeIdleMinutes` idle (default 30) and a later follow-up respawns with `--resume <id>`.
+- Approvals arrive as `control_request` `can_use_tool` on stdout and are answered with `control_response` allow/deny on stdin. interrupt sends a `control_request` `interrupt`.
+- The child inherits user settings and hooks, so the transcript tailer and hooks report it like any session.
+- TurnResult from the `result` message (`is_error`, `subtype`, final `result` text).
+
+### agy (`src/core/agy.ts`)
+
+- `agy -p <prompt>` in cwd; stdout is the final text; interrupt kills the process tree. No session in the hub.
+
+## Jobs (`src/core/jobs.ts`)
+
+A job is one unit of work: a new session (`kind`, `cwd`, `prompt`) or a follow-up turn (`sessionId`, `prompt`; kind taken from the session). Jobs persist in the hub database (`jobs` table) and survive restarts; a running job found at startup becomes `failed` with error `hub restarted`.
+
+New Codex jobs accept optional `approvalPolicy`. Values are `"never"`, `"on-request"`, `"untrusted"`, or an object with exactly one `granular` property containing exactly five boolean keys, `sandbox_approval`, `rules`, `skill_approval`, `request_permissions`, and `mcp_elicitations`. Policies on Claude or agy jobs return HTTP 400 (`invalid`). Follow-ups on Codex sessions may override the policy (see "Web composer support"); without an override they retain the thread's policy.
+
+New Codex jobs also accept optional `sandbox`, with exactly the values `"read-only"`, `"workspace-write"`, or `"danger-full-access"`. Sandbox values on Claude, agy, or follow-up jobs return HTTP 400 (`invalid`). The effective mode is the job value or current `dispatch.codex.sandbox` default, saved when dispatched and returned by GET. Omitting both values leaves the `sandbox` and `sandboxPolicy` protocol fields absent. Approval and sandbox defaults resolve independently.
+
+When a new Codex job is dispatched, its explicit policy takes precedence over the current `dispatch.codex.approvalPolicy` default. The effective value is saved on the job immediately and returned by GET, including while queued. Later default changes apply to newly submitted jobs. If both are absent, the protocol omits `approvalPolicy` and the app-server configuration decides. The global Codex `approval_policy` can stay `"never"` while individual dispatched threads use a policy supplied by the hub.
+
+- Queue: `dispatch.maxConcurrent` running jobs across kinds (0 = unlimited, default 0); FIFO.
+- Retry: a transient TurnResult sends a continuation turn to the same session (`The previous run was interrupted by a transient error. Continue the same task from where you stopped; do not redo finished steps.`) after 30 s, 2 min, 5 min, up to `dispatch.retry` attempts (default 3). Quota or exhausted retries → `failed`, exitCode 75. Other failures → exitCode 1.
+- Parent: `parentSessionId` is stored on the job and applied with `store.setSessionParent` once the child session id is known, also at startup for persisted jobs.
+- cancel: queued → `cancelled`; running → interrupt, then `cancelled` (130).
+- Every job change is broadcast as an SSE `job` frame on the sessions stream.
+
+### Approvals for dispatched Codex sessions
+
+Keep the global Codex configuration at `approval_policy="never"` and use `sandbox="workspace-write"` with `approvalPolicy="on-request"` per dispatched job. Out-of-workspace writes and network access can then request approval through the hub's pending approvals UI. The CLI `--guarded` preset and the new-task form's Guarded button select this pair.
+
+Avoid global execpolicy `prompt` rules for this workflow. A `prompt` rule rejects matching commands in every session using `approval_policy="never"`, including `codex exec` delegation sessions. The hub supplies the sandbox and approval settings through the app-server protocol for each dispatched thread.
+
+A follow-up job (`{sessionId, prompt}`) copies `approvalPolicy` and `sandbox` from the newest stored job of that session that recorded either, and passes them to `SourceControl.send`. The settings therefore reach `thread/resume` and `turn/start` after a hub restart too, when the driver's in-memory thread map is empty. A follow-up that supplies these fields overrides them for that turn and later turns (see "Web composer support").
+
+## Interfaces
+
+`POST /api/sessions/:id/close` follows interrupt authorization and returns 204. MCP exposes `close_session({sessionId})`. Close cancels queued follow-ups and the current job, then releases the hub's Claude child or Codex control subscription. `SessionMeta.loaded` reports these live control resources through session upserts. Transcript and sidebar entry remain available, and a later message resumes the session. Terminal-held sessions are rejected, peer control is forwarded when enabled, and agy has no session to close.
+
+HTTP (JSON bodies, `content-type: application/json` required, 64 KiB limit):
+
+| Method | Path | Body / result |
+|---|---|---|
+| GET | `/api/jobs?state=&limit=` | Job[] newest first |
+| POST | `/api/jobs` | `{kind, cwd, prompt, parentSessionId?, tag?, model?, effort?, approvalPolicy?, sandbox?}` or `{sessionId, prompt, parentSessionId?, tag?}` → 201 Job |
+| GET | `/api/jobs/:id` | Job |
+| POST | `/api/jobs/:id/cancel` | Job |
+| POST | `/api/sessions/:id/interrupt` | 204 |
+| POST | `/api/sessions/:id/close` | 204 |
+| POST | `/api/sessions/:id/approvals` | `{requestId, decision}` → 204 |
+
+ControlError maps to HTTP: unavailable 503, not_controllable 409, busy 409, not_found 404, invalid 400. Offline peers return an unavailable error.
+
+Write access: loopback clients of the local listener always; LAN clients only when `control.lan` is true (default false, runtime-editable setting) and with the LAN token; otherwise 403. GET routes follow the existing read rules.
+
+### Remote peer control
+
+For an existing session on a configured, enabled peer, the local hub forwards follow-ups, interrupt, close, approval responses, session actions and session-scoped composer reads to that peer using its configured URL and LAN token. Session IDs are mapped from the local peer alias to the machine name reported by the peer. Forwarded job IDs are namespaced by the peer alias so job reads and cancellation continue through the local API. New sessions in remote directories are not supported.
+
+The peer must expose its LAN listener and set `"control": { "lan": true }`. The local peer entry's token must match the peer's LAN token. If the peer disables LAN control, the local API returns 403 with an instruction to enable `control.lan`; an offline peer returns an unavailable error.
+
+MCP tools (local listener only) include `dispatch` (create job, including optional `approvalPolicy` and `sandbox` for new Codex jobs), `get_job`, and `cancel_job`. Approval responses use HTTP. The server sends instructions at initialize (`mcpInstructions` in `src/mcp/server.ts`) that describe dispatch, follow-ups, approvals and waiting, and point clients at the CLI for long waits.
+
+CLI `scripts/hub-dispatch.mjs`, deployed to `~/.agenthub/bin/` by `npm run setup:hook`:
+
+```
+node hub-dispatch.mjs run --kind codex --cwd <dir> [--parent <sessionId>] [--tag t] [--model m] [--effort e] [--approval <policy>] [--sandbox <mode>] [--guarded] (--prompt <text> | --prompt-file <f> | -)
+node hub-dispatch.mjs send --session <sessionId> (--prompt ... | -)
+node hub-dispatch.mjs wait <jobId>
+node hub-dispatch.mjs wait-session <sessionId> [--until idle,waiting_approval,error] [--timeout <seconds>]
+node hub-dispatch.mjs cancel <jobId>
+```
+
+`run`/`send` create the job and block until it ends by following the SSE stream (no polling, no time cap), print the final text to stdout and the job id/session id to stderr, and exit with the job exitCode. `--no-wait` prints the job JSON and exits 0. The hub URL comes from `~/.agenthub/hub.json`; a missing hub exits 69 with a message. The default parent is `claude:<CLAUDE_CODE_SESSION_ID>` when that variable is set.
+
+`wait-session` blocks until a session reaches one of the `--until` statuses (default `idle,waiting_approval,error`, i.e. it is no longer running). It follows the session SSE stream with a snapshot after each (re)connect, so it works for any session the hub observes, including ones it did not start. It prints `session <id> status <status>` to stderr and the newest assistant message to stdout. Exit codes: 0 matched, 1 matched `error`, 124 `--timeout` elapsed, 2 usage error, 69 hub unavailable. It replaces repeated MCP `wait_for` calls, which stop after 50 seconds each.
+
+`run --kind codex` accepts `--approval never`, `on-request`, `untrusted`, `ask-rules`, or a quoted granular JSON object. `ask-rules` expands to `{"granular":{"sandbox_approval":false,"rules":true,"mcp_elicitations":true,"request_permissions":false,"skill_approval":false}}`. The hub validates granular JSON with the same validator as HTTP and configuration. Omitting `--approval` uses the hub default at dispatch time. The new-task form offers these choices for Codex under Approval.
+
+`run --kind codex` accepts `--sandbox read-only`, `workspace-write`, or `danger-full-access`. `--guarded` sets `--sandbox workspace-write --approval on-request`. Explicit `--sandbox` and `--approval` options override the corresponding preset values regardless of argument order. Omitting the sandbox option uses the current hub default. The new-task form offers Sandbox choices and a Guarded button that sets both fields.
+
+```powershell
+node hub-dispatch.mjs run --kind codex --cwd . --guarded --prompt "Review this project"
+node hub-dispatch.mjs run --kind codex --cwd . --approval ask-rules --prompt "Review this project"
+node hub-dispatch.mjs run --kind codex --cwd . --approval '{"granular":{"sandbox_approval":false,"rules":true,"mcp_elicitations":true,"request_permissions":false,"skill_approval":false}}' --prompt "Review this project"
+```
+
+## Configuration
+
+```json
+"dispatch": {
+  "maxConcurrent": 0, "retry": 3, "claudeIdleMinutes": 30,
+  "codex": {
+    "approvalPolicy": "on-request",
+    "sandbox": "workspace-write"
+  }
+},
+"control": { "lan": false }
+```
+
+`dispatch.*` and `control.lan` are runtime-editable through `/api/system/settings`.
+
+`dispatch.codex.approvalPolicy` and `dispatch.codex.sandbox` are optional and accept the same values as jobs. They apply when a new Codex job is submitted. Update them with `PUT /api/system/settings` and a body such as `{"dispatch":{"codex":{"approvalPolicy":"on-request","sandbox":"workspace-write"}}}`. Each supplied setting preserves its sibling. Sending `{"dispatch":{"codex":{}}}` clears both defaults. Updates to other dispatch fields preserve the Codex defaults. The example configuration uses the guarded pair above.
+
+## Web composer support
+
+Contract for the web composer (docs/UX.md section 10). All routes follow the write-access rules above; GET routes that read local files are local-listener only.
+
+### Terminal check (`SessionMeta.terminal`)
+
+`terminal?: { state: "open" | "closed" | "unknown"; pid?: number; busy?: boolean; holder?: "terminal" | "app-server" | "other" }`, set for local Claude and Codex sessions the hub did not start, refreshed every 5 s for sessions updated in the last 7 days and on demand before a follow-up.
+
+- Claude: read `~/.claude/sessions/<pid>.json` (`pid`, `sessionId`, `procStart`, `status`, `kind`). A file whose `sessionId` matches, whose pid is alive and whose process creation time matches `procStart` (Windows FILETIME, 100 ns since 1601; ±1 s tolerance) means `open`; `busy` = `status === "busy"`. Files of hub-spawned children are ignored. A `SessionEnd` hook since the last start means `closed`. The file format is undocumented: unreadable or unexpected files give `unknown`, never an error.
+- Codex: `~/.codex/thread-writer-locks/<threadId>.lock` is held by any process that has the thread loaded. On Windows an exclusive open (share mode none) that fails with a sharing violation means held. Held and present in the configured app-server's `thread/loaded/list` → `holder: "app-server"` and the session is controllable as an app-server thread; held otherwise → `open`, `holder: "other"`; not held → `closed`. Non-Windows platforms report `unknown`.
+- A follow-up job to a session whose terminal state is `open` returns 409 with code `terminal_open` unless the body has `confirmTerminal: true`. The terminal state is re-read before every turn, not only the first: an open terminal with `busy: true` returns 409 `busy` even with `confirmTerminal`.
+- Codex with `holder: "other"`: the hub cannot write the thread. With `confirmTerminal: true` the driver calls `thread/fork`, starts the turn on the new thread, and the job's `sessionId` is the forked session (parent link to the original). Without it, 409 `terminal_open`.
+- `SessionEnd` hooks and session files from hub-spawned Claude children never change the terminal state of the session they resume.
+
+### Follow-up and new-job fields
+
+`POST /api/jobs` additionally accepts, on new jobs and follow-ups:
+
+- `approvalPolicy`, `sandbox` (Codex), `model`, `effort` (Codex, Claude), `permissionMode` (Claude: `default` | `acceptEdits` | `plan` | `bypassPermissions`). On follow-ups they override the settings for this and later turns and are stored on the job; omitted fields keep the previous effective value; `null` clears the override and returns to the hub/agent default. Codex sends them on `turn/start`; the driver records settings per turn so `recover` resumes with the settings of the turn it recovers. Claude restarts an idle child with the new flags and `--resume` when `model`, `effort` or `permissionMode` differ from the running child.
+- `items?: InputItem[]` with `InputItem = {type:"image", path} | {type:"file", path, name} | {type:"skill", name, path} | {type:"command", name}`. Codex maps image → `localImage`, file → `mention`, skill → `skill`; command → text `/name` prefix. Claude maps image → base64 image content block (png, jpeg, gif, webp; 5 MiB each, 4 MiB raw in total per message; images beyond the total are sent as file paths instead), file → path appended to the text as `@<path>`, skill/command → text `/name` prefix. The prompt may be empty when items are present.
+- `confirmTerminal?: boolean` (see above).
+
+`SessionMeta.controlSettings?: { approvalPolicy?, sandbox?, model?, effort?, permissionMode? }` reports the effective settings of the newest job of the session.
+
+### New routes
+
+| Method | Path | Body / result |
+|---|---|---|
+| POST | `/api/uploads?name=<file name>` | raw body, any content type, 20 MiB limit → 201 `{id, name, path, size, mime, image}`; stored under `<dataDir>/uploads/<yyyy-mm-dd>/<id>-<sanitised name>` |
+| GET | `/api/uploads/:id` | the uploaded file with its mime type |
+| GET | `/api/sessions/:id/images/:index` | image `index` of that session's events when the event refers to a local path; data URLs are inlined in events instead |
+| POST | `/api/paths/stat` | `{path, cwd?}` → `{exists, kind?: "file" \| "dir", size?, absolute, outsideCwd}` (`kind` omitted when the path does not exist) |
+| GET | `/api/files/search?cwd=&q=&limit=` | up to 50 `{path, relative, kind}`; skips `.git`, `node_modules`, `dist`, `build`, `target`, `out`, `.idea`; fuzzy on relative path |
+| GET | `/api/commands?kind=&cwd=&sessionId=` | `{name, description, args?, group: "session" \| "skill" \| "command", source: "hub" \| "skill" \| "project" \| "user" \| "plugin", path?}[]` |
+| POST | `/api/sessions/:id/actions` | `{action: "compact" \| "review" \| "fork" \| "rename" \| "undo", args?}` → 202 `{jobId?, sessionId?}` |
+| GET | `/api/models?kind=` | `{id, label, efforts?: string[]}[]` (Codex `model/list`; Claude a static list) |
+
+- Commands: hub session actions per kind (Codex: compact → `thread/compact/start`, review → `review/start`, fork → `thread/fork`, rename → `thread/name/set`, undo → `thread/revert`; Claude: compact sends `/compact` as a turn, the rest are not offered). Codex skills from `skills/list` with cwd. Claude commands from the `slash_commands` list of a running child's `init` message when available, otherwise from `~/.claude/commands`, `<cwd>/.claude/commands`, `~/.claude/skills`, `<cwd>/.claude/skills` (front-matter `description`).
+- Message events gain `images?: Array<{ src: string }>` (data URL or `/api/...` URL) and `files?: Array<{ name: string; path: string }>` for user messages, from transcripts (Claude image blocks, Codex `input_image`/`localImage`) and from job items.

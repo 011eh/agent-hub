@@ -1,0 +1,83 @@
+[
+  {
+    "type": "control_request",
+    "request_id": "hub-initialize",
+    "request": {
+      "subtype": "initialize",
+      "hooks": {}
+    }
+  },
+  {
+    "type": "control_response",
+    "response": {
+      "subtype": "success",
+      "request_id": "hub-initialize",
+      "response": {
+        "claude_code_version": "2.1.332",
+        "current_permission_mode": "default",
+        "hooks_applied": true,
+        "session_state": "idle"
+      },
+      "pending_permission_requests": [],
+      "pending_user_dialog_requests": []
+    }
+  },
+  {
+    "type": "user",
+    "session_id": "session-1",
+    "message": {
+      "role": "user",
+      "content": "Use Write to create probe.txt containing only ok in the current directory. Do not use any other tools. Then reply done."
+    },
+    "parent_tool_use_id": null
+  },
+  {
+    "type": "control_request",
+    "request_id": "permission-1",
+    "request": {
+      "subtype": "can_use_tool",
+      "tool_name": "Write",
+      "display_name": "Write",
+      "input": {
+        "file_path": "<temp>\\probe.txt",
+        "content": "ok"
+      },
+      "description": "probe.txt",
+      "permission_suggestions": [
+        {
+          "type": "setMode",
+          "mode": "acceptEdits",
+          "destination": "session"
+        }
+      ],
+      "tool_use_id": "toolu-1"
+    }
+  },
+  {
+    "type": "control_response",
+    "response": {
+      "subtype": "success",
+      "request_id": "permission-1",
+      "response": {
+        "behavior": "allow",
+        "updatedInput": {
+          "file_path": "<temp>\\probe.txt",
+          "content": "ok"
+        }
+      }
+    }
+  },
+  {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "result": "done",
+    "session_id": "session-1",
+    "terminal_reason": "completed",
+    "api_error_status": null,
+    "stop_reason": "end_turn",
+    "num_turns": 2,
+    "permission_denials": [],
+    "duration_ms": 4155
+  }
+]

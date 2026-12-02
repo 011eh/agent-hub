@@ -1,0 +1,29 @@
+{
+  "machine": "my-pc",
+  "machineColor": "neutral",
+  "machineIcon": "desktop",
+  "port": 4711,
+  "allowedOrigins": ["http://localhost:5173", "http://127.0.0.1:5173"],
+  "database": "data/agenthub.sqlite",
+  "ringSize": 1000,
+  "fake": true,
+  "dispatch": {
+    "maxConcurrent": 0, "retry": 3, "claudeIdleMinutes": 30,
+    "codex": { "approvalPolicy": "on-request", "sandbox": "workspace-write" }
+  },
+  "control": { "lan": false },
+  "sources": {},
+  "contextWindows": {},
+  "directoryFilters": { "collapse": [], "hide": [] },
+  "codexStalledMinutes": 10,
+  "recentWindowHours": 24,
+  "olderAfterDays": 7,
+  "directorySessionLimit": 3,
+  "collapseInactiveDirectories": true,
+  "logRetention": 1000,
+  "mcpCallRetention": 20000,
+  "sessionLinksPath": "C:\\Users\\YOUR_USER\\.agenthub\\session-links.jsonl",
+  "peers": [
+    { "name": "build-box", "url": "http://192.168.1.20:4711", "token": "REPLACE_WITH_THE_PEER_LAN_TOKEN", "label": "Build box", "color": "blue", "icon": "server", "enabled": false }
+  ]
+}

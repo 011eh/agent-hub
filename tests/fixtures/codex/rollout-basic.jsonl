@@ -1,0 +1,15 @@
+{"timestamp":"2026-11-27T12:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"id":"synthetic-session","session_id":"synthetic-session","cwd":"C:/synthetic/project"}}
+{"timestamp":"2026-11-27T12:00:00.001Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
+{"timestamp":"2026-11-27T12:00:00.002Z","ordinal":2,"type":"response_item","payload":{"type":"message","id":"user-1","role":"user","content":[{"type":"input_text","text":"Inspect the synthetic project.\nThen report its status."}]}}
+{"timestamp":"2026-11-27T12:00:00.003Z","ordinal":3,"type":"response_item","payload":{"type":"function_call","id":"function-1","call_id":"call-1","name":"exec_command","arguments":"{\"cmd\":\"node --version\"}"}}
+{"timestamp":"2026-11-27T12:00:00.004Z","ordinal":4,"type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"v24.synthetic"}}
+{"timestamp":"2026-11-27T12:00:00.005Z","ordinal":5,"type":"response_item","payload":{"type":"custom_tool_call","id":"custom-1","call_id":"call-2","name":"apply_patch","input":"synthetic patch"}}
+{"timestamp":"2026-11-27T12:00:00.006Z","ordinal":6,"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call-2","output":{"type":"text","text":"Synthetic patch complete."}}}
+{"timestamp":"2026-11-27T12:00:00.007Z","ordinal":7,"type":"response_item","payload":{"type":"reasoning","id":"reason-1","summary":[{"type":"summary_text","text":"Reviewing synthetic results."}],"encrypted_content":"synthetic-encrypted-content"}}
+{"timestamp":"2026-11-27T12:00:00.008Z","ordinal":8,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning","id":"reason-1","summary":["Reviewing synthetic results."]}}}
+{"timestamp":"2026-11-27T12:00:00.009Z","ordinal":9,"type":"response_item","payload":{"type":"message","id":"answer-1","role":"assistant","content":[{"type":"output_text","text":"The synthetic project is ready."}]}}
+{"timestamp":"2026-11-27T12:00:00.010Z","ordinal":10,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"answer-1","text":"The synthetic project is ready."}}}
+{"timestamp":"2026-11-27T12:00:00.011Z","ordinal":11,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"command-3","command":["node","--version"],"cwd":"C:/synthetic/project","status":"completed","aggregated_output":"v24.synthetic","exit_code":0}}}
+{"timestamp":"2026-11-27T12:00:00.012Z","ordinal":12,"type":"event_msg","payload":{"type":"plan_update","entries":[{"step":"Inspect synthetic project","status":"completed"},{"step":"Report status","status":"in_progress"}]}}
+{"timestamp":"2026-11-27T12:00:00.013Z","ordinal":13,"type":"event_msg","payload":{"type":"token_count","info":{"total_tokens":42}}}
+{"timestamp":"2026-11-27T12:00:00.014Z","ordinal":14,"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}

@@ -1,0 +1,33 @@
+[
+  {
+    "type": "user",
+    "isSidechain": true,
+    "agentId": "agent-example",
+    "sessionId": "session-example",
+    "uuid": "sidechain-user",
+    "timestamp": "2026-11-01T00:00:01.500Z",
+    "message": {
+      "role": "user",
+      "content": "<prompt>",
+      "stop_reason": null
+    }
+  },
+  {
+    "type": "assistant",
+    "isSidechain": true,
+    "agentId": "agent-example",
+    "sessionId": "session-example",
+    "uuid": "sidechain-assistant",
+    "timestamp": "2026-11-01T00:00:01.500Z",
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "<assistant response>"
+        }
+      ],
+      "stop_reason": "end_turn"
+    }
+  }
+]

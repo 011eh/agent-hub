@@ -1,0 +1,23 @@
+{
+  "type": "user",
+  "uuid": "result-background-shell",
+  "sessionId": "session-example",
+  "timestamp": "2026-11-01T00:00:01.000Z",
+  "message": {
+    "role": "user",
+    "content": [
+      {
+        "tool_use_id": "call-background-shell",
+        "type": "tool_result",
+        "content": "Command running in background with ID: shell-example. Output is being written to: <tmp>/tasks/shell-example.output",
+        "is_error": false
+      }
+    ]
+  },
+  "toolUseResult": {
+    "stdout": "<content>",
+    "stderr": "<content>",
+    "interrupted": false,
+    "backgroundTaskId": "shell-example"
+  }
+}

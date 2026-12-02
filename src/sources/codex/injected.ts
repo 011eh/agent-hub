@@ -1,0 +1,25 @@
+import { isLocalSlashCommand, splitWrappedContext, type UserMessagePart } from "../injected.ts";
+
+export function classifyUserMessage(value: string): UserMessagePart[] {
+  if (isLocalSlashCommand(value)) return [{ text: value, injected: { kind: "command", label: "本地命令" } }];
+  const parts = splitWrappedContext(value, {
+    environment_context: { kind: "environment", label: "环境上下文" },
+    user_instructions: { kind: "other", label: "用户指令" },
+    instructions: { kind: "other", label: "注入指令" },
+    permissions: { kind: "other", label: "权限设置" },
+    permission: { kind: "other", label: "权限设置" },
+    sandbox: { kind: "other", label: "沙箱设置" },
+    collaboration_mode: { kind: "other", label: "协作模式" },
+    system_reminder: { kind: "system_reminder", label: "系统提醒" },
+    "system-reminder": { kind: "system_reminder", label: "系统提醒" },
+  });
+  return parts.flatMap(part => {
+    if (part.injected) return [part];
+    // Plain permission preambles have no XML delimiter. Only their recognized
+    // configuration lines are separable. Additional prose stays a user message.
+    const permission = /^(Filesystem sandboxing defines[^\n]*\baccess\.?|Approval policy:\s*(?:never|on-request|on-failure|untrusted)|Sandbox mode:\s*(?:read-only|workspace-write|danger-full-access)|Permission policy:\s*[^\n]+)(?:\r?\n|$)/i.exec(part.text);
+    if (!permission) return [part];
+    const remainder = part.text.slice(permission[0].length).trim();
+    return [{ text: permission[1]!, injected: { kind: "other", label: "权限设置" } }, ...(remainder ? classifyUserMessage(remainder) : [])];
+  });
+}

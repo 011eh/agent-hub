@@ -1,0 +1,12 @@
+{
+  "model": "synthetic-model",
+  "permissions": { "allow": ["Read"] },
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "node C:/synthetic/guard.js", "timeout": 15 }] },
+      { "matcher": "Read", "hooks": [{ "type": "command", "command": "echo synthetic-read", "async": false }] }
+    ],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "echo synthetic-stop" }] }],
+    "CustomForeignEvent": [{ "hooks": [{ "type": "command", "command": "echo untouched" }] }]
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "type": "user",
+  "uuid": "result-foreground-agent",
+  "sessionId": "session-example",
+  "timestamp": "2026-11-01T00:00:01.000Z",
+  "message": {
+    "role": "user",
+    "content": [
+      {
+        "tool_use_id": "call-foreground-agent",
+        "type": "tool_result",
+        "content": [
+          {
+            "type": "text",
+            "text": "Task complete.\nagentId: agent-example"
+          }
+        ]
+      }
+    ]
+  },
+  "toolUseResult": {
+    "status": "completed",
+    "prompt": "<content>",
+    "agentId": "agent-example",
+    "agentType": "<content>",
+    "harnessNoteCount": 1,
+    "harnessTailCount": 1,
+    "harnessSectionHash": "<content>",
+    "content": [],
+    "resolvedModel": "<content>",
+    "totalDurationMs": 1,
+    "totalTokens": 1,
+    "totalToolUseCount": 1,
+    "usage": [],
+    "canContinueAgent": true
+  }
+}

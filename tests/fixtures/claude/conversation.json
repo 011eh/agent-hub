@@ -1,0 +1,18 @@
+[
+  {"type":"file-history-snapshot","uuid":"backup"},
+  {"type":"api-request","uuid":"request","payload":{"synthetic":true}},
+  {"type":"cost-state"},
+  {"type":"user","uuid":"wrapper-1","message":{"content":"<command-name>/help</command-name>"}},
+  {"type":"user","uuid":"wrapper-2","message":{"content":"<local-command-stdout>help text</local-command-stdout>"}},
+  {"type":"user","uuid":"wrapper-3","message":{"content":"<system-reminder>synthetic reminder</system-reminder>"}},
+  {"type":"user","uuid":"prompt","cwd":"D:/synthetic/project","message":{"content":[{"type":"text","text":"<system-reminder>synthetic reminder</system-reminder>\nCheck the synthetic file"}]}},
+  {"type":"assistant","uuid":"answer","message":{"stop_reason":"tool_use","content":[{"type":"thinking","thinking":"Inspect the fixture"},{"type":"thinking","thinking":""},{"type":"redacted_thinking","data":"redacted"},{"type":"text","text":"I will inspect it."},{"type":"tool_use","id":"call-1","name":"Bash","input":{"command":"echo synthetic"}}]}},
+  {"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"call-1","is_error":true,"content":[{"type":"text","text":"synthetic error"}]}]}},
+  {"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"call-1","is_error":true,"content":"duplicate must disappear"}]}},
+  {"type":"user","uuid":"inline-1","isSidechain":true,"agentId":"inline-agent","message":{"content":"sidechain synthetic prompt"}},
+  {"type":"assistant","uuid":"inline-2","isSidechain":true,"agentId":"inline-agent","message":{"content":[{"type":"text","text":"sidechain synthetic answer"}]}},
+  {"type":"system","uuid":"compact","subtype":"compact_boundary"},
+  {"type":"system","uuid":"duration","subtype":"turn_duration","durationMs":123},
+  {"type":"assistant","uuid":"final","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Synthetic check finished."}]}},
+  {"type":"ai-title","aiTitle":"Claude synthetic title"}
+]
