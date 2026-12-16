@@ -701,9 +701,10 @@ export function TimelineView({
     const element = scrollRef.current;
     if (element && follow.current) {
       const previousTop = expectedTop.current ?? viewport.top;
+      const clampedAtBottom = element.scrollTop >= element.scrollHeight - element.clientHeight - 1;
       // Stop following synchronously. ResizeObserver and layout effects can run before
       // the animation-frame handler and otherwise pull an upward gesture back to the tail.
-      if (element.scrollTop < previousTop - 1) {
+      if (element.scrollTop < previousTop - 1 && !clampedAtBottom) {
         follow.current = false;
         setFollowing(false);
       }
@@ -724,7 +725,9 @@ export function TimelineView({
         prependSnapshot.current = undefined;
       }
       if (!adjusted && !paging.current && !cache.value.olderLoading)
-        follow.current = element.scrollTop > previousTop && nearBottom && !selectedText && !cache.value.detached;
+        follow.current = element.scrollTop < previousTop && nearBottom
+          ? follow.current
+          : element.scrollTop > previousTop && nearBottom && !selectedText && !cache.value.detached;
       setFollowing(follow.current);
       if (follow.current) lastRead.current = cache.value.newEvents;
       if (!adjusted && !follow.current && anchor.current) restoreMounted(element);
