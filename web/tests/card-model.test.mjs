@@ -52,7 +52,7 @@ test("only catalog-visible roots appear, with direct children and active work at
     meta("subagent", { subagentOf: "missing" }), meta("empty", { empty: true }),
     meta("original"), meta("fork", { rewoundFrom: "original" }), meta("starting", { empty: true, status: "running" }),
   ]));
-  assert.deepEqual(ids(cards), ["fork", "parent", "starting"]);
+  assert.deepEqual(ids(cards), ["parent", "starting", "fork"]);
   const [card] = needsYou(cards);
   assert.equal(card.session, parent);
   assert.equal(card.state, "delegating");
@@ -89,7 +89,7 @@ test("Codex results add attention only on online cards without changing state, c
   ], { machines: [{ name: "peer", online: false }], isUnread: session => session.sessionId === "c" });
   const cards = buildCards(data);
   assert.deepEqual(needsYou(cards).map(card => [card.id, card.state, card.attention]), [
-    ["a", "idle", "results-ready"], ["b", "running", "results-ready"], ["c", "completed", "results-ready"],
+    ["b", "running", "results-ready"], ["a", "idle", "results-ready"], ["c", "completed", "results-ready"],
   ]);
   assert.deepEqual(cardCounts(data), { running: 1, waiting: 0, error: 0, unread: 1, all: 6 });
   for (const [status, expected] of Object.entries({ running: ["b"], waiting: [], error: [], unread: ["c"] })) {
@@ -152,9 +152,9 @@ test("scope uses sidebar activity while the extra range uses prompt time and its
     meta("parent", { lastTurnMarker: "completed" }), meta("child", { parentSessionId: "parent", status: "running" }),
   ];
   const list = extra => ids(buildCards(input(sessions, extra)));
-  assert.deepEqual(list({ scope: "in_progress" }), ["parent", "waiting", "running"]);
-  assert.deepEqual(list({ scope: "recent" }), ["parent", "recent", "older-prompt", "waiting", "running"]);
-  assert.deepEqual(list({ range: "24h" }), ["parent", "recent", "waiting", "running"]);
+  assert.deepEqual(list({ scope: "in_progress" }), ["parent", "running", "waiting"]);
+  assert.deepEqual(list({ scope: "recent" }), ["parent", "running", "recent", "older-prompt", "waiting"]);
+  assert.deepEqual(list({ range: "24h" }), ["parent", "running", "recent", "waiting"]);
   assert.equal(cardCounts(input(sessions, { scope: "recent", range: "24h" })).all, 4);
   assert.equal(list({ scope: "all" }).length, 6);
 });

@@ -174,6 +174,26 @@
   .top-bar :is(.view-switch, .theme-switch) > button { width: 24px; }
 }
 
-.board-layout { display: flex; align-items: center; gap: var(--space-2); flex: none; }
-.board-layout label { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: var(--text-sm); white-space: nowrap; }
+/* Layout picker: a trigger showing a mini grid glyph and "3×2" or "自动", opening a 4 x 4 hover grid. */
+.board-layout { position: relative; flex: none; }
+.board-layout-trigger {
+  display: inline-flex; align-items: center; gap: 6px; height: var(--control-sm); padding-inline: 9px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+  color: var(--text-2); font-size: var(--text-sm); font-weight: 500; font-variant-numeric: tabular-nums; cursor: pointer; white-space: nowrap;
+}
+.board-layout-trigger:hover, .board-layout-trigger[aria-expanded="true"] { background: var(--hover); }
+.board-layout-trigger:focus-visible, .board-layout-pop button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.board-layout-glyph rect { fill: var(--border); }
+.board-layout-glyph rect.on { fill: var(--accent); }
+.board-layout-pop {
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: 30; padding: 10px; width: max-content;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: 0 8px 24px rgb(0 0 0 / .16);
+}
+.board-layout-grid { display: grid; grid-template-columns: repeat(4, 22px); gap: 4px; }
+.board-layout-grid button { width: 22px; height: 22px; padding: 0; border: 1px solid var(--border); border-radius: 4px; background: transparent; cursor: pointer; }
+.board-layout-grid button.on { background: var(--accent); border-color: var(--accent); }
+.board-layout-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; font-size: var(--text-sm); color: var(--muted); font-variant-numeric: tabular-nums; }
+.board-layout-auto { height: 22px; padding-inline: 8px; border: 1px solid var(--border); border-radius: 4px; background: transparent; color: var(--text-2); font-size: var(--text-sm); cursor: pointer; }
+.board-layout-auto:hover { background: var(--hover); }
+.board-layout-auto[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 @media (max-width: 899px) { .board-layout { display: none; } }

@@ -311,8 +311,8 @@ export function SessionCard({ card, previews, now, selected, expanded, onSelect,
     }}>
     <div className="sc-heading">
       <CardIndicator card={card} />
-      <h2 title={title} className="sc-line">{title}</h2>
       <KindIcon kind={session.kind} />
+      <h2 title={title} className="sc-line">{title}</h2>
       <div className="sc-actions">
         {unread && !offline && <button type="button" title={copy.read} aria-label={copy.read} onClick={onRead}><Icon name="check" /></button>}
         <button type="button" aria-label={copy.expand} title={copy.expand + " (Space / E)"} onClick={onExpand}>

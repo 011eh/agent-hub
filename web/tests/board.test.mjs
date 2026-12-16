@@ -97,6 +97,8 @@ test("board routing, keyboard, attention, paging, search and shared unread state
   assert.equal(await page.evaluate(() => localStorage.getItem("hub.view")), '"board"');
   await expect(page.locator(".counter-running b")).toHaveText("1");
   await expect(page.locator(".board-attention button")).toHaveCount(2);
+  await page.locator(".board-layout-trigger").click();
+  await page.locator('.board-layout-grid [data-cell="3-2"]').click();
   await card(0).press("ArrowRight");
   await expect(card(1)).toBeFocused();
   await page.keyboard.press("ArrowDown");

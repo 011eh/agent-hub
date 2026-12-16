@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { buildCards, countCards, matchesCardStatus, needsYou, runningChildCards, type CardInput } from "./cardModel";
-import { sortSessions } from "./sessionGrouping";
+import { BoardLayoutPicker } from "./BoardLayoutPicker";
+import { buildCards, compareCards, countCards, matchesCardStatus, needsYou, runningChildCards, type CardInput } from "./cardModel";
 import { derivePreview, useCardPreviews } from "./cardPreview";
 import { markCompletionSeen, useAcknowledgeCompletion, useUnseenCompletion } from "./completionAcknowledgment";
 import { api, useCatalog } from "./data";
@@ -17,11 +17,11 @@ import { useBoardGrid } from "./boardGrid";
 const copy = locale === "zh" ? {
   view: "会话视图", list: "列表", board: "卡片", attention: "需要你", unread: "未读",
   sidebar: "会话侧栏", scope: "会话范围", child: "子会话等待审批", childError: "子会话出错",
-  layout: "卡片排布", cols: "列", rows: "行", auto: "自动", resultsReady: "Codex 结果待收取", cards: "张卡片", shown: "已显示 / 全部",
+  layout: "卡片排布", cols: "列数", rows: "行数", colUnit: "列", rowUnit: "行", auto: "自动", resultsReady: "Codex 结果待收取", cards: "张卡片", shown: "已显示 / 全部",
 } : {
   view: "Session view", list: "List", board: "Cards", attention: "Needs you", unread: "Unread",
   sidebar: "Session sidebar", scope: "Session scope", child: "Subsession awaiting approval", childError: "Child error",
-  layout: "Card layout", cols: "Columns", rows: "Rows", auto: "Auto", resultsReady: "Codex results ready", cards: "cards", shown: "Shown / total",
+  layout: "Card layout", cols: "Columns", rows: "Rows", colUnit: "cols", rowUnit: "rows", auto: "Auto", resultsReady: "Codex results ready", cards: "cards", shown: "Shown / total",
 };
 
 async function loadPreview(id: string, signal: AbortSignal) {
@@ -122,7 +122,7 @@ export function SessionBoard({ status, onStatus, onOpen, now, scope, onScope, si
   const gridCards = useMemo(() => status === "error" ? catalog.filter(card =>
     card.id === selected || matchesCardStatus(card.state, card.unread, status, card.attention)) :
     status === "running" ? [...catalog.filter(card => card.id === selected || matchesCardStatus(card.state, card.unread, status, card.attention, card.runningChildren.length > 0)),
-      ...childCards].sort((a, b) => sortSessions(a.session, b.session)) : catalog, [catalog, childCards, status, selected]);
+      ...childCards].sort(compareCards) : catalog, [catalog, childCards, status, selected]);
   const { grid, gridEvents, ordered, visible, remaining, findCard } = useBoardGrid(gridCards, query, status === "error" || status === "running" ? "all" : status, limit, current?.id, !!expanded, machines);
   const countRef = useRef(0);
   countRef.current = ordered.length;
@@ -228,15 +228,10 @@ export function SessionBoard({ status, onStatus, onOpen, now, scope, onScope, si
               {copy.unread}<b>{counts.unread}</b>
             </button>
           </div>
-          <div className="board-layout" role="group" aria-label={copy.layout}>
-            {(["cols", "rows"] as const).map(axis => <label key={axis} title={copy[axis]}>{copy[axis]}
-              <select value={layout[axis]} aria-label={copy[axis]} disabled={axis === "rows" && auto} onChange={event => {
-                const next = { ...layout, [axis]: Number(event.target.value) };
-                setLayout(next); setLimit(next.cols ? next.cols * next.rows : autoPage);
-                try { localStorage.setItem(layoutKey, JSON.stringify(next)); } catch { /* storage is optional */ }
-              }}>{axis === "cols" && <option value={0}>{copy.auto}</option>}
-                {layoutChoices.map(n => <option key={n} value={n}>{n}</option>)}</select></label>)}
-          </div>
+          <BoardLayoutPicker layout={layout} copy={copy} onChange={next => {
+            setLayout(next); setLimit(next.cols ? next.cols * next.rows : autoPage);
+            try { localStorage.setItem(layoutKey, JSON.stringify(next)); } catch { /* storage is optional */ }
+          }} />
           <button type="button" className="board-new-button" onClick={onNew} title={composerText.newConversationButton + " (N)"}
             aria-label={composerText.newConversationButton}><Icon name="plus" size={14} />{composerText.newConversationButton}</button>
           <span className="board-count" role="status" title={copy.shown}>

@@ -125,7 +125,13 @@ export function buildCards(input: CardInput): CardModel[] {
       });
     }
   }
-  return cards.sort((a, b) => sortSessions(a.session, b.session));
+  return cards.sort(compareCards);
+}
+
+/** Cards that are executing, themselves or through delegated workers, come first; the rest follow the session order. */
+export function compareCards(a: CardModel, b: CardModel): number {
+  const executing = (card: CardModel) => card.state === "running" || card.state === "delegating" ? 0 : 1;
+  return executing(a) - executing(b) || sortSessions(a.session, b.session);
 }
 
 export function cardCounts(input: Omit<CardInput, "status" | "query">) {
