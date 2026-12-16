@@ -222,6 +222,37 @@ test("session opening settles after every gap page, including a cached reopen", 
   cache.close();
 });
 
+test("concurrent older-page callers wait for the same request instead of returning early", async t => {
+  const f = await fixture(t);
+  const cache = new f.data.SessionCache("s");
+  t.after(() => cache.close());
+  const response = deferred();
+  let requests = 0;
+  f.route(path => {
+    if (path.includes("before=")) {
+      requests++;
+      return response.promise;
+    }
+    throw new Error(`Unexpected request ${path}`);
+  });
+  cache.olderCursor = 9;
+  cache.update({ ...cache.value, hasOlder: true });
+  const first = cache.older();
+  const concurrent = cache.older();
+  assert.strictEqual(concurrent, first);
+  await settle();
+  assert.equal(requests, 1);
+  let settled = false;
+  first.then(() => { settled = true; });
+  await settle();
+  assert.equal(settled, false);
+  response.resolve(json(page([message("older", { sessionId: "s", seq: 1, ts: new Date(1).toISOString() })], 1, false)));
+  await Promise.all([first, concurrent]);
+  assert.equal(settled, true);
+  assert.equal(cache.value.olderRevision, 1);
+  assert.equal(cache.value.olderLoading, false);
+});
+
 test("catalog takes an independent snapshot, catches up only after subscription, and refreshes on reconnect", async t => {
   const f = await fixture(t);
   const catchup = deferred();

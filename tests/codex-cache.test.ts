@@ -67,6 +67,29 @@ test("Codex warm discovery reuses summaries without opening rollouts or writing 
   finally { mock.mock.restore(); syncBuiltinESMExports(); }
 });
 
+test("indexed history pages stay responsive while Codex discovery work is queued", async t => {
+  const { source, path, start } = await workspace(t);
+  await writeFile(path, meta() + prompt("Cached title"));
+  await start();
+  assert.equal((await source.readEvents("main", 0, 100)).items.length, 1);
+
+  const background = Promise.withResolvers<void>();
+  Object.defineProperty(source, "pending", { configurable: true, writable: true, value: background.promise });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const page = await Promise.race([
+      source.readEvents("main", 0, 100),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Indexed history waited behind the source queue")), 1000); }),
+    ]);
+    assert.equal(page.items.length, 1);
+    const tail = await source.readBefore("main", Number.MAX_SAFE_INTEGER, 100);
+    assert.equal(tail.items.length, 1);
+  } finally {
+    if (timer) clearTimeout(timer);
+    background.resolve();
+  }
+});
+
 test("Codex extends cached summaries across a partial record and preserves history and live offsets", async t => {
   const { source, path, start, emitted, summary, assertFresh } = await workspace(t);
   const initial = line(0, "session_meta", { id: "main", source: { subagent: { thread_spawn: { parent_thread_id: "parent", agent_role: "worker" } } } }) +

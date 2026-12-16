@@ -441,14 +441,13 @@ export class CodexSource implements AgentSource {
     if (!Number.isSafeInteger(since) || since < 0) throw new RangeError("since must be a nonnegative integer");
     if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("limit must be a positive integer");
     limit = Math.min(limit, 500);
-    return this.serial(async () => {
-      if (!this.index || !this.active) return { items: [], nextCursor: since, hasMore: false };
-      await this.ingestSession(nativeId);
-      const rows = this.index.rows(nativeId, since, limit + 1);
-      const items: HubEvent[] = [];
-      for (const row of rows.slice(0, limit)) items.push(await this.hydrateRow(row, nativeId));
-      return { items, nextCursor: items.at(-1)?.seq ?? since, hasMore: rows.length > limit };
-    });
+    if (!this.index || !this.active) return { items: [], nextCursor: since, hasMore: false };
+    await this.ensureIndexed(nativeId);
+    if (!this.index || !this.active) return { items: [], nextCursor: since, hasMore: false };
+    const rows = this.index.rows(nativeId, since, limit + 1);
+    const items: HubEvent[] = [];
+    for (const row of rows.slice(0, limit)) items.push(await this.hydrateRow(row, nativeId));
+    return { items, nextCursor: items.at(-1)?.seq ?? since, hasMore: rows.length > limit };
   }
 
   async *exportEvents(nativeId: string, signal: AbortSignal): AsyncGenerator<HubEvent> {
@@ -566,12 +565,11 @@ export class CodexSource implements AgentSource {
     if (!Number.isSafeInteger(before) || before < 0) throw new RangeError("before must be a nonnegative integer");
     if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("limit must be a positive integer");
     limit = Math.min(limit, 500);
-    return this.serial(async () => {
-      await this.ingestSession(nativeId);
-      const rows = this.index?.before(nativeId, before, limit + 1) ?? [];
-      const items = await Promise.all(rows.slice(0, limit).reverse().map(row => this.hydrateRow(row, nativeId)));
-      return { items, nextCursor: items[0]?.seq ?? before, hasMore: rows.length > limit };
-    });
+    await this.ensureIndexed(nativeId);
+    if (!this.index || !this.active) return { items: [], nextCursor: before, hasMore: false };
+    const rows = this.index?.before(nativeId, before, limit + 1) ?? [];
+    const items = await Promise.all(rows.slice(0, limit).reverse().map(row => this.hydrateRow(row, nativeId)));
+    return { items, nextCursor: items[0]?.seq ?? before, hasMore: rows.length > limit };
   }
 
   private ensureMeta(id: string): SessionMeta {
@@ -810,6 +808,28 @@ export class CodexSource implements AgentSource {
 
   private async ingestSession(id: string): Promise<void> {
     for (const file of this.sessionFiles.get(id) ?? []) await this.ingest(file);
+  }
+
+  private async ensureIndexed(id: string): Promise<void> {
+    // Keep cold or invalidated histories correct, while letting ordinary paging read the
+    // durable index without waiting behind a full directory discovery scan.
+    const files = this.sessionFiles.get(id);
+    if (!files?.size) return;
+    for (const file of files) {
+      if (file.tail.readOffset < file.summary.size) {
+        await this.serial(() => this.ingestSession(id));
+        return;
+      }
+      try {
+        const info = await stat(file.path);
+        if (info.size > file.summary.size) {
+          await this.serial(() => this.ingestSession(id));
+          return;
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
   }
 
   private async ingest(file: Rollout): Promise<void> {

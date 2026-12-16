@@ -5,7 +5,7 @@ import { chromium, expect } from "@playwright/test";
 import { HubStore } from "../../src/core/store.ts";
 import { HubHttpServer } from "../../src/http/server.ts";
 
-async function fixture(t, detail = "standard", messages = {}) {
+async function fixture(t, detail = "standard", messages = {}, holdGap = false) {
   const id = "test:codex:scroll-jump";
   const other = "test:codex:scroll-other";
   const ts = new Date().toISOString();
@@ -49,6 +49,8 @@ async function fixture(t, detail = "standard", messages = {}) {
   let olderStarted;
   const requestedOlder = new Promise(resolve => { olderStarted = resolve; });
   const olderGate = new Promise(resolve => { releaseOlder = resolve; });
+  let releaseGap;
+  const gapGate = new Promise(resolve => { releaseGap = resolve; });
   let olderCalls = 0;
   await page.route("**/api/sessions/*/events?**", async route => {
     const url = new URL(route.request().url());
@@ -61,10 +63,14 @@ async function fixture(t, detail = "standard", messages = {}) {
       await olderGate;
       return route.fulfill({ json: { items: older, nextCursor: 1, hasMore: false } });
     }
+    if (holdGap && query.has("since")) {
+      await gapGate;
+      return route.fulfill({ json: { items: [], nextCursor: 1049, hasMore: false } });
+    }
     return route.fulfill({ json: { items: [], nextCursor: 1049, hasMore: false } });
   });
   await page.goto(`http://127.0.0.1:${port}/#/s/${encodeURIComponent(id)}`);
-  await expect(page.getByText("Later message 49", { exact: false })).toBeVisible();
+  if (!holdGap) await expect(page.getByText("Later message 49", { exact: false })).toBeVisible();
   const timeline = page.locator(".timeline-scroll");
   const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const load = async () => {
@@ -72,12 +78,20 @@ async function fixture(t, detail = "standard", messages = {}) {
     await requestedOlder;
   };
   const switchTo = sessionId => page.evaluate(value => { location.hash = `/s/${encodeURIComponent(value)}`; }, sessionId);
-  return { page, timeline, settle, load, releaseOlder, id, other, switchTo, get olderCalls() { return olderCalls; } };
+  return { page, timeline, settle, load, releaseOlder, releaseGap, id, other, switchTo, get olderCalls() { return olderCalls; } };
 }
 
 function offset(element) {
   return element.getBoundingClientRect().top - element.closest(".timeline-scroll").getBoundingClientRect().top;
 }
+
+test("cached history remains visible while the event gap request is pending", { timeout: 30000 }, async t => {
+  const f = await fixture(t, "standard", {}, true);
+  await expect(f.page.getByText("Later message 49", { exact: false })).toBeVisible();
+  await expect(f.timeline).toHaveCSS("visibility", "visible");
+  await expect(f.timeline).toHaveAttribute("aria-busy", "false");
+  f.releaseGap();
+});
 
 test("scrolling up past a wrapping prompt and Markdown keeps the visible message steady on every frame", { timeout: 30000 }, async t => {
   const f = await fixture(t, "standard", {
@@ -116,6 +130,19 @@ test("a small upward scroll leaves follow mode even when the tail resizes", { ti
   assert.ok(Math.abs(gap - 62) < 2, `distance from bottom was ${gap}px`);
   await f.timeline.evaluate(element => { element.scrollTop = element.scrollHeight; });
   await expect(f.page.locator(".new-content")).toHaveCount(0);
+});
+
+test("an upward scroll wins over a tail resize in the same frame", { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  await f.settle();
+  await f.timeline.evaluate(element => {
+    element.scrollTop -= 32;
+    element.querySelector(".virtual-content > :last-child .message").style.marginBottom = "30px";
+  });
+  await f.settle();
+  await f.settle();
+  const gap = await f.timeline.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop);
+  assert.ok(Math.abs(gap - 62) < 2, `distance from bottom was ${gap}px`);
 });
 
 test("resizing multiple rows above the viewport preserves each frame of an upward scroll", { timeout: 30000 }, async t => {

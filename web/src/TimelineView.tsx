@@ -13,7 +13,7 @@ import { blockFailure, groupBlocks, isHookFeedback, timelineAnchorIndex, type Ti
 import { sameFailure } from "../../src/model/failures.ts";
 import { TimelineBlock } from "./components";
 import type { ComposerToken } from "./controlState";
-import { QueuedMessages, usePendingSessionActions, useSessionDelivery } from "./ControlUI";
+import { usePendingSessionActions, useSessionDelivery } from "./ControlUI";
 import type { BlockViewState, LayoutChange } from "./components";
 import { ToolGroup } from "./ToolGroup";
 import type { PathRoots } from "./toolPaths";
@@ -613,8 +613,8 @@ export function TimelineView({
   }, [data, offsets, rows, groupedRows, cache, working, pendingPrompt]);
 
   useLayoutEffect(() => {
-    if (!initial.current && (data.settled || data.error || pendingPrompt)) setInitialPositioned(true);
-  }, [data.settled, data.error, pendingPrompt]);
+    if (!initial.current && (!data.loading || data.settled || data.error || pendingPrompt)) setInitialPositioned(true);
+  }, [data.loading, data.settled, data.error, pendingPrompt]);
 
   const loadOlder = useCallback(async () => {
     if (paging.current || cache.value.olderLoading || !cache.value.hasOlder) return;
@@ -698,6 +698,16 @@ export function TimelineView({
   });
 
   function onScroll() {
+    const element = scrollRef.current;
+    if (element && follow.current) {
+      const previousTop = expectedTop.current ?? viewport.top;
+      // Stop following synchronously. ResizeObserver and layout effects can run before
+      // the animation-frame handler and otherwise pull an upward gesture back to the tail.
+      if (element.scrollTop < previousTop - 1) {
+        follow.current = false;
+        setFollowing(false);
+      }
+    }
     if (scrollFrame.current) return;
     scrollFrame.current = requestAnimationFrame(() => {
       scrollFrame.current = 0;
@@ -839,7 +849,6 @@ export function TimelineView({
             </MeasuredRow>
           ))}
         </div>
-        {delivery?.queued.length ? <MeasuredRow rowKey="queue" onHeight={onHeight}><QueuedMessages /></MeasuredRow> : null}
         <div className="timeline-tail">
           <MeasuredRow rowKey="working" onHeight={onHeight}>
             <WorkingIndicator active={working || pendingPrompt && (data.loading || initialRunning)} />

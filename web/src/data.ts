@@ -751,6 +751,7 @@ export class SessionCache extends Observable<SessionData> {
   private filling?: Promise<void>;
   private olderCursor = 0;
   private olderRequest?: object;
+  private olderFlight?: Promise<void>;
   private historyController = new AbortController();
 
   constructor(id: string) {
@@ -780,6 +781,7 @@ export class SessionCache extends Observable<SessionData> {
     this.historyController.abort();
     this.historyController = new AbortController();
     this.olderRequest = undefined;
+    this.olderFlight = undefined;
     this.filling = undefined;
     this.update({ ...this.value, olderLoading: false, settled: false });
     try {
@@ -792,8 +794,12 @@ export class SessionCache extends Observable<SessionData> {
           this.value.hasOlder &&
           this.value.timeline.firstSeq > target &&
           generation === this.generation && !this.value.olderError
-        )
+        ) {
+          const before = this.value.olderRevision;
           await this.older();
+          // A page that added nothing (superseded or discarded) must not be retried in a tight loop.
+          if (this.value.olderRevision === before) break;
+        }
       }
       if (generation !== this.generation) return;
       this.stream = new LiveStream(
@@ -867,8 +873,17 @@ export class SessionCache extends Observable<SessionData> {
     catalog.update({ ...catalog.value });
   }
 
-  async older() {
-    if (this.olderRequest || !this.value.hasOlder) return;
+  // A caller that arrives while a page is in flight must wait for that page: returning at once lets
+  // `while (...) await older()` loops spin on microtasks and starve the event loop that delivers the response.
+  older(): Promise<void> {
+    if (this.olderFlight) return this.olderFlight;
+    if (!this.value.hasOlder) return Promise.resolve();
+    const flight = this.fetchOlder().finally(() => { if (this.olderFlight === flight) this.olderFlight = undefined; });
+    this.olderFlight = flight;
+    return flight;
+  }
+
+  private async fetchOlder() {
     const request = this.olderRequest = {};
     const generation = this.generation;
     const before = this.olderCursor;
