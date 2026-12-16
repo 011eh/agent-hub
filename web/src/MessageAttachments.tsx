@@ -1,50 +1,210 @@
 import { useEffect, useRef, useState } from "react";
+import type { ComponentProps } from "react";
 import { createPortal } from "react-dom";
+import { authHeaders } from "./data";
 import { attachmentText as a } from "./strings";
 import { Icon } from "./icons";
+import "./messageAttachments.css";
 
-export interface MessageImage { src: string }
+export { messageAttachments } from "./sessionSends";
+
+export interface MessageImage { src: string; alt?: string }
 export interface MessageFile { name: string; path: string }
 
-function ImageViewer({ images, initial, onClose }: { images: MessageImage[]; initial: number; onClose: () => void }) {
+function useAttachmentSrc(src: string, enabled = true) {
+  const [loaded, setLoaded] = useState<{ path: string; url?: string; failed?: boolean }>();
+  const authenticated = /^\/api\/(?:uploads\/[^/?#]+|sessions\/[^/?#]+\/images\/\d+)$/.test(src) || src.startsWith("/api/files/image?");
+  const needsToken = authenticated && Boolean(authHeaders().Authorization);
+  useEffect(() => {
+    if (!enabled || !needsToken) return;
+    // Image elements cannot send the hub's Bearer header.
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    async function load() {
+      const response = await fetch(src, { headers: authHeaders(), signal: controller.signal, mode: "same-origin", redirect: "error" });
+      if (!response.ok || !/^image\/(png|jpeg|gif|webp|bmp|svg\+xml)(?:;|$)/i.test(response.headers.get("content-type") ?? "")) {
+        await response.body?.cancel();
+        setLoaded({ path: src, failed: true });
+        return;
+      }
+      const blob = await response.blob();
+      if (controller.signal.aborted) return;
+      objectUrl = URL.createObjectURL(blob);
+      setLoaded({ path: src, url: objectUrl });
+    }
+    void load().catch(() => { if (!controller.signal.aborted) setLoaded({ path: src, failed: true }); });
+    return () => { controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
+  }, [src, needsToken, enabled]);
+  return {
+    url: needsToken ? enabled ? loaded?.path === src ? loaded.url : undefined : undefined : src,
+    failed: loaded?.path === src && loaded.failed === true,
+  };
+}
+
+export function AttachmentImage({ src, ...props }: ComponentProps<"img"> & { src: string }) {
+  const { url } = useAttachmentSrc(src);
+  return <img {...props} src={url} />;
+}
+
+export function ImageViewer({ images, initial, onClose }: { images: MessageImage[]; initial: number; onClose: () => void }) {
   const [index, setIndex] = useState(initial);
+  const currentIndex = Math.min(index, images.length - 1);
+  const [zoom, setZoom] = useState(1);
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  const [panel, setPanel] = useState<{ width: number; height: number }>();
   const dialog = useRef<HTMLDialogElement>(null);
   const close = useRef<HTMLButtonElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
+  const image = useRef<HTMLImageElement>(null);
+  const drag = useRef<{ pointer: number; x: number; y: number; left: number; top: number } | undefined>(undefined);
+  const zoomBy = (step: number) => setZoom(value => Math.min(6, Math.max(1, Math.round((value + step) * 100) / 100)));
   useEffect(() => {
     const previous = document.activeElement;
     const element = dialog.current!;
     element.showModal(); close.current?.focus();
-    return () => { element.close(); if (previous instanceof HTMLElement && previous.isConnected) previous.focus(); };
+    return () => { element.close(); if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true }); };
   }, []);
-  const move = (step: number) => setIndex(value => (value + step + images.length) % images.length);
-  return createPortal(<dialog ref={dialog} className="image-viewer" aria-label={a.imageViewer}
+  // The panel wraps the image. While browsing it only grows, so the arrows stay put.
+  const measure = (reset = false) => {
+    const pane = viewport.current;
+    const img = image.current;
+    if (!pane || !img?.naturalWidth) return;
+    const compact = innerWidth <= 480;
+    const maxWidth = compact ? innerWidth - 16 : Math.min(innerWidth * 0.8, 1100);
+    const maxHeight = compact ? innerHeight - 16 : innerHeight * 0.8;
+    // Space taken by the controls around the image, plus a 24px margin.
+    const chromeX = dialog.current!.offsetWidth - pane.offsetWidth + 24;
+    const chromeY = dialog.current!.offsetHeight - pane.offsetHeight + 24;
+    const ratio = Math.min(1, Math.max(1, maxWidth - chromeX) / img.naturalWidth, Math.max(1, maxHeight - chromeY) / img.naturalHeight);
+    const width = ratio * img.naturalWidth, height = ratio * img.naturalHeight;
+    setSize({ width, height });
+    setPanel(previous => ({
+      width: Math.min(maxWidth, Math.max(360, width + chromeX, reset ? 0 : previous?.width ?? 0)),
+      height: Math.min(maxHeight, Math.max(280, height + chromeY, reset ? 0 : previous?.height ?? 0)),
+    }));
+  };
+  useEffect(() => {
+    const pane = viewport.current!;
+    const wheel = (event: WheelEvent) => {
+      event.preventDefault();
+      zoomBy(-Math.sign(event.deltaY) * 0.25);
+    };
+    pane.addEventListener("wheel", wheel, { passive: false });
+    const resize = () => measure(true);
+    window.addEventListener("resize", resize);
+    return () => { pane.removeEventListener("wheel", wheel); window.removeEventListener("resize", resize); };
+  }, []);
+  useEffect(() => {
+    const pane = viewport.current!;
+    pane.scrollTo((pane.scrollWidth - pane.clientWidth) / 2, (pane.scrollHeight - pane.clientHeight) / 2);
+  }, [index, zoom, size]);
+  const move = (step: number) => {
+    if (images.length < 2) return;
+    setZoom(1);
+    setIndex(value => (value + step + images.length) % images.length);
+  };
+  return createPortal(<dialog ref={dialog} className={`image-viewer ${images.length > 1 ? "has-many" : ""}`} style={panel} aria-label={a.imageViewer}
     onCancel={event => { event.preventDefault(); onClose(); }}
     onClick={event => { if (event.target === event.currentTarget) onClose(); }}
     onKeyDown={event => {
       event.stopPropagation();
-      if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); move(event.key === "ArrowLeft" ? -1 : 1); }
+      if (event.key === "+" || event.key === "=") zoomBy(0.25);
+      else if (event.key === "-") zoomBy(-0.25);
+      else if (event.key === "0") setZoom(1);
+      else if (event.target !== viewport.current || zoom === 1) {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        move(event.key === "ArrowLeft" ? -1 : 1);
+      } else return;
+      event.preventDefault();
     }}>
     <button ref={close} type="button" className="viewer-close" aria-label={a.closeViewer} onClick={onClose}><Icon name="x" size={24} /></button>
     {images.length > 1 ? <button type="button" className="viewer-previous" aria-label={a.previousImage} onClick={() => move(-1)}><Icon name="arrowLeft" size={24} /></button> : null}
-    <img src={images[index].src} alt={a.image.replace("{n}", String(index + 1))} />
+    <div ref={viewport} className="viewer-viewport" role="region" tabIndex={0} aria-label={a.imageArea}
+      onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+      <div className="viewer-canvas" onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+        <AttachmentImage ref={image} src={images[currentIndex].src} alt={images[currentIndex].alt || a.image.replace("{n}", String(currentIndex + 1))} draggable={false}
+          onLoad={() => measure()}className={zoom > 1 ? "viewer-zoomed" : undefined}
+          style={size.width ? { width: size.width * zoom, height: size.height * zoom } : undefined}
+          onClick={() => { if (zoom === 1) setZoom(2); }}
+          onPointerDown={event => {
+            if (zoom === 1 || event.button !== 0) return;
+            const pane = viewport.current!;
+            drag.current = { pointer: event.pointerId, x: event.clientX, y: event.clientY, left: pane.scrollLeft, top: pane.scrollTop };
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={event => {
+            const start = drag.current;
+            if (start?.pointer === event.pointerId) viewport.current?.scrollTo(start.left + start.x - event.clientX, start.top + start.y - event.clientY);
+          }}
+          onLostPointerCapture={() => { drag.current = undefined; }} />
+      </div>
+    </div>
     {images.length > 1 ? <button type="button" className="viewer-next" aria-label={a.nextImage} onClick={() => move(1)}><Icon name="arrowLeft" size={24} /></button> : null}
-    <span className="viewer-count" role="status">{index + 1} / {images.length}</span>
+    <div className="viewer-toolbar">
+      <button type="button" aria-label={a.zoomOut} title={a.zoomOut} disabled={zoom === 1} onClick={() => zoomBy(-0.25)}>−</button>
+      <output>{Math.round(zoom * 100)}%</output>
+      <button type="button" aria-label={a.zoomIn} title={a.zoomIn} disabled={zoom === 6} onClick={() => zoomBy(0.25)}><Icon name="plus" size={19} /></button>
+      <button type="button" aria-label={a.resetZoom} title={a.resetZoom} onClick={() => setZoom(1)}><Icon name="refresh" size={19} /></button>
+      {images.length > 1 ? <span className="viewer-count" role="status">{currentIndex + 1} / {images.length}</span> : null}
+    </div>
   </dialog>, document.body);
 }
 
-// Natural image sizes by source. The virtual timeline remounts rows while scrolling; giving the
-// image its size up front keeps the row from growing again after every remount.
-const imageSizes = new Map<string, { width: number; height: number }>();
+function MessageThumbnail({ image, index, onOpen, onFailure }: { image: MessageImage; index: number; onOpen: () => void; onFailure: () => void }) {
+  const button = useRef<HTMLButtonElement>(null);
+  const [visible, setVisible] = useState(false);
+  const { src, alt } = image;
+  const { url, failed } = useAttachmentSrc(src, visible);
+  const [source, setSource] = useState<{ path: string; url?: string; ready?: boolean }>({ path: src, url });
+  const [failure, setFailure] = useState<string>();
+  const hidden = !source.ready && (failed || failure === src);
+  useEffect(() => {
+    if (failed || failure === src) onFailure();
+  }, [failed, failure, src, onFailure]);
+  useEffect(() => {
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      setVisible(true);
+      observer.disconnect();
+    }, { rootMargin: "160px" });
+    observer.observe(button.current!);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    if (!url || url === source.url) return;
+    if (!source.ready) {
+      setSource({ path: src, url });
+      return;
+    }
+    let cancelled = false;
+    const image = new Image();
+    image.src = url;
+    // Keep a decoded upload visible while its recorded session source loads.
+    void image.decode().then(() => {
+      if (cancelled) return;
+      setSource({ path: src, url, ready: true });
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [src, url, source.url, source.ready]);
+  return <button ref={button} type="button" className={`message-thumbnail${source.ready ? " is-loaded" : ""}`} hidden={hidden}
+    aria-label={a.openImage.replace("{n}", String(index + 1))} onClick={onOpen}>
+    {hidden ? null : <img src={source.url} alt={alt || a.image.replace("{n}", String(index + 1))} loading="lazy" decoding="async" width={240} height={160}
+      onLoad={() => setSource(value => ({ ...value, ready: true }))}
+      onError={() => { if (!source.ready) setFailure(src); }} />}
+  </button>;
+}
 
 export function MessageImages({ images = [] }: { images?: MessageImage[] }) {
   const [viewer, setViewer] = useState<number>();
+  const [failed, setFailed] = useState<Set<number>>(() => new Set());
   if (!images.length) return null;
+  const visible = images.flatMap((image, index) => failed.has(index) ? [] : [{ image, index }]);
+  const markFailed = (index: number) => setFailed(value => value.has(index) ? value : new Set(value).add(index));
+  const viewerImages = visible.map(value => value.image);
+  const viewerInitial = viewer === undefined ? -1 : visible.findIndex(value => value.index === viewer);
   return <>
-    <div className="message-images">{images.map((image, index) => <button type="button" key={`${image.src}-${index}`} aria-label={a.openImage.replace("{n}", String(index + 1))} onClick={() => setViewer(index)}>
-      <img src={image.src} alt={a.image.replace("{n}", String(index + 1))} {...imageSizes.get(image.src)}
-        onLoad={event => { const { naturalWidth: width, naturalHeight: height } = event.currentTarget; if (width && height) imageSizes.set(image.src, { width, height }); }} />
-    </button>)}</div>
-    {viewer !== undefined ? <ImageViewer images={images} initial={viewer} onClose={() => setViewer(undefined)} /> : null}
+    <div className="message-images">{visible.map(({ image, index }) => <MessageThumbnail key={index} image={image} index={index} onOpen={() => setViewer(index)} onFailure={() => markFailed(index)} />)}</div>
+    {viewerInitial >= 0 ? <ImageViewer images={viewerImages} initial={viewerInitial} onClose={() => setViewer(undefined)} /> : null}
   </>;
 }
 

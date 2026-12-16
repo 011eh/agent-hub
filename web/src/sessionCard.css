@@ -1,0 +1,249 @@
+.session-card {
+  --sc-tone: var(--surface);
+  --sc-background: color-mix(in srgb, var(--surface) 94%, var(--sc-tone));
+  --sc-stripe: var(--border);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: var(--board-cell-h, 186px);
+  padding: 12px 15px 10px 17px;
+  overflow: hidden;
+  cursor: pointer;
+  background: var(--sc-background);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: var(--shadow-sm);
+  font-variant-numeric: tabular-nums;
+  transition: transform var(--motion-short) var(--ease);
+}
+.session-card::before {
+  content: "";
+  position: absolute;
+  inset: 14px auto 14px 0;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--sc-stripe);
+  transition: background-color var(--motion-dialog) var(--ease);
+}
+/* --sc-tone tints the whole card faintly, so state reads at a glance without the stripe. */
+.session-card:is([data-state="running"], .is-unread) { --sc-stripe: var(--running); --sc-tone: var(--running); }
+.session-card[data-state="delegating"] { --sc-stripe: linear-gradient(var(--running), var(--kind-1)); --sc-tone: var(--running); }
+.session-card[data-state="waiting"] { --sc-stripe: var(--waiting); --sc-tone: var(--waiting); }
+/* Stalled: a dashed stripe, so it reads as "stopped moving" rather than "needs approval". */
+.session-card[data-state="stalled"] { --sc-stripe: repeating-linear-gradient(var(--warning) 0 6px, transparent 6px 10px); --sc-tone: var(--warning); }
+.session-card[data-state="error"],
+.session-card[data-child-error="true"]:is([data-state="idle"], [data-state="completed"]) { --sc-stripe: var(--error); --sc-tone: var(--error); }
+.session-card[data-state="offline"] { --sc-stripe: var(--faint); --sc-tone: var(--surface-2); opacity: .75; }
+.session-card:hover:not([data-state="offline"]) {
+  --sc-background: color-mix(in srgb, var(--surface) 94%, var(--sc-tone, var(--accent)));
+  box-shadow: var(--shadow);
+  transform: translateY(-1px);
+}
+.session-card.is-selected {
+  border-color: var(--accent);
+  outline: 1px solid var(--accent);
+  transform: translateY(-1px);
+}
+.session-card:focus-visible, .session-card :focus-visible, .sc-request:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.sc-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-mono { font: 12px/1.45 var(--font-mono); }
+.sc-heading, .sc-meta, .sc-actions, .sc-action, .sc-child, .sc-footer, .sc-footer > span, .sc-buttons {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.sc-heading { position: relative; height: 20px; gap: var(--space-2); }
+.sc-heading h2 { flex: 1; margin: 0; font-size: 14px; font-weight: 600; line-height: 20px; }
+.sc-stalled { display: inline-flex; color: var(--warning); }
+.sc-heading .sc-stalled { flex: 0 0 var(--space-2); min-width: 0; justify-content: center; }
+.sc-actions {
+  position: absolute;
+  right: 20px;
+  padding-left: 20px;
+  gap: 2px;
+  background: linear-gradient(to right, transparent, var(--sc-background) 18px);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(4px);
+  transition: opacity var(--motion-short) var(--ease), transform var(--motion-short) var(--ease);
+}
+.session-card:is(:hover, :focus-within, .is-selected, .is-unread) .sc-actions { opacity: 1; pointer-events: auto; transform: none; }
+.sc-actions button {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  color: var(--muted);
+  background: transparent;
+  border-radius: var(--radius);
+}
+.sc-actions button:hover { color: var(--accent-text); background: var(--accent-soft); }
+@media (any-pointer: coarse), (hover: none) {
+  .sc-actions { opacity: 1; pointer-events: auto; transform: none; }
+  .sc-actions button { width: 30px; height: 28px; }
+}
+.sc-meta { height: 18px; margin: 4px 0 7px; font-size: 12px; color: var(--muted); }
+.sc-meta time { flex: none; color: var(--faint); }
+.sc-meta .context-compact { margin-left: auto; }
+.sc-meta .machine-badge.is-compact {
+  min-height: 18px;
+  max-width: 46%;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--machine-color) 11%, transparent);
+  font-size: 11px;
+}
+.sc-body {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--text-sm);
+}
+.sc-appear { animation: sc-appear var(--motion-pop) var(--ease); }
+.sc-prompt { color: var(--muted); font-size: 12px; }
+.sc-action { min-height: 23px; }
+@keyframes sc-appear { from { opacity: 0; } }
+.sc-details, .sc-footer { color: var(--muted); font-size: 12px; line-height: 16px; }
+.sc-footer { gap: 6px; margin-top: 4px; padding-top: 3px; border-top: 1px solid var(--border); white-space: nowrap; }
+.sc-footer .status-dot { margin-left: 2px; }
+.sc-footer .sc-child-error { min-width: 0; flex: 1; gap: 4px; color: var(--counter-error); }
+.sc-child-error b { flex: none; max-width: 42%; }
+.sc-counts, .sc-counts > span { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+.sc-counts { margin-left: auto; min-width: 0; overflow: hidden; }
+.sc-codex-results {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex: none;
+  margin-top: 2px;
+  padding-top: 1px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 16px;
+}
+.sc-codex-results .codex-results-actions { gap: 2px; }
+.sc-codex-results .codex-results-actions button { padding: 2px 4px; }
+.sc-reply, .sc-problem {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  line-height: 18px;
+}
+/* Markdown reply: fills the space left in the cell and fades out where it is cropped. */
+.sc-reply.sc-md {
+  display: block;
+  flex: 1 1 0;
+  min-height: 0;
+  -webkit-line-clamp: unset;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent);
+  user-select: none;
+}
+.sc-md .markdown { font-size: 12.5px; line-height: 18px; color: var(--text); }
+.sc-md .markdown p { margin: 0 0 4px; white-space: normal; }
+.sc-md .markdown :is(h1, h2, h3, h4, h5, h6) { margin: 6px 0 2px; font-size: 13px; line-height: 18px; }
+.sc-md .markdown > :first-child { margin-top: 0; }
+.sc-md .markdown :is(ul, ol) { margin: 0 0 4px; padding-left: 18px; }
+.sc-md .markdown li { margin: 0; }
+.sc-md .markdown li > p { margin: 0; }
+.sc-md .markdown blockquote { margin: 0 0 4px; padding-left: 8px; border-left: 2px solid var(--border); color: var(--muted); }
+.sc-md .markdown hr { margin: 6px 0; }
+.sc-md .markdown :not(pre) > code { font-size: 11.5px; padding: 0 3px; border-radius: 4px; background: var(--surface-2); }
+.sc-md .markdown pre { margin: 0 0 4px; padding: 4px 7px; border-radius: var(--radius); background: var(--surface-2); font: 11.5px/15px var(--font-mono); overflow: hidden; }
+.sc-md .code-toolbar { display: none; }
+.sc-md .code-fence { margin: 0 0 4px; }
+.sc-md .markdown-table { margin: 0 0 4px; overflow: hidden; }
+.sc-md .markdown table { font-size: 11.5px; line-height: 16px; }
+.sc-md .markdown :is(th, td) { padding: 1px 6px; }
+.sc-md img { display: none; }
+.session-card[data-state="completed"] .sc-body { gap: 2px; }
+.session-card[data-state="completed"] .sc-prompt { line-height: 16px; }
+.session-card[data-state="completed"] .sc-reply { -webkit-line-clamp: 3; line-height: 17px; }
+.sc-result { margin-top: auto; }
+.sc-problem { color: var(--counter-error); font-family: var(--font-mono); -webkit-line-clamp: 2; }
+.sc-warning { color: var(--warning); }
+.sc-delegating { font-size: 12px; line-height: 16px; color: color-mix(in srgb, var(--kind-1) 68%, var(--text)); }
+.sc-child { background: var(--surface-2); padding: 0 8px; height: 22px; border-radius: var(--radius-sm); font-size: 11.5px; }
+.sc-child b { font-weight: 500; max-width: 36%; }
+.sc-child .sc-mono { flex: 1; color: var(--muted); font-size: 11px; }
+.sc-buttons { margin-top: 4px; }
+.sc-buttons button { font-size: 12px; }
+.sc-approvals, .sc-request { display: flex; flex-direction: column; gap: 3px; min-width: 0; min-height: 0; }
+.sc-request > .sc-line { color: var(--muted); font-size: 11px; line-height: 15px; flex: none; }
+.sc-request > .sc-warning { color: var(--warning); font-size: 11.5px; }
+.sc-command {
+  margin: 0;
+  padding: 4px 7px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 11.5px/15px var(--font-mono);
+  user-select: text;
+  cursor: text;
+}
+.sc-approvals:not(.is-expanded) .sc-command { min-height: 23px; max-height: 53px; overflow: auto; overscroll-behavior: contain; }
+.sc-approvals .text-button { align-self: start; }
+.sc-approvals:not(.is-expanded) .approval-actions { flex-wrap: nowrap; margin: 0; gap: 4px; }
+.sc-approvals:not(.is-expanded) .approval-action {
+  padding: 2px 5px;
+  min-height: 25px;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.sc-approvals .approval-action kbd { font-size: 11px; }
+.sc-approvals .approval-accept { background: var(--accent); color: var(--on-accent); }
+.sc-approvals:not(.is-expanded) .approval-actions:has(button:nth-child(4)) kbd { display: none; }
+.sc-approvals:not(.is-expanded) .inline-error {
+  position: absolute;
+  max-width: 90%;
+  inset: auto 12px 7px;
+  padding: 4px;
+  background: var(--surface);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.sc-approvals.is-expanded { gap: var(--space-3); }
+.sc-approvals.is-expanded .sc-command { font-size: var(--text-sm); line-height: 1.5; padding: var(--space-3); }
+.sc-approvals.is-expanded .sc-request > .sc-line { font-size: 12px; white-space: normal; overflow-wrap: anywhere; }
+/* Larger cells (few cards, big screen) show more text instead of leaving the card empty. */
+@container board-card (min-height: 240px) {
+  .sc-reply, .session-card[data-state="completed"] .sc-reply { -webkit-line-clamp: 7; }
+  .sc-prompt { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  .sc-problem { -webkit-line-clamp: 4; }
+  .sc-approvals:not(.is-expanded) .sc-command { max-height: 110px; }
+}
+@container board-card (min-height: 320px) {
+  .sc-reply, .session-card[data-state="completed"] .sc-reply { -webkit-line-clamp: 11; }
+  .sc-prompt { -webkit-line-clamp: 3; }
+  .sc-heading h2 { font-size: 15px; }
+  .sc-approvals:not(.is-expanded) .sc-command { max-height: 170px; }
+}
+@container board-card (min-height: 400px) {
+  .sc-reply, .session-card[data-state="completed"] .sc-reply { -webkit-line-clamp: 16; }
+}
+@container board-card (min-width: 460px) {
+  .sc-body { font-size: 13.5px; }
+  .sc-reply { line-height: 20px; }
+}
+@media (max-width: 380px) {
+  .sc-approvals:not(.is-expanded) .approval-action kbd { display: none; }
+  .sc-approvals:not(.is-expanded) .approval-action, .sc-buttons button { font-size: 11px; padding-inline: 3px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-card, .session-card::before, .sc-actions, .sc-body { transition: none; animation: none; }
+  .session-card:is(:hover, .is-selected):not([data-state="offline"]) { transform: none; }
+}
+.sc-child[data-waiting="true"] { color: var(--warning); background: color-mix(in srgb, var(--warning) 10%, var(--surface-2)); }

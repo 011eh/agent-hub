@@ -4,8 +4,12 @@ import type { SettingsErrorResponse, SettingsView, PeerSettingsEntry } from "../
 import type { PeerTestResult } from "../../src/model/system";
 import { Icon } from "./icons";
 import { machineDisplayName } from "./MachineBadge";
-import { builtInMachineIcons, defaultMachineColor, isBuiltInMachineIcon } from "./model";
-import { settingsText as t } from "./strings";
+import { builtInMachineIcons, defaultMachineColor, isBuiltInMachineIcon, type MachineMeta } from "./model";
+import { authHeaders } from "./data";
+import { settingsText as t, text } from "./strings";
+import { ActivityDetailSelect } from "./ActivityDetailSelect";
+import { fontSizes, setFontSize, useFontSize, type FontSize } from "./fontSize";
+import { previewSound, setSoundReminders, useSoundReminders } from "./soundReminders";
 
 type WindowRow = { id: number; key: string; value: string };
 type Draft = {
@@ -20,6 +24,7 @@ type Draft = {
   olderAfterDays: string;
   directorySessionLimit: string;
   collapseInactiveDirectories: boolean;
+  lanControl?: boolean;
 };
 type SaveState = { kind: "idle" } | { kind: "saving" } | { kind: "saved" } | { kind: "error"; message: string };
 type TestState = { kind: "idle" } | { kind: "testing" } | { kind: "done"; result: PeerTestResult };
@@ -39,6 +44,7 @@ function toDraft(view: SettingsView): Draft {
     olderAfterDays: String(value.olderAfterDays),
     directorySessionLimit: String(value.directorySessionLimit),
     collapseInactiveDirectories: value.collapseInactiveDirectories,
+    lanControl: value.control?.lan,
   };
 }
 /** Numbers stay strings when they do not parse, so the server reports them as field errors. */
@@ -54,6 +60,7 @@ function toBody(draft: Draft) {
     olderAfterDays: numeric(draft.olderAfterDays),
     directorySessionLimit: numeric(draft.directorySessionLimit),
     collapseInactiveDirectories: draft.collapseInactiveDirectories,
+    ...(draft.lanControl !== undefined ? { control: { lan: draft.lanControl } } : {}),
   };
 }
 const comparable = (draft: Draft) => JSON.stringify(toBody(draft));
@@ -87,6 +94,54 @@ const swatchStyle = (color: string) => ({ "--swatch": swatchColor(color) }) as C
 
 /** A short pick list; other presets and #rrggbb values from the config file still appear when set. */
 const pickerColors: readonly string[] = ["blue", "teal", "purple", "orange", "pink"];
+const sections = [
+  { id: "settings-section-appearance", label: t.machineAppearance },
+  { id: "settings-section-session-list", label: t.sessionList },
+  { id: "settings-section-security", label: t.securityNodes },
+  { id: "settings-section-readonly", label: t.readOnlyInfo },
+] as const;
+type SectionId = typeof sections[number]["id"];
+
+export function BrowserPreferences() {
+  const soundReminders = useSoundReminders();
+  const [soundUnavailable, setSoundUnavailable] = useState(false);
+  const fontSize = useFontSize();
+  const fontLabels: Record<FontSize, string> = { small: t.fontSizeSmall, standard: t.fontSizeStandard, large: t.fontSizeLarge };
+  return <div className="settings-local-preferences" role="group" aria-label={t.browserPreferences}>
+    <div className="settings-local-preference-row">
+      <label htmlFor="settings-font-size">{t.fontSize}</label>
+      <select id="settings-font-size" className="settings-input" value={fontSize} onChange={event => setFontSize(event.target.value as FontSize)}>
+        {fontSizes.map(value => <option key={value} value={value}>{fontLabels[value]}</option>)}
+      </select>
+    </div>
+    <p className="system-secondary settings-hint">{t.fontSizeHint}</p>
+    <div className="settings-local-preference-row">
+      <label htmlFor="settings-activity-detail">{text.activityDetail}</label>
+      <ActivityDetailSelect id="settings-activity-detail" />
+    </div>
+    <p className="system-secondary settings-hint">{t.activityDetailHint}</p>
+    <div className="settings-local-preference-row settings-sound-reminders">
+      <label className="settings-checkbox" htmlFor="settings-sound-reminders">
+        <input id="settings-sound-reminders" type="checkbox" checked={soundReminders}
+          aria-describedby="settings-sound-reminders-hint"
+          onChange={event => {
+            setSoundReminders(event.target.checked);
+            setSoundUnavailable(false);
+          }} />
+        <span>{t.soundReminders}</span>
+      </label>
+      <button type="button" className="text-button" onClick={async () => setSoundUnavailable(!(await previewSound("completion")))}>
+        {t.previewCompletionSound}
+      </button>
+      <button type="button" className="text-button" onClick={async () => setSoundUnavailable(!(await previewSound("approval")))}>
+        {t.previewApprovalSound}
+      </button>
+    </div>
+    <p id="settings-sound-reminders-hint" className="system-secondary settings-hint">{t.soundRemindersHint}</p>
+    {soundUnavailable && <p className="system-secondary settings-hint" role="status">{t.soundUnavailable}</p>}
+    <p className="system-secondary settings-hint">{t.browserPreferencesHint}</p>
+  </div>;
+}
 
 /** Same-size round swatches: "default" (empty value, assigned by the hub) and a few distinct colors. */
 function ColorPicker({ id, label, value, auto, invalid, onChange }: { id: string; label: string; value: string; auto: string; invalid?: boolean; onChange: (value: string) => void }) {
@@ -97,11 +152,15 @@ function ColorPicker({ id, label, value, auto, invalid, onChange }: { id: string
   </div>;
 }
 
-/** Built-in SVG icons plus a free-text field for an emoji or up to 4 characters. */
+/**
+ * Built-in SVG icons plus a free-text field for an emoji or up to 4 characters. An empty fallback adds a "default"
+ * choice that stores no icon.
+ */
 function IconPicker({ id, label, value, fallback, invalid, onChange }: { id: string; label: string; value: string; fallback: string; invalid?: boolean; onChange: (value: string) => void }) {
   const effective = value.trim() || fallback;
-  const builtIn = isBuiltInMachineIcon(effective);
+  const builtIn = !effective || isBuiltInMachineIcon(effective);
   return <div id={id} className="icon-picker" role="group" aria-label={label}>
+    {fallback ? null : <button type="button" className={`icon-choice icon-auto ${effective ? "" : "is-selected"}`} aria-pressed={!effective} title={t.peerIconAutoTitle} onClick={() => onChange("")}>{t.colorAuto}</button>}
     {builtInMachineIcons.map(name => <button key={name} type="button" className={`icon-choice ${effective === name ? "is-selected" : ""}`} aria-pressed={effective === name} aria-label={t.iconNames[name]} title={t.iconNames[name]} onClick={() => onChange(name)}><Icon name={name} size={15} /></button>)}
     <input className={`settings-input icon-custom ${builtIn ? "" : "is-selected"}`} value={builtIn ? "" : value} placeholder={t.iconCustomPlaceholder} maxLength={16} spellCheck={false} aria-label={t.iconCustom} title={t.iconCustom} aria-invalid={invalid || undefined} onChange={event => onChange(event.target.value || fallback)} />
   </div>;
@@ -116,10 +175,16 @@ function ReadOnlyRow({ label, children, env }: { label: string; children: ReactN
 
 type PeerResult = { kind: "ok"; view: SettingsView } | { kind: "invalid"; fields: Record<string, string> } | { kind: "error"; message: string };
 
-/** Sends one peer change (add, edit, enable/disable or delete) through PUT /api/system/settings. */
-async function putPeer(peer: Record<string, unknown>): Promise<PeerResult> {
+export function settingsPaths(machine: string) {
+  const base = machine ? `/api/machines/${encodeURIComponent(machine)}/settings` : "/api/system";
+  return { settings: machine ? base : `${base}/settings`, test: `${base}/peers/test` };
+}
+
+type SettingsPaths = ReturnType<typeof settingsPaths>;
+
+async function putPeer(path: string, peer: Record<string, unknown>): Promise<PeerResult> {
   try {
-    const response = await fetch("/api/system/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ peers: [peer] }) });
+    const response = await fetch(path, { method: "PUT", headers: { ...authHeaders(), "content-type": "application/json" }, body: JSON.stringify({ peers: [peer] }) });
     if (response.status === 400) {
       const body = await response.json() as SettingsErrorResponse;
       return { kind: "invalid", fields: body.fields ?? { peers: body.error } };
@@ -154,13 +219,13 @@ function localizedTestResult(result: PeerTestResult): string {
 }
 
 /** Test-connection button; for a saved peer an empty token makes the server use the stored token. */
-function TestButton({ url, token, name }: { url: string; token: string; name?: string }) {
+function TestButton({ path, url, token, name }: { path: string; url: string; token: string; name?: string }) {
   const [state, setState] = useState<TestState>({ kind: "idle" });
   useEffect(() => setState({ kind: "idle" }), [url, token]);
   const test = async () => {
     setState({ kind: "testing" });
     try {
-      const response = await fetch("/api/system/peers/test", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url: url.trim(), token, name }) });
+      const response = await fetch(path, { method: "POST", headers: { ...authHeaders(), "content-type": "application/json" }, body: JSON.stringify({ url: url.trim(), token, name }) });
       if (!response.ok) {
         const body = await response.json().catch(() => ({})) as { error?: string };
         setState({ kind: "done", result: { ok: false, category: "bad_response", raw: body.error ?? `HTTP ${response.status}` } });
@@ -178,9 +243,9 @@ function TestButton({ url, token, name }: { url: string; token: string; name?: s
   </span>;
 }
 
-const emptyAdd = { name: "", url: "", token: "", label: "", color: "", icon: "server" };
+const emptyAdd = { name: "", url: "", token: "", label: "", color: "", icon: "" };
 
-function AddPeerForm({ onSaved }: { onSaved: (view: SettingsView) => void }) {
+function AddPeerForm({ paths, onSaved }: { paths: SettingsPaths; onSaved: (view: SettingsView) => void }) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(emptyAdd);
   const [errors, setErrors] = useState<Partial<Record<PeerInput, string>>>({});
@@ -189,7 +254,7 @@ function AddPeerForm({ onSaved }: { onSaved: (view: SettingsView) => void }) {
   const close = () => { setDraft(emptyAdd); setErrors({}); setMessage(""); setOpen(false); };
   const submit = async () => {
     setSaving(true);
-    const result = await putPeer({ _action: "add", name: draft.name.trim(), url: draft.url.trim(), token: draft.token.trim(), ...(draft.label.trim() ? { label: draft.label.trim() } : {}), ...(draft.color.trim() ? { color: draft.color.trim() } : {}), icon: draft.icon });
+    const result = await putPeer(paths.settings, { _action: "add", name: draft.name.trim(), url: draft.url.trim(), token: draft.token.trim(), ...(draft.label.trim() ? { label: draft.label.trim() } : {}), ...(draft.color.trim() ? { color: draft.color.trim() } : {}), icon: draft.icon });
     setSaving(false);
     if (result.kind === "ok") { onSaved(result.view); close(); return; }
     if (result.kind === "invalid") { setErrors(peerFieldErrors(result.fields)); setMessage(t.invalid); }
@@ -210,21 +275,21 @@ function AddPeerForm({ onSaved }: { onSaved: (view: SettingsView) => void }) {
         <Field id="peer-add-color" label={t.machineColor} hint={t.machineColorHint} error={errors.color}>
           <ColorPicker id="peer-add-color" label={t.machineColor} value={draft.color} auto={defaultMachineColor(draft.name.trim())} invalid={Boolean(errors.color)} onChange={color => setDraft(value => ({ ...value, color }))} />
         </Field>
-        <Field id="peer-add-icon" label={t.machineIcon} hint={t.machineIconHint} error={errors.icon}>
-          <IconPicker id="peer-add-icon" label={t.machineIcon} value={draft.icon} fallback="server" invalid={Boolean(errors.icon)} onChange={icon => setDraft(value => ({ ...value, icon }))} />
+        <Field id="peer-add-icon" label={t.machineIcon} hint={t.peerIconHint} error={errors.icon}>
+          <IconPicker id="peer-add-icon" label={t.machineIcon} value={draft.icon} fallback="" invalid={Boolean(errors.icon)} onChange={icon => setDraft(value => ({ ...value, icon }))} />
         </Field>
       </div>
       <div className="settings-actions">
         <button type="submit" className="settings-save">{saving ? t.saving : t.peerAdd}</button>
         <button type="button" className="text-button" onClick={close}>{t.peerCancel}</button>
-        <TestButton url={draft.url} token={draft.token} />
+        <TestButton path={paths.test} url={draft.url} token={draft.token} />
         <span className="settings-status is-error" role="status" aria-live="polite">{message}</span>
       </div>
     </fieldset>
   </form>;
 }
 
-function PeerRow({ peer, readOnly, onSaved }: { peer: PeerSettingsEntry; readOnly: boolean; onSaved: (view: SettingsView) => void }) {
+function PeerRow({ paths, peer, readOnly, onSaved }: { paths: SettingsPaths; peer: PeerSettingsEntry; readOnly: boolean; onSaved: (view: SettingsView) => void }) {
   const [mode, setMode] = useState<"view" | "edit" | "delete">("view");
   const [draft, setDraft] = useState({ url: peer.url, token: "", label: peer.label, color: peer.color, icon: peer.icon });
   const [errors, setErrors] = useState<Partial<Record<PeerInput, string>>>({});
@@ -235,7 +300,7 @@ function PeerRow({ peer, readOnly, onSaved }: { peer: PeerSettingsEntry; readOnl
   const run = async (change: Record<string, unknown>, done: () => void) => {
     setSaving(true);
     setMessage("");
-    const result = await putPeer({ name: peer.name, ...change });
+    const result = await putPeer(paths.settings, { name: peer.name, ...change });
     setSaving(false);
     if (result.kind === "ok") { setErrors({}); done(); onSaved(result.view); return; }
     if (result.kind === "invalid") { setErrors(peerFieldErrors(result.fields)); setMessage(t.invalid); }
@@ -284,14 +349,14 @@ function PeerRow({ peer, readOnly, onSaved }: { peer: PeerSettingsEntry; readOnl
         <Field id={`${id}-color`} label={t.machineColor} hint={t.machineColorHint} error={errors.color}>
           <ColorPicker id={`${id}-color`} label={t.machineColor} value={draft.color} auto={defaultMachineColor(peer.name)} invalid={Boolean(errors.color)} onChange={color => setDraft(value => ({ ...value, color }))} />
         </Field>
-        <Field id={`${id}-icon`} label={t.machineIcon} hint={t.machineIconHint} error={errors.icon}>
-          <IconPicker id={`${id}-icon`} label={t.machineIcon} value={draft.icon} fallback="server" invalid={Boolean(errors.icon)} onChange={icon => setDraft(value => ({ ...value, icon }))} />
+        <Field id={`${id}-icon`} label={t.machineIcon} hint={t.peerIconHint} error={errors.icon}>
+          <IconPicker id={`${id}-icon`} label={t.machineIcon} value={draft.icon} fallback="" invalid={Boolean(errors.icon)} onChange={icon => setDraft(value => ({ ...value, icon }))} />
         </Field>
       </div>
       <div className="settings-actions">
         <button type="submit" className="settings-save">{saving ? t.saving : t.peerSave}</button>
         <button type="button" className="text-button" onClick={() => setMode("view")}>{t.peerCancel}</button>
-        <TestButton url={draft.url} token={draft.token} name={peer.name} />
+        <TestButton path={paths.test} url={draft.url} token={draft.token} name={peer.name} />
         <span className="settings-status is-error" role="status" aria-live="polite">{errors.name ?? message}</span>
       </div>
     </fieldset>
@@ -299,7 +364,7 @@ function PeerRow({ peer, readOnly, onSaved }: { peer: PeerSettingsEntry; readOnl
   return <div className="peer-row">
     {heading}
     {readOnly ? null : <div className="peer-row-actions">
-      <TestButton url={peer.url} token="" name={peer.name} />
+      <TestButton path={paths.test} url={peer.url} token="" name={peer.name} />
       <button type="button" className="text-button" disabled={saving} onClick={() => void run({ enabled: !peer.enabled }, () => {})}>{peer.enabled ? t.peerDisable : t.peerEnable}</button>
       <button type="button" className="text-button" disabled={saving} onClick={edit}>{t.peerEdit}</button>
       <button type="button" className="text-button is-danger" disabled={saving} onClick={() => { setMessage(""); setMode("delete"); }}>{t.peerDelete}</button>
@@ -308,37 +373,84 @@ function PeerRow({ peer, readOnly, onSaved }: { peer: PeerSettingsEntry; readOnl
   </div>;
 }
 
-function PeerSection({ view, onSaved }: { view: SettingsView; onSaved: (view: SettingsView) => void }) {
+function PeerSection({ paths, view, onSaved }: { paths: SettingsPaths; view: SettingsView; onSaved: (view: SettingsView) => void }) {
   const envName = view.envOverrides.peers;
   const readOnly = Boolean(envName) || !view.writable;
-  return <section className="system-section" aria-labelledby="settings-peers-heading">
+  return <section className="system-section settings-peer-section" aria-labelledby="settings-peers-heading">
     <div className="system-section-heading"><h2 id="settings-peers-heading">{t.peers}</h2></div>
     <p className="system-secondary system-note">{envName ? format(t.envNote, { name: envName }) : view.writable ? t.editableHint : t.noConfigFile}</p>
     <div className="peer-list">
-      {view.peers.length ? view.peers.map(peer => <PeerRow key={peer.name} peer={peer} readOnly={readOnly} onSaved={onSaved} />) : <p className="system-secondary">{t.noPeers}</p>}
+      {view.peers.length ? view.peers.map(peer => <PeerRow key={peer.name} paths={paths} peer={peer} readOnly={readOnly} onSaved={onSaved} />) : <p className="system-secondary">{t.noPeers}</p>}
     </div>
-    {readOnly ? null : <AddPeerForm onSaved={onSaved} />}
+    {readOnly ? null : <AddPeerForm paths={paths} onSaved={onSaved} />}
   </section>;
 }
 
-export function SettingsPanel({ view, onSaved }: { view: SettingsView; onSaved: (view: SettingsView) => void }) {
+/** `shownAs` is how this hub lists the peer being edited; it is absent for the local machine. */
+export function SettingsPanel({ paths, view, shownAs, onSaved }: { paths: SettingsPaths; view: SettingsView; shownAs?: MachineMeta; onSaved: (view: SettingsView) => void }) {
   const [draft, setDraft] = useState(() => toDraft(view));
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [save, setSave] = useState<SaveState>({ kind: "idle" });
+  const [activeSection, setActiveSection] = useState<SectionId>(sections[0].id);
+  const scrollport = useRef<HTMLDivElement>(null);
+  const sectionNavigation = useRef<{ id: SectionId; top: number; pending: boolean } | undefined>(undefined);
   const savedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(savedTimer.current), []);
+  useEffect(() => {
+    const root = scrollport.current;
+    if (!root) return;
+    const updateActive = () => {
+      const navigation = sectionNavigation.current;
+      if (navigation) {
+        const reached = Math.abs(root.scrollTop - navigation.top) <= 1;
+        if (reached) navigation.pending = false;
+        if (navigation.pending || reached) {
+          setActiveSection(navigation.id);
+          return;
+        }
+        sectionNavigation.current = undefined;
+      }
+      if (root.scrollTop > 0 && root.scrollHeight - root.clientHeight - root.scrollTop <= 1) {
+        setActiveSection(sections[sections.length - 1].id);
+        return;
+      }
+      const threshold = root.getBoundingClientRect().top + 12;
+      let current: SectionId = sections[0].id;
+      for (const { id } of sections) {
+        const section = document.getElementById(id);
+        if (section && section.getBoundingClientRect().top <= threshold) current = id;
+      }
+      setActiveSection(current);
+    };
+    const cancelNavigation = () => { sectionNavigation.current = undefined; };
+    const resize = () => { cancelNavigation(); updateActive(); };
+    updateActive();
+    root.addEventListener("scroll", updateActive, { passive: true });
+    root.addEventListener("wheel", cancelNavigation, { passive: true });
+    root.addEventListener("touchstart", cancelNavigation, { passive: true });
+    root.addEventListener("pointerdown", cancelNavigation);
+    root.addEventListener("keydown", cancelNavigation);
+    window.addEventListener("resize", resize);
+    return () => {
+      root.removeEventListener("scroll", updateActive);
+      root.removeEventListener("wheel", cancelNavigation);
+      root.removeEventListener("touchstart", cancelNavigation);
+      root.removeEventListener("pointerdown", cancelNavigation);
+      root.removeEventListener("keydown", cancelNavigation);
+      window.removeEventListener("resize", resize);
+    };
+  }, []);
   const dirty = comparable(draft) !== comparable(toDraft(view));
   const editable = view.writable;
   const env = view.envOverrides;
   const update = (patch: Partial<Draft>) => { setDraft(value => ({ ...value, ...patch })); if (save.kind === "saved") setSave({ kind: "idle" }); };
-  const setWindow = (id: number, patch: Partial<WindowRow>) => update({ windows: draft.windows.map(row => row.id === id ? { ...row, ...patch } : row) });
   const reset = () => { setDraft(toDraft(view)); setErrors({}); setSave({ kind: "idle" }); };
   const submit = async () => {
     const keys = draft.windows.map(row => row.key.trim()).filter(Boolean);
     if (new Set(keys).size !== keys.length) { setErrors({ contextWindows: t.errDuplicate }); setSave({ kind: "error", message: t.invalid }); return; }
     setSave({ kind: "saving" });
     try {
-      const response = await fetch("/api/system/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(toBody(draft)) });
+      const response = await fetch(paths.settings, { method: "PUT", headers: { ...authHeaders(), "content-type": "application/json" }, body: JSON.stringify(toBody(draft)) });
       if (response.status === 400) {
         const body = await response.json() as SettingsErrorResponse;
         const fields = body.fields ?? {};
@@ -358,27 +470,51 @@ export function SettingsPanel({ view, onSaved }: { view: SettingsView; onSaved: 
       setSave({ kind: "error", message: error instanceof Error ? error.message : t.saveFailed });
     }
   };
-  const fieldIds: Record<string, true> = { machineLabel: true, machineColor: true, machineIcon: true, contextWindows: true, codexStalledMinutes: true, recentWindowHours: true, olderAfterDays: true, directorySessionLimit: true, collapseInactiveDirectories: true, "directoryFilters.collapse": true, "directoryFilters.hide": true };
+  const fieldIds: Record<string, true> = { machineLabel: true, machineColor: true, machineIcon: true, contextWindows: true, codexStalledMinutes: true, recentWindowHours: true, olderAfterDays: true, directorySessionLimit: true, collapseInactiveDirectories: true, "directoryFilters.collapse": true, "directoryFilters.hide": true, "control.lan": true };
   const describedBy = (id: string, field: string) => errors[field] ? `${id}-error` : `${id}-hint`;
+  const navigateToSection = (id: SectionId) => {
+    const root = scrollport.current;
+    const target = document.getElementById(id);
+    if (!target || !root) return;
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const top = Math.max(0, Math.min(root.scrollHeight - root.clientHeight, root.scrollTop + target.getBoundingClientRect().top - root.getBoundingClientRect().top - 4));
+    sectionNavigation.current = { id, top, pending: Math.abs(root.scrollTop - top) > 1 };
+    root.scrollTo({ top, behavior: reduceMotion ? "auto" : "smooth" });
+    setActiveSection(id);
+  };
   const readOnly = view.readOnly;
-  const localMachine = { name: readOnly.machine, label: draft.machineLabel, online: true };
+  // A peer with no stored color is still listed in one by this hub; select that swatch instead of "default".
+  const listedColor = !draft.machineColor && !toDraft(view).machineColor && shownAs?.color !== "neutral" ? shownAs?.color : undefined;
+  const localMachine = { name: readOnly.machine, label: draft.machineLabel, hostname: readOnly.hostname, online: true };
   const localMachineDisplayName = machineDisplayName(localMachine);
-  return <div className="system-stack settings-panel">
-    <section className="system-section" aria-labelledby="settings-editable">
-      <div className="system-section-heading"><h2 id="settings-editable">{t.editable}</h2>{dirty ? <span className="settings-dirty">{t.unsaved}</span> : null}</div>
-      <p className="system-secondary system-note">{editable ? t.editableHint : t.noConfigFile}</p>
-      <form className="settings-form" noValidate onSubmit={event => { event.preventDefault(); if (dirty && editable && save.kind !== "saving") void submit(); }}>
+  return <div className="settings-layout settings-panel">
+    <nav className="settings-sections-nav" aria-label={t.machineSettings}>
+      {sections.map(({ id, label }) => <button key={id} type="button" aria-controls={id} aria-current={activeSection === id ? "location" : undefined} onClick={() => navigateToSection(id)}>{label}</button>)}
+    </nav>
+    <div className="settings-scrollport" ref={scrollport}>
+    <form id="settings-runtime-form" className="settings-form system-stack" noValidate onSubmit={event => { event.preventDefault(); if (dirty && editable && save.kind !== "saving") void submit(); }}>
+      <section id="settings-section-appearance" className="system-section" aria-labelledby="settings-machine-appearance">
+        <div className="system-section-heading"><h2 id="settings-machine-appearance">{t.machineAppearance}</h2></div>
+        <p className="system-secondary system-note">{t.machineSettingsHint} {editable ? t.editableHint : t.noConfigFile}</p>
         <fieldset disabled={!editable || save.kind === "saving"}>
           <div className="settings-grid">
-            <Field id="settings-machine-label" label={t.machineLabel} hint={format(t.machineLabelHint, { name: readOnly.machine })} error={errors.machineLabel}>
-              <input id="settings-machine-label" className="settings-input" value={draft.machineLabel} placeholder={readOnly.machine} maxLength={200} aria-invalid={Boolean(errors.machineLabel)} aria-describedby={describedBy("settings-machine-label", "machineLabel")} onChange={event => update({ machineLabel: event.target.value })} />
+            <Field id="settings-machine-label" label={t.machineLabel} hint={format(t.machineLabelHint, { name: readOnly.hostname || readOnly.machine })} error={errors.machineLabel}>
+              <input id="settings-machine-label" className="settings-input" value={draft.machineLabel} maxLength={200} aria-invalid={Boolean(errors.machineLabel)} aria-describedby={describedBy("settings-machine-label", "machineLabel")} onChange={event => update({ machineLabel: event.target.value })} />
             </Field>
             <Field id="settings-machine-color" label={t.machineColor} hint={t.machineColorHint} error={errors.machineColor}>
-              <ColorPicker id="settings-machine-color" label={t.machineColor} value={draft.machineColor} auto={defaultMachineColor(readOnly.machine, true)} invalid={Boolean(errors.machineColor)} onChange={machineColor => update({ machineColor })} />
+              <ColorPicker id="settings-machine-color" label={t.machineColor} value={draft.machineColor || listedColor || ""} auto={defaultMachineColor(readOnly.machine, true)} invalid={Boolean(errors.machineColor)} onChange={machineColor => update({ machineColor })} />
             </Field>
             <Field id="settings-machine-icon" label={t.machineIcon} hint={t.machineIconHint} error={errors.machineIcon}>
               <IconPicker id="settings-machine-icon" label={t.machineIcon} value={draft.machineIcon} fallback={readOnly.device ?? "desktop"} invalid={Boolean(errors.machineIcon)} onChange={machineIcon => update({ machineIcon })} />
             </Field>
+          </div>
+        </fieldset>
+      </section>
+      <section id="settings-section-session-list" className="system-section" aria-labelledby="settings-session-list">
+        <div className="system-section-heading"><h2 id="settings-session-list">{t.sessionList}</h2></div>
+        <p className="system-secondary system-note">{t.machineSettingsHint} {editable ? t.editableHint : t.noConfigFile}</p>
+        <fieldset disabled={!editable || save.kind === "saving"}>
+          <div className="settings-grid">
             <Field id="settings-stalled" label={t.stalled} hint={t.stalledHint} error={errors.codexStalledMinutes}>
               <span className="settings-number"><input id="settings-stalled" className="settings-input" type="number" inputMode="numeric" min={1} max={1440} step={1} value={draft.codexStalledMinutes} aria-invalid={Boolean(errors.codexStalledMinutes)} aria-describedby={describedBy("settings-stalled", "codexStalledMinutes")} onChange={event => update({ codexStalledMinutes: event.target.value })} /><span>{t.minutesSuffix}</span></span>
             </Field>
@@ -403,39 +539,27 @@ export function SettingsPanel({ view, onSaved }: { view: SettingsView; onSaved: 
               <textarea id="settings-hide" className="settings-input settings-textarea" rows={4} spellCheck={false} value={draft.hide} placeholder="**/private/**" aria-invalid={Boolean(errors["directoryFilters.hide"])} aria-describedby={describedBy("settings-hide", "directoryFilters.hide")} onChange={event => update({ hide: event.target.value })} />
             </Field>
           </div>
-          <div className={`settings-group ${errors.contextWindows ? "has-error" : ""}`} role="group" aria-labelledby="settings-windows-title" aria-describedby="settings-windows-note">
-            <h3 id="settings-windows-title">{t.contextWindows}</h3>
-            {draft.windows.length ? <div className="settings-windows">
-              <div className="settings-window-head" aria-hidden="true"><span>{t.modelKey}</span><span>{t.tokens}</span><span /></div>
-              {draft.windows.map((row, index) => <div className="settings-window-row" key={row.id}>
-                <input className="settings-input mono" aria-label={`${t.modelKey} ${index + 1}`} value={row.key} spellCheck={false} aria-invalid={Boolean(errors.contextWindows)} onChange={event => setWindow(row.id, { key: event.target.value })} />
-                <input className="settings-input mono" aria-label={`${t.tokens} ${index + 1}`} type="number" inputMode="numeric" min={1} step={1} value={row.value} aria-invalid={Boolean(errors.contextWindows)} onChange={event => setWindow(row.id, { value: event.target.value })} />
-                <button type="button" className="settings-icon-button" aria-label={format(t.removeWindow, { key: row.key || String(index + 1) })} title={format(t.removeWindow, { key: row.key || String(index + 1) })} onClick={() => update({ windows: draft.windows.filter(item => item.id !== row.id) })}><Icon name="x" size={14} /></button>
-              </div>)}
-            </div> : <p className="system-secondary">{t.noWindows}</p>}
-            {errors.contextWindows ? <p className="settings-error" id="settings-windows-note">{errors.contextWindows}</p> : <p className="system-secondary settings-hint" id="settings-windows-note">{t.contextWindowsHint}</p>}
-            <button type="button" className="text-button settings-add" onClick={() => update({ windows: [...draft.windows, { id: ++rowId, key: "", value: "" }] })}>+ {t.addWindow}</button>
-          </div>
-          <div className="settings-actions">
-            <button type="submit" className="settings-save" disabled={!dirty || save.kind === "saving"}>{save.kind === "saving" ? t.saving : t.save}</button>
-            <button type="button" className="text-button" disabled={!dirty || save.kind === "saving"} onClick={reset}>{t.reset}</button>
-            <span className={`settings-status ${save.kind === "error" ? "is-error" : ""}`} role="status" aria-live="polite">{save.kind === "saved" ? <><Icon name="check" size={13} />{t.saved}</> : save.kind === "error" ? save.message : ""}</span>
-          </div>
         </fieldset>
-      </form>
+      </section>
+    </form>
+    <section id="settings-section-security" className="system-section settings-security" aria-labelledby="settings-security">
+      <div className="system-section-heading"><h2 id="settings-security">{t.securityNodes}</h2></div>
+      <p className="system-secondary system-note">{t.machineSettingsHint} {editable ? t.editableHint : t.noConfigFile}</p>
+      {draft.lanControl !== undefined && <fieldset disabled={!editable || save.kind === "saving"}>
+        <Field id="settings-lan-control" label={t.lanControl} hint={t.lanControlHint} error={errors["control.lan"]}>
+          <label className="settings-checkbox"><input form="settings-runtime-form" id="settings-lan-control" type="checkbox" checked={draft.lanControl} aria-describedby={describedBy("settings-lan-control", "control.lan")} onChange={event => update({ lanControl: event.target.checked })} /><span>{t.peerEnabled}</span></label>
+        </Field>
+      </fieldset>}
+      <PeerSection paths={paths} view={view} onSaved={onSaved} />
     </section>
-
-    <PeerSection view={view} onSaved={onSaved} />
-
-    <section className="system-section" aria-labelledby="settings-readonly">
-      <div className="system-section-heading"><h2 id="settings-readonly">{t.readOnly}</h2></div>
+    <details id="settings-section-readonly" className="system-section settings-restart" aria-labelledby="settings-readonly">
+      <summary className="system-section-heading"><h2 id="settings-readonly">{t.readOnly}</h2></summary>
       <p className="system-secondary system-note">{t.restartNote}</p>
       <dl className="settings-readonly">
         <ReadOnlyRow label={t.configFile}><code>{view.path ?? "—"}</code></ReadOnlyRow>
         <ReadOnlyRow label={t.machine} env={env.machine}>
           <strong>{localMachineDisplayName}</strong>
           {readOnly.hostname && readOnly.hostname !== localMachineDisplayName ? <span className="system-secondary">{readOnly.hostname}</span> : null}
-          <code>{readOnly.machine}</code>
         </ReadOnlyRow>
         <ReadOnlyRow label={t.port} env={env.port}><code>{readOnly.port}</code></ReadOnlyRow>
         <ReadOnlyRow label={t.database} env={env.database}><code>{readOnly.database}</code></ReadOnlyRow>
@@ -447,10 +571,17 @@ export function SettingsPanel({ view, onSaved }: { view: SettingsView; onSaved: 
         <ReadOnlyRow label={t.sources} env={env.sources ?? env.fake}>{readOnly.sources.length ? readOnly.sources.map(name => <code key={name}>{name}</code>) : t.noSources}</ReadOnlyRow>
         <ReadOnlyRow label={t.webRoot} env={env.webRoot}><code>{readOnly.webRoot}</code></ReadOnlyRow>
       </dl>
-    </section>
+    </details>
+    </div>
+    <div className={`settings-actions settings-save-bar ${dirty ? "is-dirty" : ""}`}>
+      <button type="submit" form="settings-runtime-form" className="settings-save" disabled={!dirty || !editable || save.kind === "saving"}>{save.kind === "saving" ? t.saving : t.save}</button>
+      <button type="button" className="text-button" disabled={!dirty || !editable || save.kind === "saving"} onClick={reset}>{t.reset}</button>
+      {dirty ? <span className="settings-dirty">{t.unsaved}</span> : null}
+      <span className={`settings-status ${save.kind === "error" ? "is-error" : ""}`} role="status" aria-live="polite">{save.kind === "saved" ? <><Icon name="check" size={13} />{t.saved}</> : save.kind === "error" ? save.message : ""}</span>
+    </div>
   </div>;
 }
 
-export function SettingsLocalOnly() {
-  return <section className="system-section settings-local-only"><p>{t.localOnly}</p></section>;
+export function SettingsLoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return <section className="system-section settings-load-error" role="status"><p>{message}</p><button type="button" className="text-button" onClick={onRetry}>{text.retry}</button></section>;
 }

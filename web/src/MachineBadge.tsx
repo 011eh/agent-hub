@@ -6,15 +6,9 @@ import { text } from "./strings";
 
 type BuiltIn = typeof builtInMachineIcons[number];
 
-/** Settings label, then the configured machine name. */
+/** Settings label, then the operating system hostname, then the stable machine key. */
 export function machineDisplayName(machine: MachineMeta | undefined, name = ""): string {
-  return machine?.label?.trim() || machine?.name || name;
-}
-
-/** "本机 · Windows · 台式机" style secondary text. */
-export function machineDetail(machine: MachineMeta | undefined): string {
-  if (!machine) return "";
-  return [machine.local ? text.local : undefined, machine.os && machine.os !== "other" ? text.osNames[machine.os] : undefined, machine.device ? text.deviceNames[machine.device] : undefined].filter(Boolean).join(" · ");
+  return machine?.label?.trim() || machine?.hostname || machine?.name || name;
 }
 
 export function machineColor(machine: MachineMeta): string {
@@ -37,11 +31,10 @@ export function MachineIcon({ machine, size = 14 }: { machine: MachineMeta; size
 export function MachineBadge({ machine, compact = false }: { machine?: MachineMeta; compact?: boolean }) {
   if (!machine) return null;
   const label = machineDisplayName(machine);
-  const title = [label, machine.local ? text.machineLocal : text.machineRemote, machine.hostname !== label ? machine.hostname : undefined].filter(Boolean).join(" · ");
+  const title = [label, machine.local ? undefined : text.machineRemote, machine.hostname !== label ? machine.hostname : undefined, !machine.local && machine.name !== label ? machine.name : undefined].filter(Boolean).join(" · ");
   const color = machineColorProps(machine);
   return <span className={`machine-badge ${color.className} ${machine.local ? "is-local" : "is-remote"} ${compact ? "is-compact" : ""}`} style={color.style} title={title} aria-label={title}>
     <MachineIcon machine={machine} size={compact ? 13 : 14} />
     <span>{label}</span>
-    {!compact && !machine.local ? <small>{text.machineRemote}</small> : null}
   </span>;
 }

@@ -1,0 +1,212 @@
+/* Additive motion layer. Loaded after the application stylesheets.
+   Motion uses transform, opacity, color and stroke. Timeline entrances require the
+   explicit .motion-enter class because virtualized rows remount on scroll. */
+:root {
+  --motion-pop: 140ms;
+  --motion-dialog: 200ms;
+  --motion-enter: 220ms;
+  --ease-out-back: cubic-bezier(0.2, 0.9, 0.3, 1.15);
+  --ease-emphasized-decel: cubic-bezier(0.05, 0.7, 0.1, 1);
+}
+
+/* currentColor also interpolates the approval gradient without changing its shape. */
+.status-dot {
+  color: var(--unknown);
+  border-color: currentColor;
+  transition: color 160ms var(--ease), background-color 160ms var(--ease);
+}
+.status-dot.status-running,
+.status-dot.status-completed { color: var(--running); background: currentColor; }
+.status-dot.status-idle { color: var(--idle); background: currentColor; }
+.status-dot.status-error { color: var(--error); background: currentColor; }
+.status-dot.status-waiting_approval {
+  color: var(--waiting);
+  background: linear-gradient(90deg, currentColor 50%, transparent 50%);
+}
+.status-dot.status-compacting { border-color: var(--machine-blue, #3b82f6); border-top-color: transparent; }
+.status-running::after { background: currentColor; }
+
+/* Value transitions start from the rendered value, with no entrance keyframes. */
+.quota-track > span { animation: none; transition: none; }
+.session-tab-item.is-closing { pointer-events: none; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .context-ring-value { transition: stroke-dashoffset 180ms var(--ease), stroke 180ms var(--ease); }
+  .quota-track > span { transition: transform 180ms var(--ease), background-color 160ms var(--ease); }
+  .session-tab-item.is-closing { animation: motion-tab-out 160ms var(--ease) both; }
+
+  /* Dialogs: panels rise and scale in, while backdrops fade. */
+  .terminal-confirm[open],
+  .directory-dialog[open] { animation: motion-dialog-in var(--motion-dialog) var(--ease-emphasized-decel); }
+  .image-viewer[open] { animation: motion-fade-in var(--motion-dialog) var(--ease); }
+  .terminal-confirm[open]::backdrop,
+  .directory-dialog[open]::backdrop,
+  .image-viewer[open]::backdrop { animation: motion-fade-in var(--motion-dialog) var(--ease); }
+
+  /* Floating menus and popovers grow from their anchor edge. */
+  .composer-menu,
+  .slash-menu { transform-origin: bottom left; animation: motion-pop-up var(--motion-pop) var(--ease); }
+  .directory-menu { transform-origin: top right; animation: motion-pop-down var(--motion-pop) var(--ease); }
+  .directory-menu.above { transform-origin: bottom right; animation-name: motion-pop-up; }
+  .session-details-panel { transform-origin: top right; animation: motion-pop-down var(--motion-enter) var(--ease); }
+
+  /* New timeline content opts in explicitly so ordinary virtualized rows stay still. */
+  .motion-enter { animation: motion-enter-in 180ms var(--ease); }
+
+  /* A newly successful copy gives the check icon a brief overshoot. */
+  .copy-success > .icon { animation: copy-success-pop 140ms var(--ease-out-back) both; }
+
+  /* Session tabs slide in when opened. */
+  .session-tab-item { animation: motion-tab-in var(--motion-enter) var(--ease); }
+
+  /* Settings / system page: sections rise one after another. */
+  /* Opacity only: a transform would shift the rects that section navigation measures. */
+  .system-section { animation: motion-reduced-fade var(--motion-enter) var(--ease) backwards; }
+  .system-section:nth-of-type(2) { animation-delay: 40ms; }
+  .system-section:nth-of-type(3) { animation-delay: 80ms; }
+  .system-section:nth-of-type(4) { animation-delay: 120ms; }
+  .system-section:nth-of-type(n + 5) { animation-delay: 160ms; }
+
+  /* Keep session tabs and full-width activity toggles steady when pressed. */
+  button:not(:disabled) { transition-property: background-color, color, border-color, box-shadow, transform; }
+  button:not(:disabled):not(.session-tab-item button, .block-toggle):active { transform: scale(0.96); }
+  /* Full-width list rows and headings must not shrink under the pointer; hover/selection colour is the feedback. */
+  .session-sidebar button:not(:disabled):not(.session-tab-item button):active { transform: none; }
+
+  /* Inline errors and notices draw attention once. */
+  .inline-error,
+  .memory-notice { animation: motion-rise var(--motion-enter) var(--ease); }
+
+  /* Scroll to latest hover emphasis without touching its centring transform. */
+  .new-content:hover { box-shadow: var(--shadow-lg), 0 0 0 3px var(--accent-soft); }
+
+  /* Message actions fade instead of snapping. */
+  .message-meta { transition: color var(--motion-short) var(--ease), opacity var(--motion-short) var(--ease); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Replace entrance movement with a short opacity-only fade. */
+  dialog[open],
+  dialog[open]::backdrop,
+  .composer-menu,
+  .slash-menu,
+  .directory-menu,
+  .session-details-panel,
+  .row-menu,
+  .kind-filter-menu,
+  .task-popover,
+  .session-tab-item,
+  .system-tabs button,
+  .settings-machine-tab,
+  .motion-enter,
+  .system-section,
+  .inline-error,
+  .memory-notice {
+    animation: motion-reduced-fade 100ms var(--ease) both !important;
+  }
+
+  /* These loops have no component-specific reduced-motion rule. */
+  .spinner,
+  .connection.reconnecting i,
+  .status-running::after,
+  .status-compacting { animation: none !important; }
+
+  .status-dot { transition: color 160ms var(--ease), background-color 160ms var(--ease); transition-duration: 160ms !important; }
+  .session-tab-item.is-closing { animation: none !important; }
+}
+
+@keyframes motion-dialog-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+}
+@keyframes motion-fade-in { from { opacity: 0; } }
+@keyframes motion-pop-up { from { opacity: 0; transform: translateY(6px) scale(0.97); } }
+@keyframes motion-pop-down { from { opacity: 0; transform: translateY(-6px) scale(0.97); } }
+@keyframes motion-enter-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes copy-success-pop {
+  0% { transform: scale(0.8); }
+  68% { transform: scale(1.08); }
+  100% { transform: scale(1); }
+}
+@keyframes motion-tab-in { from { opacity: 0; transform: translateX(-8px) scale(0.96); } }
+@keyframes motion-tab-out { to { opacity: 0; transform: scale(0.94); } }
+@keyframes motion-rise { from { opacity: 0; transform: translateY(8px); } }
+@keyframes motion-reduced-fade { from { opacity: 0; } }
+
+/* Segmented controls: one pill slides to the selected button (positions set by slidingPill.ts).
+   Until the script has measured a group, the buttons keep their own selected styling. */
+:is(.view-switch, .theme-switch, .segmented, .board-scope) { position: relative; isolation: isolate; }
+:is(.view-switch, .theme-switch, .segmented, .board-scope)[data-pill]::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: 0;
+  top: 0;
+  width: var(--pill-w, 0);
+  height: var(--pill-h, 0);
+  transform: translate(var(--pill-x, 0), var(--pill-y, 0));
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  opacity: 0;
+  pointer-events: none;
+}
+:is(.view-switch, .theme-switch, .segmented, .board-scope)[data-pill="on"]::before { opacity: 1; }
+:is(.view-switch, .theme-switch, .segmented, .board-scope)[data-pill="on"] > button:is(.selected, [aria-pressed="true"], [aria-checked="true"]) {
+  background: transparent;
+  box-shadow: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :is(.view-switch, .theme-switch, .segmented, .board-scope)[data-pill-ready]::before {
+    transition: transform 240ms var(--ease-emphasized-decel), width 240ms var(--ease-emphasized-decel),
+      height 240ms var(--ease-emphasized-decel), opacity 160ms var(--ease);
+  }
+  :is(.view-switch, .theme-switch, .segmented, .board-scope) > button { transition: color 200ms var(--ease); }
+}
+
+/* Sidebar session positions use WAAPI transforms on the noninteractive entry wrapper. */
+.directory-group { position: relative; }
+.directory-heading > .chevron { transition: none; }
+.sidebar-directory-exit {
+  z-index: 3;
+  overflow: clip;
+  pointer-events: none;
+}
+.sidebar-directory-exit .session-entry::before,
+.sidebar-directory-exit .session-entry::after { pointer-events: none; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .directory-heading > .chevron { transition: transform 160ms var(--ease); }
+}
+
+/* Activity headers reserve shared columns for elapsed time, disclosure and start time. */
+.task-row > .block-toggle > .chevron { transition: none; }
+.timeline-container:is(.activity-standard, .activity-detailed) {
+  --activity-time-width: 5.25rem;
+  --activity-elapsed-width: 4.5rem;
+}
+.timeline-container:is(.activity-standard, .activity-detailed) :is(.tool-block, .process-reasoning) > .block-toggle {
+  display: grid;
+  grid-template-columns: 14px minmax(0, max-content) minmax(0, 1fr) max-content var(--activity-elapsed-width) 14px var(--activity-time-width);
+  align-items: center;
+}
+.timeline-container:is(.activity-standard, .activity-detailed) .block-toggle > :is(.tool-icon, .task-icon, .icon:not(.chevron)) { grid-column: 1; grid-row: 1; }
+.timeline-container:is(.activity-standard, .activity-detailed) .block-toggle > :is(.tool-name, .reasoning-label, .compaction-label) { grid-column: 2; grid-row: 1; max-width: none; }
+.timeline-container:is(.activity-standard, .activity-detailed) .block-toggle > :is(.tool-summary, .reasoning-preview, .compaction-tokens) { grid-column: 3; grid-row: 1; }
+.timeline-container:is(.activity-standard, .activity-detailed) .block-toggle > :is(.task-state, .compaction-trigger) { grid-column: 4; grid-row: 1; }
+.timeline-container:is(.activity-standard, .activity-detailed) .block-toggle > :is(.tool-duration, .task-elapsed) { grid-column: 5; grid-row: 1; text-align: right; margin-left: 0; }
+.timeline-container:is(.activity-standard, .activity-detailed) .block-toggle > .chevron { grid-column: 6; grid-row: 1; }
+.timeline-container:is(.activity-standard, .activity-detailed) .block-toggle > .block-time { grid-column: 7; grid-row: 1; text-align: right; margin-left: 0; font-variant-numeric: tabular-nums; }
+.timeline-container:is(.activity-standard, .activity-detailed) .tool-group > summary {
+  grid-template-columns: 14px minmax(0, 1fr) var(--activity-elapsed-width) 14px var(--activity-time-width);
+}
+.timeline-container:is(.activity-standard, .activity-detailed) .tool-group > summary > .group-duration { text-align: right; }
+
+@media (max-width: 600px) {
+  .timeline-container:is(.activity-standard, .activity-detailed) { --activity-time-width: 0px; --activity-elapsed-width: 3.5rem; }
+  .timeline-container:is(.activity-standard, .activity-detailed) .block-toggle > .block-time { display: none; }
+  .timeline-container:is(.activity-standard, .activity-detailed) .compaction-row > .block-toggle { display: flex; }
+  .timeline-container:is(.activity-standard, .activity-detailed) .compaction-row .block-toggle > .block-time { display: inline !important; }
+}

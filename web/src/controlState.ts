@@ -2,6 +2,7 @@ import type { ApprovalPolicy, ComposerConfiguration, ComposerModel, ComposerSett
 import { isApprovalPolicy, isSandboxMode } from "./model.ts";
 import { attachmentText as a, composerText as c, controlText as t } from "./strings.ts";
 import { readPreference, savePreference } from "./utils.ts";
+import { sameFailure, type Failure } from "../../src/model/failures.ts";
 
 export function activeJob(job: Job): boolean {
   return job.state === "queued" || job.state === "running";
@@ -14,33 +15,73 @@ export function sortJobs(jobs: Job[]): Job[] {
 }
 
 export function queuedSessionJobs(jobs: Job[], sessionId: string): Job[] {
-  return jobs.filter(job => job.sessionId === sessionId && job.state === "queued").sort((a, b) =>
+  return jobs.filter(job => job.sessionId === sessionId && job.state === "queued" && !job.mergedInto).sort((a, b) =>
     (a.queueOrder ?? 0) - (b.queueOrder ?? 0) || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 }
 
-export function sessionJobError(job: Job | undefined, dismissedId: string | undefined, lastPromptAt?: string, shownError?: string): string | undefined {
+export function sessionJobError(job: Job | undefined, dismissedId: string | undefined,
+  session?: Pick<SessionMeta, "lastPromptAt" | "lastTurnMarker" | "lastTurnMarkerAt" | "status" | "stale" | "pendingAsyncQuestion">,
+  shownFailures: Failure[] = []): string | undefined {
   if (job?.state !== "failed" || job.id === dismissedId) return undefined;
   // The timeline already renders the session's own error card; repeating it under the composer is noise.
-  if (shownError && job.error && shownError.trim() === job.error.trim()) return undefined;
+  if (job.error && shownFailures.some(failure => sameFailure(failure, { message: job.error!, at: job.endedAt ?? job.createdAt }))) return undefined;
   // A prompt sent after the failure (e.g. from the terminal) makes the failure history, not current state.
-  const ended = Date.parse(job.endedAt ?? job.createdAt), prompted = lastPromptAt ? Date.parse(lastPromptAt) : NaN;
+  const ended = Date.parse(job.endedAt ?? job.createdAt), prompted = Date.parse(session?.lastPromptAt ?? "");
   if (prompted > ended) return undefined;
+  if (job.error?.trim().toLowerCase() === "hub restarted" && job.attempts > 0) {
+    // Restart records lost job tracking. Native work can continue or finish before recovery stamps endedAt.
+    const started = Date.parse(job.startedAt ?? job.createdAt);
+    const completed = Date.parse(session?.lastTurnMarkerAt ?? "");
+    if (session?.lastTurnMarker === "completed" && completed >= started && (!session.lastPromptAt || completed >= prompted)) return undefined;
+    const active = session?.status === "running" || session?.status === "compacting" ||
+      session?.status === "waiting_approval" && session.pendingAsyncQuestion?.turnActive !== false;
+    if (active && !session?.stale && prompted >= started) return undefined;
+  }
   return job.error || t.failed;
 }
 
 export function composerDisabledReason(session: SessionMeta, online: boolean,
-  access: { local: boolean; allowed: boolean } = { local: true, allowed: true }): string | undefined {
-  if (!access.local && (!online || session.stale || !session.capabilities?.control)) return c.remoteReason;
+  access: { local: boolean; allowed: boolean; remoteAllowed?: boolean; retrying?: boolean } = { local: true, allowed: true }): string | undefined {
   if (!access.allowed) return t.denied;
-  if (!session.capabilities?.control) return c.notControllable;
-  if (!online || session.stale) return t.disconnected;
-  if (session.status === "waiting_approval" || session.pendingApprovals?.length) return t.approvalFirst;
-  if (session.terminal?.state === "open" && session.terminal.busy) return c.terminalRunning;
-  return undefined;
+  if (!access.local && access.remoteAllowed === false) return c.remoteReason;
+  // A local session whose status merely stopped updating can still be tried; the server rejects it if a turn really runs.
+  const stale = session.stale && !access.retrying && !(access.local && session.staleReason === "inactive");
+  if (!access.local && (!online || stale)) return c.remoteOffline;
+  if (!session.capabilities?.control && !access.retrying) return access.local ? c.notControllable : c.remoteNotControllable;
+  if (!online) return t.disconnected;
+  if (stale) return staleSessionReason(session);
+  if (!access.retrying && (session.status === "waiting_approval" && !session.pendingAsyncQuestion || session.pendingApprovals?.length)) return t.approvalFirst;
+  return terminalBusyReason(session);
+}
+
+export function staleSessionReason(session: Pick<SessionMeta, "staleReason">): string {
+  if (session.staleReason === "spinning") return t.staleSpinning;
+  if (session.staleReason === "inactive") return t.staleInactive;
+  return t.disconnected;
+}
+
+export function terminalBusyReason(session: SessionMeta | undefined): string | undefined {
+  const terminal = session?.terminal;
+  if (terminal?.state !== "open" || !terminal.busy) return undefined;
+  if (terminal.codexSource === "exec") return c.codexExecOpen;
+  if (terminal.codexSource === "subagent") return c.codexSubagentOpen;
+  return c.terminalRunning;
 }
 
 export function machineAllowsSessionControl(session: SessionMeta, machine: MachineMeta | undefined): boolean {
-  return machine?.local === true || machine?.online === true && session.capabilities?.control === true && !session.stale;
+  return machine?.local === true || machine?.online === true && machine.controlAllowed !== false && session.capabilities?.control === true && !session.stale;
+}
+
+export function machineAllowsNewConversation(machine: MachineMeta | undefined): boolean {
+  return machine?.local === true || machine?.online === true && machine.controlAllowed === true;
+}
+
+function withMachineQuery(path: string, machine?: string): string {
+  return machine ? `${path}${path.includes("?") ? "&" : "?"}machine=${encodeURIComponent(machine)}` : path;
+}
+
+export function conversationApiPath(path: string, machine?: string): string {
+  return machine ? withMachineQuery(`/api/peer-conversation/${path}`, machine) : `/api/${path}`;
 }
 
 export function healthAllowsControl(health: { controlAllowed?: boolean; directoryFilters?: unknown }, hostname: string): boolean {
@@ -121,37 +162,48 @@ export function composerModel(model: string | null | undefined, models: Composer
 
 export function lastAgent(): JobKind {
   const kind = readPreference<ComposerDefaults>("composerDefaults", {}).kind;
-  return kind === "claude" || kind === "agy" ? kind : "codex";
+  return kind === "claude" ? kind : "codex";
 }
 
-export function newConversationHash(cwd = "", kind = lastAgent()): string {
-  return `#/new?cwd=${encodeURIComponent(cwd)}&kind=${kind}`;
+export function newConversationHash(cwd = "", kind = lastAgent(), machine?: string): string {
+  return withMachineQuery(`#/new?cwd=${encodeURIComponent(cwd)}&kind=${kind}`, machine);
 }
 
-export function newConversationFromHash(hash: string): { cwd: string; kind: JobKind } | undefined {
+export function newConversationFromHash(hash: string): { cwd: string; kind: JobKind; machine?: string } | undefined {
   if (!/^#\/new(?:\?|$)/.test(hash)) return undefined;
   const params = new URLSearchParams(hash.split("?")[1]);
   const kind = params.get("kind");
-  return { cwd: params.get("cwd") ?? "", kind: kind === "claude" || kind === "agy" ? kind : "codex" };
+  const machine = params.get("machine");
+  return { cwd: params.get("cwd") ?? "", kind: kind === "claude" ? kind : "codex", ...(machine ? { machine } : {}) };
 }
 
 export function directoryName(cwd: string): string {
   return cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd || t.cwd;
 }
 
-export function sameDirectory(a: string | undefined, b: string | undefined): boolean {
-  const normalize = (path = "") => /^[a-z]:|^\\\\/i.test(path)
+function normalizedDirectory(path = ""): string {
+  return /^[a-z]:|^\\\\/i.test(path)
     ? path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() : path.replace(/\/+$/, "");
-  return normalize(a) === normalize(b);
 }
 
-export function recentLocalDirectories(sessions: SessionMeta[], localMachines: string[]): string[] {
+export function sameDirectory(a: string | undefined, b: string | undefined): boolean {
+  return normalizedDirectory(a) === normalizedDirectory(b);
+}
+
+export function recentDirectories(sessions: SessionMeta[], machines: string[]): string[] {
   const result: string[] = [];
-  const sorted = [...sessions].sort((a, b) => (b.lastPromptAt || b.startedAt || b.updatedAt || "").localeCompare(a.lastPromptAt || a.startedAt || a.updatedAt || ""));
-  for (const session of sorted) {
-    if (localMachines.includes(session.machine) && session.cwd && !result.some(cwd => sameDirectory(cwd, session.cwd))) result.push(session.cwd);
+  const seen = new Set<string>();
+  const sorted = sessions.filter(session => machines.includes(session.machine));
+  sorted.sort((a, b) => (b.lastPromptAt || b.startedAt || b.updatedAt || "").localeCompare(a.lastPromptAt || a.startedAt || a.updatedAt || ""));
+  for (const { cwd } of sorted) {
+    if (!cwd) continue;
+    const key = normalizedDirectory(cwd);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(cwd);
+    if (result.length === 12) break;
   }
-  return result.slice(0, 12);
+  return result;
 }
 
 export interface ComposerKey {
@@ -187,11 +239,12 @@ export function inputItemToken(item: InputItem, id: string): ComposerToken {
   return { id, name: upload?.[2] ?? directoryName(item.path), item, src: upload ? "/api/uploads/" + upload[1] : undefined };
 }
 
-export function draftKey(sessionId: string | undefined, cwd: string): string {
-  return sessionId ?? `new:${cwd}`;
+export function draftKey(sessionId: string | undefined, cwd: string, machine?: string): string {
+  return sessionId ?? (machine ? `new-peer:${encodeURIComponent(machine)}:${cwd}` : `new:${cwd}`);
 }
 
 export function loadDraft(key: string): Draft {
+  if (pendingDrafts.size) flushDrafts();
   const draft = readPreference<Record<string, Draft>>("drafts", {})[key] ?? { text: "" };
   const tokens = draft.tokens ?? draft.items?.map((item, index) => inputItemToken(item, "legacy-" + index));
   return { text: draft.text, tokens: tokens?.map(token => ({ ...token,
@@ -200,7 +253,32 @@ export function loadDraft(key: string): Draft {
   })) };
 }
 
+// Typing updates the draft on every keystroke. Rewriting the whole drafts record to
+// localStorage each time is synchronous work on the input path, so keystrokes are
+// coalesced and written shortly after typing pauses, or when the page is hidden.
+const pendingDrafts = new Map<string, Draft>();
+let draftTimer: ReturnType<typeof setTimeout> | undefined;
+
+export function flushDrafts() {
+  clearTimeout(draftTimer);
+  draftTimer = undefined;
+  const entries = [...pendingDrafts];
+  pendingDrafts.clear();
+  for (const [key, draft] of entries) storeDraft(key, draft);
+}
+
+export function storeDraftLater(key: string, draft: Draft) {
+  pendingDrafts.set(key, draft);
+  draftTimer ??= setTimeout(flushDrafts, 400);
+}
+
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  window.addEventListener("pagehide", flushDrafts);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushDrafts(); });
+}
+
 export function storeDraft(key: string, draft: Draft) {
+  pendingDrafts.delete(key);
   const drafts = readPreference<Record<string, Draft>>("drafts", {});
   if (draft.text || draft.items?.length || draft.tokens?.length) drafts[key] = draft;
   else delete drafts[key];

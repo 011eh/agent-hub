@@ -1,0 +1,232 @@
+.session-tabs {
+  display: flex;
+  flex: 1 1 0;
+  align-items: stretch;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--font-small);
+  padding: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.session-tabs::-webkit-scrollbar { display: none; }
+.session-view { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }
+/* Stands in for the timeline while a cached session loads, so the composer footer stays pinned to the bottom instead of jumping up under it. */
+.session-view > .session-pending { flex: 1; min-height: 0; }
+.detail-kind { display: flex; align-items: center; gap: 5px; }
+.detail-kind .kind-icon { width: 13px; height: 13px; flex-basis: 13px; }
+.kind-icon.brand-agy { color: var(--text-2); }
+.session-tab { 
+  display: inline-flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  min-height: 34px;
+  padding: 0 4px 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.session-tab:hover { color: var(--text); background: var(--hover); }
+.session-tab.selected { color: var(--text); }
+.session-tab:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: -2px; }
+.session-tab .kind-icon { width: 14px; height: 14px; flex-basis: 14px; }
+/* Reserve the selected label's width in both states. */
+.session-tab .tab-title { display: grid; min-width: 0; white-space: nowrap; }
+.tab-title::after, .tab-title > span { grid-area: 1 / 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tab-title::after { content: attr(data-title) / ""; font-weight: 600; visibility: hidden; }
+.session-tab .tab-machine { display: inline-flex; flex: none; margin-left: auto; }
+.session-tab .tab-machine .machine-icon { color: var(--machine-color); }
+.session-tab .tab-settings-icon { display: inline-flex; flex: none; color: var(--accent); }
+.session-tab-item {
+  position: relative;
+  display: flex;
+  flex: 0 1 260px;
+  min-width: 148px;
+  max-width: 280px;
+  align-items: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+}
+.session-tab-item .session-tab { cursor: default; }
+.session-tab-item.drop-before::before, .session-tab-item.drop-after::after {
+  position: absolute;
+  z-index: 2;
+  top: 2px;
+  bottom: 2px;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--accent);
+  content: "";
+  pointer-events: none;
+}
+.session-tab-item.drop-before::before { left: 0; }
+.session-tab-item.drop-after::after { right: 0; }
+.session-tab-item:has(.session-tab.selected) { background: var(--accent-soft); border-color: var(--accent-ring); }
+.session-tab.selected .tab-title { font-weight: 600; }
+/* Keep the status column reserved after a completion has been acknowledged. */
+.session-tab > .status-idle { visibility: hidden; }
+.session-tab-item[data-tab-session="settings"] { flex: 0 0 auto; min-width: 0; }
+.session-entry.reveal-flash::before {
+  position: absolute;
+  z-index: 2;
+  inset: 0 0 0 var(--space-3);
+  border-radius: var(--radius);
+  box-shadow: inset 0 0 0 2px var(--accent);
+  animation: session-row-reveal 700ms ease-out;
+  content: "";
+  pointer-events: none;
+}
+@keyframes session-row-reveal {
+  65% { opacity: 1; }
+  100% { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-entry.reveal-flash::before { animation: none; }
+}
+.tab-close {
+  display: inline-grid;
+  flex: 0 0 22px;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin-right: 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+}
+.tab-close:hover, .tab-close:focus-visible { color: var(--text); background: var(--hover); }
+.session-tab.is-unavailable { color: var(--muted); }
+.kind-filters { position: absolute; right: 4px; top: 4px; display: flex; min-width: 0; }
+.kind-filter { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--radius-sm); color: var(--muted); background: transparent; cursor: pointer; }
+.kind-filter:hover, .kind-filter:focus-visible, .kind-filter[aria-expanded="true"] { color: var(--text); background: var(--hover); }
+.kind-filter.is-filtered { background: var(--accent-soft); }
+.kind-filter .kind-icon { width: 14px; height: 14px; flex-basis: 14px; }
+.kind-filter-menu { position: absolute; z-index: 20; top: 28px; right: 0; min-width: 142px; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-lg); }
+.kind-filter-option { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px; padding: 5px 7px; border: 0; border-radius: var(--radius-sm); color: var(--text-2); background: transparent; text-align: left; cursor: pointer; }
+.kind-filter-option:hover, .kind-filter-option:focus-visible, .kind-filter-option.selected { color: var(--text); background: var(--hover); }
+.kind-filter-option span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.kind-filter-option b { flex: none; }
+.kind-filter-option b { color: var(--muted); font-size: var(--font-small); font-variant-numeric: tabular-nums; }
+.new-conversation-button { color: var(--text-2); background: var(--surface-2); }
+.new-conversation-button:hover:not(:disabled) { color: var(--text); background: var(--surface-3); }
+.session-header { flex-direction: column; align-items: stretch; }
+/* Session actions live in the top bar here, so the tab row only needs the height of a tab. */
+@media (min-width: 721px) {
+  .session-header { min-height: 36px; padding-block: 3px; }
+  .session-header .session-tab { min-height: 28px; }
+  /* Many tabs wrap onto more rows at a fixed width, so selecting one never shifts the strip.
+     Beyond three rows (30px each plus gaps) the strip scrolls vertically. */
+  .session-header .session-tabs { flex-wrap: wrap; align-content: flex-start; row-gap: 3px; max-height: 96px; overflow: hidden auto; scrollbar-width: thin; }
+  .session-header .session-tabs::-webkit-scrollbar { display: initial; }
+  .session-header .session-tab-item:not([data-tab-session="settings"]) { flex: 0 0 200px; min-width: 0; max-width: 100%; }
+}
+.header-actions { min-width: 0; }
+.header-actions > :not(.header-cwd, .parent-link) { flex-shrink: 0; }
+.header-cwd { display: flex; align-items: center; min-width: 0; max-width: 400px; color: var(--muted); font: var(--font-small) var(--font-mono); }
+.header-cwd-label { min-width: 0; }
+.header-cwd-label > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.header-cwd-label > .header-cwd-name { display: none; }
+.header-cwd .header-copy-action { flex-shrink: 0; }
+.header-machine { display: inline-flex; color: var(--muted); }
+.header-actions .clear-error, .header-actions .parent-link { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+.header-actions .parent-link > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.header-actions :is(.clear-error, .parent-link) > .icon { display: none; }
+.top-spacer { display: flex; justify-content: flex-end; min-width: 0; }
+.top-spacer > .header-actions { flex: 0 1 auto; padding-inline-end: var(--space-3); border-inline-end: 1px solid var(--border); }
+.header-actions .copy-feedback { inset-block: calc(100% + 4px) auto; pointer-events: none; }
+.header-actions:has(.session-export-copy) .header-cwd { flex-shrink: 0; }
+.session-details-panel {
+  --popover-width: min(var(--details-width), calc(100% - var(--space-2) * 2));
+  position: fixed;
+  z-index: 20;
+  top: calc(var(--details-anchor-bottom) + var(--space-1));
+  right: auto;
+  left: clamp(var(--space-2), calc(var(--details-anchor-right) - var(--popover-width)), calc(100% - var(--space-2) - var(--popover-width)));
+  width: var(--popover-width);
+  max-height: min(var(--details-max-height), calc(100dvh - var(--details-anchor-bottom) - var(--space-3)));
+}
+.context-popover { --popover-width: min(var(--context-popover-width), calc(100% - var(--space-2) * 2)); }
+.details-copy-actions { display: none; }
+.details-copy-actions .copy-button { width: auto; height: auto; min-height: var(--control-sm); }
+.details-copy-actions .copy-button:hover { background: var(--hover); }
+.details-copy-actions .copy-feedback { left: 0; transform: none; }
+.switch:has(input:checked) { color: var(--text-2); background: var(--surface-2); }
+.tool-entry.selected, .tool-chip[aria-expanded="true"], .system-follow.selected { color: var(--text); background: var(--surface-2); }
+.icon-choice.is-selected, .icon-picker .icon-custom.is-selected { color: var(--text); background: var(--surface-2); border-color: var(--border-strong); }
+.delegation-toggle.holds-selection { color: var(--text); background: var(--surface-2); }
+.session-row.holds-selection { box-shadow: inset 2px 0 0 var(--border-strong); }
+.session-close-confirm .settings-save.is-danger, .row-close-confirm .settings-save.is-danger,
+.session-close-confirm .settings-save.is-danger:hover, .row-close-confirm .settings-save.is-danger:hover { color: #fff; background: var(--error); border-color: var(--error); }
+@media (max-width: 1550px) {
+  .top-bar { gap: var(--space-2); }
+  .top-bar .counter:not(.nonzero) { display: inline-flex; }
+  .counter-label { display: none; }
+  .counter-filter { gap: var(--space-1); }
+  .header-cwd { max-width: 175px; }
+  .header-cwd-label > .header-cwd-full { display: none; }
+  .header-cwd-label > .header-cwd-name { display: block; }
+}
+@media (max-width: 1300px) {
+  .header-copy-action { display: none; }
+}
+/* Wide layouts already show the copy buttons in the header; narrower ones keep them in the panel only. */
+@media (min-width: 1301px) {
+  .session-details-panel .detail-session-meta .copy-control { display: none; }
+}
+@media (721px <= width <= 1100px) {
+  .top-bar { padding-inline: var(--space-2); gap: var(--space-1); }
+  .top-bar .brand strong, .top-bar .system-button span { display: none; }
+  .top-bar .system-button, .top-bar .connection { padding-inline: var(--space-1); }
+  .top-spacer > .header-actions { padding-inline-end: var(--space-1); gap: 2px; }
+}
+@media (721px <= width <= 1300px), (max-width: 560px) {
+  .top-bar .counters { gap: 3px; }
+  .top-bar .counter { padding: 0; }
+  .top-bar .counter-filter { gap: 3px; padding: 0 3px; }
+  .top-bar .counter-clear { width: 16px; margin: 0; }
+  .header-actions :is(.parent-link, .clear-error, .header-icon-button, .switch) { width: 26px; flex: 0 0 26px; justify-content: center; padding-inline: 0; }
+  .header-actions :is(.clear-error, .parent-link) > .icon { display: block; }
+  .header-actions :is(.clear-error, .parent-link) > span { display: none; }
+  .header-actions .activity-detail-quick { width: 96px; }
+}
+@media (721px <= width <= 820px) {
+  .top-spacer .context-label { display: none; }
+  .top-spacer .header-actions :is(.parent-link, .clear-error, .header-icon-button, .switch) { width: 24px; flex-basis: 24px; }
+}
+@media (max-width: 900px) {
+  .title-row:not(:has(.mobile-back))::before { content: ""; flex: 0 0 var(--control-sm); }
+}
+@media (max-width: 720px) {
+  .session-tab-item { flex-basis: 220px; min-width: 148px; max-width: 220px; }
+  .session-header .header-actions { width: 100%; gap: 3px; }
+  .session-header .header-actions .header-cwd { margin-right: auto; }
+}
+@media (max-width: 560px) {
+  .top-bar .brand strong { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .top-bar .connection { gap: var(--space-1); }
+  .top-bar .counters { display: flex; }
+  .session-header .header-actions { gap: 2px; }
+  .header-actions :is(.parent-link, .clear-error, .header-icon-button, .switch) { width: 24px; flex-basis: 24px; }
+  .header-actions .context-indicator { padding-inline: 2px; }
+  .header-actions .parent-link { margin-right: 0; }
+}
+@media (max-width: 420px) {
+  .top-bar { gap: 3px; padding-inline: 5px; }
+  .top-bar .counter-filter { gap: 2px; padding-inline: 2px; }
+  .top-bar .counter-clear { width: 14px; }
+  .top-bar .connection { padding-inline: 2px; }
+  .top-bar .system-button { padding-inline: 2px; }
+  .session-header .header-actions:has(.session-export-copy) { flex-wrap: wrap; }
+}
+@media (max-width: 379px) {
+  .top-bar .counters { display: none; }
+  .session-header .header-actions { flex-wrap: wrap; }
+}

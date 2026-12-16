@@ -28,7 +28,11 @@ export type GroupingOptions = {
   filter?: "in_progress" | "active" | "all";
   /** With filter "in_progress": the statuses to keep; running and waiting_approval when omitted. */
   statuses?: SessionMeta["status"][];
+  /** Finished sessions the running view keeps until the user has looked at them and moved on. */
+  retain?: ReadonlySet<string>;
   selected?: string;
+  /** Allow a requested session through directory hiding and catalog visibility rules. */
+  reveal?: string;
   /** Activity window for the Recent filter and Active zone. */
   recentWindowHours?: number;
   olderAfterDays?: number;
@@ -73,8 +77,57 @@ export const RECENT_WINDOW_MS = 24 * 60 * 60_000;
 export const DIRECTORY_SESSION_LIMIT = 3;
 const zoneOrder = { pinned: 0, active: 1, other: 2 };
 export const isActiveSession = (session: SessionMeta) => (session.status === "running" || session.status === "compacting" || session.status === "waiting_approval");
+
+/** Keep the same roots as the Running counter: roots that execute a turn, or whose workers do.
+ *  Every running worker is listed at any depth; a worker below a session that is not running brings
+ *  that session along as context, so it stays reachable in the tree. */
+export function runningSessions(sessions: SessionMeta[], roots: ReadonlySet<string>): SessionMeta[] {
+  const { children } = groupDelegatedSessions(sessions);
+  const visible = sessions.filter(session => roots.has(session.sessionId));
+  const seen = new Set(visible.map(session => session.sessionId));
+  const executing = (session: SessionMeta) => !session.stale && session.status === "running" && !session.pendingApprovals?.length;
+  const walk = (parent: SessionMeta): boolean => {
+    let leadsToRunning = false;
+    for (const child of children.get(parent.sessionId) ?? []) {
+      if (seen.has(child.sessionId)) continue;
+      seen.add(child.sessionId);
+      const position = visible.length;
+      visible.push(child);
+      if (walk(child) || executing(child)) leadsToRunning = true;
+      else { visible.length = position; seen.delete(child.sessionId); }
+    }
+    return leadsToRunning;
+  };
+  for (const root of [...visible]) walk(root);
+  return visible;
+}
 /** The status predicate of the "in_progress" view. */
 export const statusMatcher = (statuses?: SessionMeta["status"][]) => statuses ? (session: SessionMeta) => statuses.includes(session.status) : isActiveSession;
+
+/** The statuses of the "in_progress" view, plus retained sessions when that view covers running ones. */
+export function viewMatcher(statuses?: SessionMeta["status"][], retain?: ReadonlySet<string>) {
+  const matches = statusMatcher(statuses);
+  if (!retain || statuses && !statuses.includes("running")) return matches;
+  return (session: SessionMeta) => matches(session) || retain.has(session.sessionId);
+}
+
+/**
+ * Tracks sessions seen active on this page. The map value records that a finished one has been opened:
+ * it stays while open and leaves once another is selected. Unopened subsessions leave at once, as
+ * only top-level sessions await confirmation. Returns the finished sessions still held.
+ */
+export function retainFinished(tracked: Map<string, boolean>, sessions: SessionMeta[], selected?: string): Set<string> {
+  const retained = new Set<string>();
+  for (const session of sessions) {
+    const id = session.sessionId;
+    if (isActiveSession(session)) { tracked.set(id, false); continue; }
+    if (!tracked.has(id)) continue;
+    if (id === selected) tracked.set(id, true);
+    else if (tracked.get(id) || session.parentSessionId) { tracked.delete(id); continue; }
+    retained.add(id);
+  }
+  return retained;
+}
 
 export function timestamp(session: SessionMeta): number {
   return Date.parse(session.updatedAt || session.startedAt || "") || 0;
@@ -169,19 +222,50 @@ export function delegatedDescendants(session: SessionMeta, children?: Map<string
   return (children?.get(session.sessionId) ?? []).flatMap(child => [child, ...delegatedDescendants(child, children)]);
 }
 
+export function findSessionPath(groups: DirectoryGroup[], sessionId: string) {
+  const parentPath = (session: SessionMeta, children?: Map<string, SessionMeta[]>): string[] | undefined => {
+    if (session.sessionId === sessionId) return [];
+    for (const child of children?.get(session.sessionId) ?? []) {
+      const path = parentPath(child, children);
+      if (path) return [session.sessionId, ...path];
+    }
+  };
+  for (const group of groups) {
+    for (const directory of group.directories ?? [group]) {
+      for (const root of directory.sessions) {
+        const parents = parentPath(root, directory.children);
+        if (parents) return { directory, bucket: group.directories ? group : undefined, root, parents };
+      }
+    }
+  }
+}
+
+export function matchesSessionQuery(session: SessionMeta, needle: string): boolean {
+  return [session.title, session.cwd, session.kind, session.nativeId].some(value =>
+    Boolean(value?.toLocaleLowerCase().includes(needle) || value && normalizePath(value).includes(needle.replaceAll("\\", "/"))));
+}
+
 /** Apply visibility first, so filtered or hidden parents leave their children reachable. */
 export function groupSessions(sessions: SessionMeta[], machine: string, frozenOrder?: string[], options: GroupingOptions = {}): DirectoryGroup[] {
-  sessions = sessions.filter(session => session.kind !== "claude" || !session.subagentOf);
-  sessions = sessions.filter(session => session.empty !== true || (session.status === "running" || session.status === "compacting" || session.status === "waiting_approval") || session.sessionId === options.selected);
+  // A rewound conversation continues in its fork, so the session it was forked from is not listed separately.
+  // The origin stays listed while the fork has no content yet, and when it is open or revealed.
+  const superseded = new Set(sessions.filter(session => session.rewoundFrom && session.empty !== true).map(session => session.rewoundFrom!));
+  sessions = sessions.filter(session => !superseded.has(session.sessionId) || session.sessionId === options.reveal || session.sessionId === options.selected);
+  sessions = sessions.filter(session => session.sessionId === options.reveal || (
+    (session.kind !== "claude" || !session.subagentOf) &&
+    (session.empty !== true || isActiveSession(session) || session.sessionId === options.selected ||
+      options.filter === "in_progress" && options.statuses?.includes(session.status))
+  ));
   // Filter and hide the complete catalog first. This keeps children reachable when their
   // parent is absent, then nests only links whose two endpoints are visible together.
   const groups = groupDirectorySessions(sessions, machine, frozenOrder, options);
   if (options.query?.trim()) return groups;
   if (options.filter === "in_progress") {
-    const visible = groupDirectorySessions(sessions.filter(session => session.empty !== true || statusMatcher(options.statuses)(session)), machine, undefined, { ...options, filter: "all" });
+    const inView = viewMatcher(options.statuses, options.retain);
+    const visible = groupDirectorySessions(sessions.filter(session => session.empty !== true || session.sessionId === options.reveal || inView(session)), machine, undefined, { ...options, filter: "all" });
     const candidates = visible.flatMap(group => group.sessions);
     const catalog = groupDelegatedSessions(candidates);
-    const retained = new Set(candidates.filter(statusMatcher(options.statuses)).map(session => session.sessionId));
+    const retained = new Set(candidates.filter(inView).map(session => session.sessionId));
     for (const id of retained) {
       const parent = catalog.parents.get(id);
       if (parent) retained.add(parent);
@@ -220,7 +304,8 @@ function groupDirectorySessions(sessions: SessionMeta[], machine: string, frozen
     group.sessions.push(session);
     group.latest = Math.max(group.latest, promptTimestamp(session));
     group.lastActivity = Math.max(group.lastActivity, timestamp(session));
-    group.active ||= isActiveSession(session);
+    const held = (item: SessionMeta) => options.filter === "in_progress" && viewMatcher(options.statuses, options.retain)(item) && Boolean(options.retain?.has(item.sessionId));
+    group.active ||= isActiveSession(session) || held(session);
     group.children = children;
     if (path !== root && session.cwd) group.relativePaths[session.sessionId] = displayPath(session.cwd).slice(displayPath(cwd!).replace(/[\\/]+$/, "").length + 1);
     for (const child of delegatedDescendants(session, children)) {
@@ -242,21 +327,27 @@ function groupDirectorySessions(sessions: SessionMeta[], machine: string, frozen
   const pinned = new Set(options.pinned);
   for (const group of groups.values()) {
     const matches = (path: string | undefined, patterns: string[] = []) => Boolean(path && patterns.some(pattern => matchesGlob(path, pattern)));
+    const groupHasRecent = group.active || now - group.lastActivity < recentWindow;
     group.hidden = !group.active && Boolean(options.hidden?.includes(group.key));
     const configHidden = !group.active && matches(group.cwd, filters?.hide);
+    const revealHiddenGroup = group.hidden && options.reveal && group.sessions.some(session =>
+      session.sessionId === options.reveal || delegatedDescendants(session, children).some(child => child.sessionId === options.reveal));
     if (!pinned.has(group.key) && !group.active && !needle && !(group.hidden && options.showHidden)) {
       if (group.cwd && (isTemporaryOrToolDirectory(group.cwd) || matches(group.cwd, filters?.collapse))) group.bucket = "temporary";
-      else if (group.cwd && group.sessions.every(session => timestamp(session) < olderCutoff)) group.bucket = "older";
+      else if (group.cwd && (group.sessions.every(session => timestamp(session) < olderCutoff) || options.filter === "active" && !groupHasRecent)) group.bucket = "older";
     }
+    if (group.bucket === "older") group.defaultCollapsed = true;
     if (group.bucket === "normal" && group.cwd) {
       group.zone = pinned.has(group.key) ? "pinned" : group.active || now - group.lastActivity < recentWindow ? "active" : "other";
       group.defaultCollapsed = group.zone === "other" && (options.collapseInactiveDirectories ?? true);
     }
-    group.sessions = group.sessions.filter(session => {
-      const matchesQuery = !needle || options.matchesMachine || [session.title, session.cwd, session.kind, session.nativeId].some(value => value?.toLocaleLowerCase().includes(needle) || value && normalizePath(value).includes(needle.replaceAll("\\", "/")));
+    group.sessions =group.sessions.filter(session => {
+      const matchesQuery = !needle || options.matchesMachine || matchesSessionQuery(session, needle);
       const sessionHidden = !group.active && matches(session.cwd, filters?.hide);
-      const matchesFilter = options.filter === "in_progress" ? statusMatcher(options.statuses)(session) : options.filter !== "active" || isActiveSession(session) || now - timestamp(session) < recentWindow;
-      return matchesQuery && (needle || !configHidden && !sessionHidden && (!group.hidden || options.showHidden)) && matchesFilter;
+      // Recent keeps every directory listed: one with nothing recent shows all its sessions (collapsed by default).
+      const matchesFilter = options.filter === "in_progress" ? viewMatcher(options.statuses, options.retain)(session) : options.filter !== "active" || !groupHasRecent || isActiveSession(session) || now - timestamp(session) < recentWindow;
+      const visibleDirectory = !configHidden && !sessionHidden && (!group.hidden || options.showHidden || revealHiddenGroup);
+      return matchesQuery && (needle || visibleDirectory || session.sessionId === options.reveal) && matchesFilter;
     }).sort((a, b) => frozenCompare(a.sessionId, b.sessionId) || sortSessions(a, b));
   }
   const values = [...groups.values()].filter(group => group.sessions.length);

@@ -1,0 +1,19 @@
+.system-process-heading-aside { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-2); min-width: 0; margin-left: auto; }
+.process-controls { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
+.process-controls-buttons { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.process-control-button { min-height: var(--control-sm); padding: 2px var(--space-2); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); color: var(--text); background: transparent; font: inherit; font-size: var(--font-small); cursor: pointer; }
+.process-control-button:hover:not(:disabled) { background: var(--surface-2); }
+.process-control-button.is-danger { color: var(--error); border-color: var(--error); }
+.process-control-button:disabled { opacity: .55; cursor: default; }
+.process-control-button:focus-visible, .process-control-primary:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.process-control-status, .process-control-error { flex-basis: 100%; color: var(--text-2); font-size: var(--font-small); line-height: 1.45; overflow-wrap: anywhere; }
+.process-control-error { color: var(--error); }
+.lifecycle-confirm .process-control-job-warning { padding: var(--space-2); border-left: 2px solid var(--warning); color: var(--text); background: var(--surface-2); font-size: var(--font-small); }
+.process-control-primary { min-height: var(--control-sm); padding: var(--space-1) var(--space-3); border: 0; border-radius: var(--radius-sm); color: var(--surface); background: var(--text); font: inherit; font-size: var(--font-small); cursor: pointer; }
+.process-control-primary:disabled { color: var(--muted); background: var(--surface-3); cursor: default; }
+.lifecycle-confirm.is-shutdown .process-control-primary { color: var(--surface); background: var(--error); }
+.lifecycle-confirm.is-shutdown .process-control-primary:disabled { color: var(--muted); background: var(--surface-3); }
+
+@media (max-width: 600px) {
+  .system-process-heading-aside { width: 100%; justify-content: flex-start; }
+}

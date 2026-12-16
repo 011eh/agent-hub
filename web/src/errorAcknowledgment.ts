@@ -1,42 +1,50 @@
 import { createContext, useSyncExternalStore } from "react";
 import type { SessionMeta, SessionStatus } from "./model.ts";
-import { readPreference, savePreference } from "./utils.ts";
+import { sameFailure } from "../../src/model/failures.ts";
+import { acknowledgmentStore } from "./acknowledgmentStore.ts";
 
 type DismissedErrors = Record<string, string>;
-/** Must exceed the number of error sessions a hub can hold, or "mark all handled" drops the oldest entries and they reappear. */
-const maxDismissed = 10_000;
-const stored = readPreference<unknown>("dismissedErrors", {});
-let dismissed: DismissedErrors = Object.fromEntries(Object.entries(stored && typeof stored === "object" ? stored : {})
-  .filter((entry): entry is [string, string] => typeof entry[1] === "string" && Number.isFinite(Date.parse(entry[1])))
-  .sort((a, b) => Date.parse(b[1]) - Date.parse(a[1])).slice(0, maxDismissed));
+const acknowledgments = acknowledgmentStore("dismissedErrors");
 const observedErrors = new Map<string, string>();
-const listeners = new Set<() => void>();
-const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
-const snapshot = () => dismissed;
-export const useDismissedErrors = () => useSyncExternalStore(subscribe, snapshot);
+export const useDismissedErrors = () => useSyncExternalStore(acknowledgments.subscribe, acknowledgments.snapshot);
 export const ErrorSessionContext = createContext("");
 
 export function errorTimestamp(session: SessionMeta): string | undefined {
   const error = session.lastError as (SessionMeta["lastError"] & { ts?: string });
-  return error?.ts ?? error?.at ?? observedErrors.get(session.sessionId) ?? session.updatedAt ?? session.startedAt;
+  return error?.acknowledgmentAt ?? error?.ts ?? error?.at ??
+    (session.lastTurnMarker === "error" ? session.lastTurnMarkerAt : undefined) ?? observedErrors.get(session.sessionId);
 }
 
-export function isErrorDismissed(sessionId: string, timestamp: string | undefined, entries = dismissed): boolean {
+export function isErrorDismissed(sessionId: string, timestamp: string | undefined, entries: DismissedErrors = acknowledgments.snapshot()): boolean {
   return Boolean(timestamp && entries[sessionId] && Date.parse(timestamp) <= Date.parse(entries[sessionId]));
 }
 
-export function effectiveStatus(session: SessionMeta, entries = dismissed): SessionStatus {
-  return session.status === "error" && isErrorDismissed(session.sessionId, errorTimestamp(session), entries) ? "idle" : session.status;
+export function effectiveStatus(session: SessionMeta, entries: DismissedErrors = acknowledgments.snapshot(), ready = true): SessionStatus {
+  if (session.status !== "error") return session.status;
+  if (!ready || session.staleReason === "cached") return "idle";
+  const timestamp = errorTimestamp(session);
+  if (timestamp) return isErrorDismissed(session.sessionId, timestamp, entries) ? "idle" : "error";
+  return entries[session.sessionId] ? "idle" : "error";
+}
+
+export function inheritErrorAcknowledgment(session: SessionMeta, previous?: SessionMeta) {
+  const at = session.previousSessionId && acknowledgments.snapshot()[session.previousSessionId];
+  if (at && !isErrorDismissed(session.sessionId, at)) dismissErrors([{ sessionId: session.sessionId, ts: at }]);
+  const error = session.lastError;
+  if (!error || isErrorDismissed(session.sessionId, error.at)) return;
+  const turn = session.lastTurnStartedAt ?? session.lastPromptAt;
+  const sameTurn = turn && turn === (previous?.lastTurnStartedAt ?? previous?.lastPromptAt);
+  const refined = sameTurn && previous?.status === "error" && previous.lastError &&
+    isErrorDismissed(session.sessionId, errorTimestamp(previous)) &&
+    sameFailure({ ...previous.lastError, turnId: turn }, { ...error, turnId: turn });
+  if (refined || isErrorDismissed(session.sessionId, error.acknowledgmentAt)) {
+    dismissErrors([{ sessionId: session.sessionId, ts: error.at }]);
+  }
 }
 
 export function dismissErrors(errors: { sessionId: string; ts?: string }[]) {
-  const next = { ...dismissed };
-  for (const { sessionId, ts } of errors) {
-    if (ts && Number.isFinite(Date.parse(ts)) && !isErrorDismissed(sessionId, ts, next)) next[sessionId] = ts;
-  }
-  dismissed = Object.fromEntries(Object.entries(next).sort((a, b) => Date.parse(b[1]) - Date.parse(a[1])).slice(0, maxDismissed));
-  savePreference("dismissedErrors", dismissed);
-  for (const listener of listeners) listener();
+  // A legacy status-only failure has no source timestamp. Record the explicit dismissal time.
+  acknowledgments.mark(errors.map(({ sessionId, ts }) => ({ sessionId, ts: ts ?? new Date().toISOString() })));
 }
 
 export function observeError(sessionId: string, ts: string) {

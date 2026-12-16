@@ -3,6 +3,16 @@ import type { SessionContext } from "./model.ts";
 export type ContextCategory = "cached" | "cacheWrite" | "input" | "output" | "reasoning";
 export interface ContextUsageRow { category: ContextCategory; value: number; segment: number }
 
+export function claudeCacheExpiresAt(context?: SessionContext): number | undefined {
+  const cached = context?.usage?.cachedInput ?? 0;
+  const written = context?.usage?.cacheWriteInput ?? 0;
+  if (!context?.source?.startsWith("claude") || context.used <= 0 ||
+    !(Number.isFinite(cached) && cached > 0 || Number.isFinite(written) && written > 0)) return undefined;
+  const updatedAt = Date.parse(context.cache?.updatedAt ?? context.updatedAt);
+  const ttlMs = context.cache?.ttlMs ?? 300_000;
+  return Number.isFinite(updatedAt) && Number.isFinite(ttlMs) && ttlMs > 0 ? updatedAt + ttlMs : undefined;
+}
+
 /** Cached input and reasoning output are subsets in Codex's request totals. */
 export function contextUsageRows(context: SessionContext): ContextUsageRow[] {
   const usage = context.usage;

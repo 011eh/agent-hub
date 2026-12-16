@@ -1,26 +1,67 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { ComposerConfiguration, ComposerJobRequest, ComposerSettings, InputItem, Job, JobKind, SessionMeta } from "./model";
-import { catalog, ControlRequestError, controlApi, createJob, unqueueJob } from "./data";
+import { cancelJob, catalog, ControlRequestError, controlApi, createJob, retryJob, unqueueJob, useCatalog, useSessionFailures } from "./data";
+import { sameFailure, type Failure } from "../../src/model/failures.ts";
 import { useComposerConfiguration, useComposerModels } from "./composerCatalog";
-import { composerModel, defaultSettings, directoryName, draftKey, effectiveComposerSettings, inputItemToken, loadDraft, newConversationHash, permissionPreset, permissionPresets, presetSettings, rememberSettings, rememberTerminalConsent, requestSettings, rulesPolicy, sendsPrompt, storeDraft, terminalNeedsConfirmation } from "./controlState";
+import { composerModel, conversationApiPath, defaultSettings, directoryName, draftKey, effectiveComposerSettings, inputItemToken, loadDraft, newConversationHash, permissionPreset, permissionPresets, presetSettings, rememberSettings, rememberTerminalConsent, requestSettings, rulesPolicy, sendsPrompt, storeDraftLater, terminalBusyReason, terminalNeedsConfirmation } from "./controlState";
 import type { ComposerToken, Draft } from "./controlState";
 import { attachmentText as a, composerText as c, controlText as t } from "./strings";
 import { KindIcon } from "./brandIcons";
 import { Icon, Spinner } from "./icons";
-import { absolutePath, slashTrigger, type SlashTrigger, type Suggestion } from "./composerSuggestions";
+import { absolutePath, hubActionText, slashTrigger, type HubActionName, type SlashTrigger, type Suggestion } from "./composerSuggestions";
 import { SlashMenu, type SlashMenuHandle } from "./SlashMenu";
 import { uploadFile } from "./composerUploads";
 import { useComposerPopover } from "./ComposerPopover";
 import type { MachineMeta } from "./model";
 import { MachineBadge } from "./MachineBadge";
+import { ComposerActionStatus } from "./ComposerActionStatus";
+import { DirectoryDialog } from "./DirectoryDialog";
+import { AttachmentImage, ImageViewer, messageAttachments } from "./MessageAttachments";
+import { newClientId } from "./utils";
+import { ClaudeCacheNotice } from "./ClaudeCacheNotice";
 
-function message(error: unknown) { return error instanceof Error ? error.message : t.requestFailed; }
+function message(error: unknown) {
+  if (error instanceof ControlRequestError && error.code === "input_consumed") return t.inputConsumed;
+  if (error instanceof ControlRequestError && error.code === "input_not_cancellable") return t.inputNotCancellable;
+  return error instanceof Error ? error.message : t.requestFailed;
+}
 
-function ComposerMenu({ label, children, close, anchor }: { label: string; children: ReactNode; close: (restore?: boolean) => void; anchor: RefObject<HTMLFormElement | null> }) {
+export function JobRetryNotice({ id, retry, writable, showStop = false }: { id: string; retry: NonNullable<Job["retry"]>; writable: boolean; showStop?: boolean }) {
+  const [now, setNow] = useState(Date.now);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const request = useRef(false);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const act = async (action: typeof retryJob) => {
+    if (request.current) return;
+    request.current = true;
+    setPending(true);
+    setError("");
+    try { await action(id); }
+    catch (failure) { setError(message(failure)); }
+    finally { request.current = false; setPending(false); }
+  };
+  const remaining = Math.max(0, Math.ceil((Date.parse(retry.nextRetryAt) - now) / 1000));
+  return <div className="composer-retry">
+    <div className="composer-retry-controls">
+      <span role="status">{t.retryingJob} ({retry.attempt}/{retry.maxAttempts})</span>
+      <span className="muted">{remaining}s</span>
+      {writable ? <button type="button" className="text-button" disabled={pending} onClick={() => void act(retryJob)}>{t.retryNow}</button> : null}
+      {writable && showStop ? <button type="button" className="text-button" disabled={pending} onClick={() => void act(cancelJob)}>{t.interrupt}</button> : null}
+    </div>
+    <div className="composer-retry-error" title={retry.lastError}>{retry.lastError}</div>
+    {error ? <div className="inline-error" role="status">{error}</div> : null}
+  </div>;
+}
+
+function ComposerMenu({ label, children, close, anchor, chip }: { label: string; children: ReactNode; close: (restore?: boolean) => void; anchor: RefObject<HTMLFormElement | null>; chip: RefObject<HTMLButtonElement | null> }) {
   const menu = useRef<HTMLDivElement>(null);
-  const style = useComposerPopover(anchor);
+  const style = useComposerPopover(chip);
   useEffect(() => {
     if (style.visibility !== "visible") return;
     const selected = menu.current?.querySelector<HTMLElement>('[aria-checked="true"]');
@@ -58,7 +99,7 @@ function RadioItem({ checked, children, description, onClick }: { checked: boole
   </button>;
 }
 
-function TerminalConfirm({ fork, onCancel, onConfirm }: { fork: boolean; onCancel: () => void; onConfirm: (remember: boolean) => void }) {
+export function TerminalConfirm({ fork, onCancel, onConfirm }: { fork: boolean; onCancel: () => void; onConfirm: (remember: boolean) => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const [remember, setRemember] = useState(false);
@@ -80,6 +121,7 @@ function TerminalConfirm({ fork, onCancel, onConfirm }: { fork: boolean; onCance
 }
 
 export interface ComposerProps {
+  variant?: "default" | "embedded";
   session?: SessionMeta;
   kind: JobKind;
   cwd: string;
@@ -87,45 +129,63 @@ export interface ComposerProps {
   allowed: boolean;
   disabledReason?: string;
   jobError?: string;
+  resendJob?: Job;
+  onDismissJobError?: () => void;
+  operationError?: { message: string; onRetry?: () => void; retryLabel?: string; retryDisabled?: boolean; onDismiss: () => void };
   editable?: boolean;
   running?: boolean;
   canInterrupt?: boolean;
   interruptDisabled?: boolean;
   onInterrupt?: () => void;
+  onSendQueued?: () => void;
+  canSendQueued?: boolean;
   onLocation?: (cwd: string, kind: JobKind) => void;
-  onStarting?: (prompt: string, tokens: ComposerToken[]) => void;
+  onStarting?: (prompt: string, tokens: ComposerToken[], requestId: string, immediate: boolean) => void;
+  onSettled?: (requestId: string, job?: Job, sendQueued?: boolean) => void;
   onCreated?: (job: Job) => void;
   onFailed?: () => void;
   onShortcut?: (key: string) => boolean;
   queuedJobId?: string;
   autoFocus?: boolean;
   machine?: MachineMeta;
+  target?: string;
 }
 
-export function Composer({ session, kind, cwd, directories = [], allowed, disabledReason, jobError, editable = allowed, running = false,
-  canInterrupt, interruptDisabled, onInterrupt, onLocation, onStarting, onCreated, onFailed, onShortcut, queuedJobId, autoFocus, machine }: ComposerProps) {
-  const key = draftKey(session?.sessionId, cwd);
+export const ComposerVariant = createContext<ComposerProps["variant"]>("default");
+
+export function Composer({ variant: variantProp, session, kind, cwd, directories = [], allowed, disabledReason, jobError, resendJob, onDismissJobError, operationError, editable = allowed, running = false,
+  canInterrupt, interruptDisabled, onInterrupt, onSendQueued, canSendQueued = Boolean(onSendQueued), onLocation, onStarting, onSettled, onCreated, onFailed, onShortcut, queuedJobId, autoFocus, machine, target }: ComposerProps) {
+  const inheritedVariant = useContext(ComposerVariant);
+  const variant = variantProp ?? inheritedVariant;
+  const key = draftKey(session?.sessionId, cwd, target);
   const [draft, setDraft] = useState(() => loadDraft(key));
+  const [imagePreview, setImagePreview] = useState<string>();
+  const previewImages = draft.tokens?.filter(token => token.src) ?? [];
   const draftRef = useRef(draft);
   const drafts = useRef(new Map<string, Draft>([[key, draft]]));
   const currentKey = useRef(key);
   const [overrides, setOverrides] = useState<ComposerSettings>({});
   const settings = { ...(session ? session.controlSettings : defaultSettings(kind)), ...overrides };
-  const [menu, setMenu] = useState<"permission" | "model" | "agent" | "directory">();
+  const [menu, setMenu] = useState<"permission" | "model" | "agent">();
+  const [directoryOpen, setDirectoryOpen] = useState(false);
   const [custom, setCustom] = useState(false);
-  const modelCatalog = useComposerModels(kind, allowed && kind !== "agy");
+  const modelCatalog = useComposerModels(kind, allowed && kind !== "agy", target);
   const models = Array.isArray(modelCatalog) ? modelCatalog : [];
-  const { configuration, defaults } = useComposerConfiguration(kind, cwd, session?.sessionId, allowed && kind !== "agy");
+  const { configuration, defaults } = useComposerConfiguration(kind, cwd, session?.sessionId, allowed && kind !== "agy", target);
   const lastConfiguration = useRef<Partial<Record<JobKind, ComposerConfiguration>>>({});
-  const [path, setPath] = useState(cwd);
-  const [pathError, setPathError] = useState("");
-  const [checking, setChecking] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setErrorState] = useState("");
+  const errorFailure = useRef<Failure | undefined>(undefined);
+  const setError = (message: string, at = new Date().toISOString(), detail = message) => {
+    errorFailure.current = { message: detail, at };
+    setErrorState(message);
+  };
+  const failures = useSessionFailures(session);
   const [sendingKeys, setSendingKeys] = useState(new Set<string>());
   const sending = sendingKeys.has(key);
   const [confirm, setConfirm] = useState(false);
   const [serverTerminalOpen, setServerTerminalOpen] = useState(false);
   const inFlight = useRef(new Set<string>());
+  const shortcutAfterAck = useRef(new Map<string, "queue" | "draft">());
   const mounted = useRef(true);
   const composing = useRef(false);
   const textarea = useRef<HTMLTextAreaElement>(null);
@@ -139,7 +199,17 @@ export function Composer({ session, kind, cwd, directories = [], allowed, disabl
   const [slash, setSlash] = useState<SlashTrigger>();
   const [activeOption, setActiveOption] = useState<string>();
   const [dragging, setDragging] = useState(false);
-  const [notice, setNotice] = useState("");
+  const [actionJob, setActionJob] = useState<{ id: string; name: HubActionName }>();
+  const catalogState = useCatalog();
+  const actionState = catalogState.jobs.find(job => job.id === actionJob?.id);
+  useEffect(() => {
+    if (!actionJob || !actionState || actionState.state === "queued" || actionState.state === "running") return;
+    setActionJob(undefined);
+    if (actionState.state === "completed" && actionJob.name === "fork" && actionState.sessionId && actionState.sessionId !== session?.sessionId)
+      location.hash = `#/s/${encodeURIComponent(actionState.sessionId)}`;
+    if (actionJob.name !== "compact" && (actionState.state === "failed" || actionState.state === "cancelled"))
+      setError(actionState.error || (actionState.state === "cancelled" ? t.cancelled : t.requestFailed), actionState.endedAt ?? actionState.createdAt);
+  }, [actionJob, actionState, session?.sessionId]);
   const dragDepth = useRef(0);
   const uploads = useRef(new Map<string, { key: string; controller: AbortController; promise: Promise<void> }>());
   const checks = useRef(new Set<{ key: string; promise: Promise<void> }>());
@@ -155,17 +225,21 @@ export function Composer({ session, kind, cwd, directories = [], allowed, disabl
   const permissionKnown = kind === "codex" ? Boolean(displayed.sandbox && displayed.approvalPolicy) : Boolean(displayed.permissionMode);
   const showControls = allowed;
   const terminalBusy = session?.terminal?.state === "open" && session.terminal.busy;
-  const sendDisabled = !allowed || Boolean(disabledReason) || terminalBusy || (!draft.text.trim() && !draft.tokens?.length) || sending || (!session && !cwd);
+  const blockedReason = terminalBusy ? terminalBusyReason(session) : undefined;
+  const writable = editable && !terminalBusy;
+  const approvalCommand = Boolean(session && hubActionText(draft.text, kind) && disabledReason === t.approvalFirst);
+  const sendDisabled = !allowed || Boolean(disabledReason && !approvalCommand) || terminalBusy || (!draft.text.trim() && !draft.tokens?.length) || sending || (!session && !cwd);
   const availability = useRef({ allowed, disabledReason, terminalBusy });
   availability.current = { allowed, disabledReason, terminalBusy };
 
   useLayoutEffect(() => {
     if (currentKey.current === key) return;
     currentKey.current = key;
+    shortcutAfterAck.current.clear();
     const next = drafts.current.get(key) ?? loadDraft(key);
     drafts.current.set(key, next);
     draftRef.current = next; setDraft(next); setError(""); setSlash(undefined); setMenu(undefined);
-    setNotice(""); setConfirm(false); setServerTerminalOpen(false); setDragging(false);
+    setActionJob(undefined); setConfirm(false); setServerTerminalOpen(false); setDragging(false); setImagePreview(undefined);
     dragDepth.current = 0; composing.current = false;
   }, [key]);
   useLayoutEffect(() => { setOverrides({}); setCustom(false); }, [kind, session?.sessionId]);
@@ -181,15 +255,31 @@ export function Composer({ session, kind, cwd, directories = [], allowed, disabl
   useLayoutEffect(() => {
     const input = textarea.current;
     if (!input) return;
+    // Measure an off-flow copy. Collapsing the real input clamps the timeline's
+    // scrollTop even when its final size is unchanged, bypassing ResizeObserver.
+    const mirror = input.cloneNode() as HTMLTextAreaElement;
+    mirror.removeAttribute("id");
+    mirror.removeAttribute("name");
+    mirror.removeAttribute("aria-controls");
+    mirror.setAttribute("aria-hidden", "true");
+    mirror.tabIndex = -1;
+    const style = getComputedStyle(input);
+    for (const property of ["box-sizing", "font", "letter-spacing", "text-indent", "text-transform", "padding", "border", "word-break", "overflow-wrap", "white-space", "tab-size", "scrollbar-width"])
+      mirror.style.setProperty(property, style.getPropertyValue(property));
+    Object.assign(mirror.style, { position: "fixed", left: "0", top: "0", height: "0", minHeight: "0", maxHeight: "none", margin: "0", visibility: "hidden", pointerEvents: "none", overflow: "hidden" });
+    document.body.append(mirror);
     const grow = () => {
-      input.style.height = "auto";
-      input.style.height = `${Math.min(input.scrollHeight, parseFloat(getComputedStyle(input).maxHeight))}px`;
+      mirror.style.width = `${input.getBoundingClientRect().width}px`;
+      mirror.value = input.value;
+      const currentStyle = getComputedStyle(input);
+      const border = parseFloat(currentStyle.borderTopWidth) + parseFloat(currentStyle.borderBottomWidth);
+      input.style.height = `${Math.min(mirror.scrollHeight + border, parseFloat(currentStyle.maxHeight))}px`;
     };
     grow();
     let width = input.clientWidth;
     const observer = new ResizeObserver(() => { if (width !== input.clientWidth) { width = input.clientWidth; grow(); } });
     observer.observe(input);
-    return () => observer.disconnect();
+    return () => { observer.disconnect(); mirror.remove(); };
   }, [draft.text, key]);
   useEffect(() => { if (autoFocus) textarea.current?.focus(); }, [autoFocus, key]);
   useEffect(() => {
@@ -202,12 +292,25 @@ export function Composer({ session, kind, cwd, directories = [], allowed, disabl
     return () => document.removeEventListener("pointerdown", outside);
   }, [menu, slash]);
   useEffect(() => { if (!allowed) { setMenu(undefined); setSlash(undefined); setConfirm(false); } }, [allowed]);
-  useEffect(() => { if (session?.terminal?.state === "closed") setServerTerminalOpen(false); }, [session?.terminal?.state]);
+  useEffect(() => {
+    if (session?.terminal?.state === "closed") { setServerTerminalOpen(false); setConfirm(false); }
+  }, [session?.terminal?.state]);
   useEffect(() => { if (terminalBusy) setConfirm(false); }, [terminalBusy]);
+  // Pressing anywhere outside the suggestion list and the input dismisses the list, so the text behind it stays editable.
+  useEffect(() => {
+    if (!slash) return;
+    const dismiss = (event: PointerEvent) => {
+      const element = event.target as Element | null;
+      if (element?.closest(".slash-menu") || element === textarea.current) return;
+      setSlash(undefined);
+    };
+    document.addEventListener("pointerdown", dismiss, true);
+    return () => document.removeEventListener("pointerdown", dismiss, true);
+  }, [slash]);
   const changeDraft = (change: (value: Draft) => Draft, targetKey = currentKey.current) => {
     const value = !mounted.current ? loadDraft(targetKey) : targetKey === currentKey.current ? draftRef.current : drafts.current.get(targetKey) ?? loadDraft(targetKey);
     const next = change(value);
-    drafts.current.set(targetKey, next); storeDraft(targetKey, next);
+    drafts.current.set(targetKey, next); storeDraftLater(targetKey, next);
     if (currentKey.current === targetKey) { draftRef.current = next; if (mounted.current) setDraft(next); }
   };
   const updateDraft = (value: string) => changeDraft(draft => ({ ...draft, text: value }));
@@ -260,7 +363,7 @@ export function Composer({ session, kind, cwd, directories = [], allowed, disabl
   const addFiles = (files: File[]) => {
     if (!editable || sending || !catalog.value.controlAllowed) return;
     for (const file of files) {
-      const id = crypto.randomUUID();
+      const id = newClientId();
       const src = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
       if (src) previews.current.set(id, src);
       localFiles.current.set(id, file);
@@ -279,14 +382,14 @@ export function Composer({ session, kind, cwd, directories = [], allowed, disabl
     const targetKey = currentKey.current;
     const expected = draftRef.current.text;
     const check = { key: targetKey, promise: Promise.resolve() };
-    check.promise = controlApi<{ exists: boolean; kind?: string; absolute: string; size?: number }>("/api/paths/stat", {
+    check.promise = controlApi<{ exists: boolean; kind?: string; absolute: string; size?: number }>(conversationApiPath("paths/stat", target), {
       method: "POST", body: JSON.stringify({ path, cwd: cwd || undefined }),
     }).then(result => {
       if (!result.exists || result.kind !== "file" || !mounted.current) return;
       const value = drafts.current.get(targetKey);
       // Preserve text edited while the path check was in flight.
       if (value?.text !== expected) return;
-      const token: ComposerToken = { id: crypto.randomUUID(), name: directoryName(result.absolute), size: result.size, external: true,
+      const token: ComposerToken = { id: newClientId(), name: directoryName(result.absolute), size: result.size, external: true,
         item: { type: "file", path: result.absolute, name: directoryName(result.absolute) } };
       if (targetKey === currentKey.current) replaceText(start, end);
       changeDraft(draft => ({ ...draft, text: expected.slice(0, start) + expected.slice(end), tokens: [...draft.tokens ?? [], token] }), targetKey);
@@ -294,107 +397,143 @@ export function Composer({ session, kind, cwd, directories = [], allowed, disabl
       .finally(() => checks.current.delete(check));
     checks.current.add(check);
   };
-  const selectSuggestion = async (suggestion: Suggestion) => {
-    if (!slash || composing.current || sending || !editable || !catalog.value.controlAllowed) return;
-    setError(""); setNotice("");
-    if (suggestion.source === "hub") {
-      if (suggestion.name === "model" || suggestion.name === "permission") {
-        replaceText(slash.start, slash.end);
-        const chip = suggestion.name === "model" ? modelChip.current : permissionChip.current;
-        if (chip) toggle(suggestion.name, chip);
-        return;
-      }
-      if (suggestion.name === "new") { replaceText(slash.start, slash.end); location.hash = newConversationHash(cwd, kind); return; }
-      if (!session) { setError(a.actionNeedsSession); return; }
-      if (disabledReason || running || inFlight.current.has(key)) return;
-      const args = suggestion.name === "rename" ? window.prompt(a.rename, session.title ?? "") : undefined;
-      if (args === null || suggestion.name === "rename" && !args?.trim()) return;
-      const action = suggestion.name;
-      const actionKey = currentKey.current;
-      const actionText = draftRef.current.text;
-      setSlash(undefined); markSending(actionKey, true);
-      try {
-        const result = await controlApi<{ sessionId?: string }>(`/api/sessions/${encodeURIComponent(session.sessionId)}/actions`, {
-          method: "POST", body: JSON.stringify({ action, ...(args ? { args } : {}) }),
-        });
-        if (!mounted.current) return;
-        if (currentKey.current !== actionKey) return;
-        if (draftRef.current.text === actionText) replaceText(slash.start, slash.end);
-        setNotice(a.actionDone.replace("{name}", action));
-        if (result.sessionId) location.hash = `#/s/${encodeURIComponent(result.sessionId)}`;
-      } catch (error) { if (mounted.current && currentKey.current === actionKey) setError(message(error)); }
-      finally { markSending(actionKey, false); }
+  const selectSuggestion = async (suggestion: Suggestion, completeOnly: boolean) => {
+    if (!slash || composing.current || sending) return;
+    if (!editable || !catalog.value.controlAllowed) { setError(disabledReason || t.denied); return; }
+    setError("");
+    if (suggestion.group !== "file" && suggestion.group !== "skill") {
+      const value = draftRef.current.text;
+      const rest = value.slice(slash.end);
+      const standalone = !value.slice(0, slash.start).trim() && !rest.trim();
+      replaceText(slash.start, slash.end, `/${suggestion.name}${/^\s/.test(rest) ? "" : " "}`);
+      if (!completeOnly && standalone) await submit();
       return;
     }
     const item: InputItem = suggestion.group === "file" ? { type: "file", path: suggestion.path!, name: directoryName(suggestion.path!) }
-      : suggestion.group === "skill" ? { type: "skill", name: suggestion.name, path: suggestion.path! }
-      : { type: "command", name: suggestion.name };
+      : { type: "skill", name: suggestion.name, path: suggestion.path! };
     replaceText(slash.start, slash.end);
-    changeDraft(draft => ({ ...draft, tokens: [...draft.tokens ?? [], { id: crypto.randomUUID(), name: suggestion.name, item, external: suggestion.source === "external" }] }));
+    changeDraft(draft => ({ ...draft, tokens: [...draft.tokens ?? [], { id: newClientId(), name: suggestion.name, item, external: suggestion.source === "external" }] }));
   };
   const updateSettings = (patch: ComposerSettings) => setOverrides(value => ({ ...value, ...patch }));
   const close = (restore = true) => { setMenu(undefined); if (restore) trigger.current?.focus(); };
-  const toggle = (next: typeof menu, element: HTMLButtonElement) => {
+  const toggle = (next: NonNullable<typeof menu>, element: HTMLButtonElement) => {
     setSlash(undefined);
-    trigger.current = element; setMenu(menu === next ? undefined : next); setPath(cwd); setPathError("");
+    trigger.current = element; setMenu(menu === next ? undefined : next);
   };
-  const submit = async (confirmed = false) => {
-    if (sendDisabled || inFlight.current.has(key) || composing.current || !catalog.value.controlAllowed) return;
+  const submit = async (confirmed = false, immediate = false, resend?: Job) => {
+    if (inFlight.current.has(key) || composing.current) return;
+    if (resend) {
+      changeDraft(() => ({ text: resend.prompt, tokens: resend.items?.map((item, index) => inputItemToken(item, `${resend.id}-${index}`)) }));
+      setOverrides(requestSettings(kind, resend));
+    }
+    const command = hubActionText(draftRef.current.text, kind);
+    if (!allowed || disabledReason && !(session && command && disabledReason === t.approvalFirst) || terminalBusy || !catalog.value.controlAllowed || (!session && !cwd)) return;
+    const localCommand = /^\/(model|permission|new)\s*$/i.exec(draftRef.current.text.trim())?.[1]?.toLowerCase();
+    if (localCommand) {
+      updateDraft(""); setSlash(undefined);
+      if (localCommand === "new") location.hash = newConversationHash(cwd, kind, machine?.local ? undefined : machine?.name);
+      else {
+        const chip = localCommand === "model" ? modelChip.current : permissionChip.current;
+        if (chip) toggle(localCommand as "model" | "permission", chip);
+      }
+      return;
+    }
+    if (command && !session) { setError(a.actionNeedsSession); return; }
+    if (command?.args && command.action !== "rename" && command.action !== "review") { setError(a.actionNoArgs.replace("{name}", command.action)); return; }
+    if (command?.action === "rename" && !command.args) {
+      const name = window.prompt(a.rename, session?.title ?? "")?.trim();
+      if (!name) return;
+      updateDraft(`/rename ${name}`);
+    }
     if (!confirmed && session && (serverTerminalOpen || terminalNeedsConfirmation(session))) { setConfirm(true); return; }
+    const interrupt = immediate && session && !catalog.value.jobs.some(job => job.sessionId === session.sessionId && job.state === "running" && job.retry);
     const submittedKey = currentKey.current;
-    markSending(submittedKey, true); setError("");
+    const commandText = command ? draftRef.current.text : undefined;
+    const requestId = newClientId();
+    markSending(submittedKey, true); setError(""); setSlash(undefined); setActionJob(undefined);
+    let pendingDraft: Draft | undefined;
+    let accepted = false;
     try {
-      await Promise.all([...uploads.current.values()].filter(upload => upload.key === submittedKey).map(upload => upload.promise)
+      if (!command) await Promise.all([...uploads.current.values()].filter(upload => upload.key === submittedKey).map(upload => upload.promise)
         .concat([...checks.current].filter(check => check.key === submittedKey).map(check => check.promise)));
       if (!mounted.current || currentKey.current !== submittedKey) return;
       const access = availability.current;
-      if (!access.allowed || access.disabledReason || access.terminalBusy || !catalog.value.controlAllowed) return;
-      const submitted = draftRef.current;
-      const tokens = submitted.tokens ?? [];
+      if (!access.allowed || access.disabledReason && !(command && access.disabledReason === t.approvalFirst) || access.terminalBusy || !catalog.value.controlAllowed) return;
+      const submitted = resend ? { text: resend.prompt, tokens: resend.items?.map((item, index) => inputItemToken(item, `${resend.id}-${index}`)) } : draftRef.current;
+      const tokens = command ? [] : submitted.tokens ?? [];
       if (tokens.some(token => token.error || token.uploading || !token.item)) { setError(a.failedAttachments); return; }
-      const prompt = submitted.text;
+      const prompt = commandText ?? submitted.text;
       const items = tokens.map(token => token.item!);
       if (!prompt.trim() && !items.length) return;
-      const body: ComposerJobRequest = { ...(session ? { sessionId: session.sessionId } : { kind, cwd }), prompt,
-        ...(items.length ? { items } : {}), ...requestSettings(kind, session ? { ...effective, ...settings } : settings), ...(confirmed || session?.terminal?.state === "open" ? { confirmTerminal: true } : {}) };
-      onStarting?.(prompt, tokens);
-      const job = await createJob(body);
-      // Preserve edits made while the POST was in flight.
+      const filePreview = !session && messageAttachments({ text: prompt, tokens, cwd }).images.some(image => image.src.startsWith("/api/files/image?"));
+      const body: ComposerJobRequest = { ...(session ? { sessionId: session.sessionId } : { kind, cwd }), ...(session || filePreview ? { clientRequestId: requestId } : {}), prompt,
+        ...(items.length ? { items } : {}), ...requestSettings(kind, resend ?? (session ? { ...effective, ...settings } : settings)),
+        // Codex follow-ups resolve permissions from the global config unless the user picked them here.
+        ...(kind === "codex" && session && !resend ? { approvalPolicy: overrides.approvalPolicy ?? null, sandbox: overrides.sandbox ?? null } : {}),
+        ...(confirmed && session || session?.terminal?.state === "open" ? { confirmTerminal: true } : {}),
+        ...(interrupt ? { interrupt: true } : {}) };
+      if (!command || command.action === "compact") onStarting?.(prompt, tokens, requestId, Boolean(interrupt));
+      pendingDraft = { text: prompt, tokens };
       const sentIds = new Set(tokens.map(token => token.id));
       changeDraft(draft => ({ ...draft, text: draft.text === prompt ? "" : draft.text, tokens: draft.tokens?.filter(token => !sentIds.has(token.id)) }), submittedKey);
+      const job = await createJob(body, target);
+      accepted = true;
+      pendingDraft = undefined;
+      if (session && (!command || command.action === "compact")) onSettled?.(requestId, job,
+        shortcutAfterAck.current.get(submittedKey) === "queue" && mounted.current && currentKey.current === submittedKey);
       rememberSettings(kind, settings);
-      if (mounted.current && currentKey.current === submittedKey) { setServerTerminalOpen(false); onCreated?.(job); }
+      if (mounted.current && currentKey.current === submittedKey) {
+        setServerTerminalOpen(false); onCreated?.(job);
+        if (command) setActionJob({ id: job.id, name: command.action });
+      }
     } catch (failure) {
+      if (pendingDraft) {
+        if (session && (!command || command.action === "compact")) onSettled?.(requestId);
+        const unsent = pendingDraft;
+        changeDraft(draft => ({ ...draft, text: [unsent.text, draft.text].filter(Boolean).join("\n"),
+          tokens: [...new Map([...unsent.tokens ?? [], ...draft.tokens ?? []].map(token => [token.id, token])).values()] }), submittedKey);
+      }
       if (!mounted.current || currentKey.current !== submittedKey) return;
       onFailed?.();
       if (failure instanceof ControlRequestError && failure.status === 409 && failure.code === "terminal_open") {
         setServerTerminalOpen(true); setConfirm(true);
-      } else setError(message(failure));
+      } else {
+        const detail = message(failure);
+        setError(detail, new Date().toISOString(), failure instanceof ControlRequestError ? failure.detail : detail);
+      }
     } finally {
+      const nextShortcut = shortcutAfterAck.current.get(submittedKey);
+      shortcutAfterAck.current.delete(submittedKey);
       markSending(submittedKey, false);
-      if (mounted.current && currentKey.current === submittedKey) textarea.current?.focus({ preventScroll: true });
+      if (mounted.current && currentKey.current === submittedKey) {
+        textarea.current?.focus({ preventScroll: true });
+        if (accepted && nextShortcut === "draft") void submit(true, true);
+      }
     }
   };
-  const checkDirectory = async () => {
-    if (!path.trim() || checking) return;
-    setChecking(true); setPathError("");
-    try {
-      const result = await controlApi<{ exists: boolean; kind?: string; absolute: string }>("/api/paths/stat", { method: "POST", body: JSON.stringify({ path: path.trim(), cwd }) });
-      if (!result.exists || result.kind !== "dir") { setPathError(c.invalidDirectory); return; }
-      onLocation?.(result.absolute, kind); close();
-    } catch (failure) { setPathError(message(failure)); }
-    finally { setChecking(false); }
-  };
-  const defaultModel = displayConfiguration?.defaultModel;
-  const defaultEntry = defaultModel ? composerModel(defaultModel, models) : undefined;
-  const defaultModelText = defaultModel ? `${c.defaultOption} (${defaultEntry?.label ?? defaultModel})` : c.defaultOption;
-  const model = displayed.model ? composerModel(displayed.model, models) : defaultEntry;
-  const modelLabel = displayed.model ? model?.label ?? displayed.model : defaultModel ? defaultModelText : "";
+  const model = composerModel(displayed.model, models);
+  const modelLabel = displayed.model ? model?.label ?? displayed.model : c.defaultModel;
   const efforts = model?.efforts ?? [];
   const effort = displayed.effort ?? model?.defaultEffort;
   const effortLabel = (value: string) => c[value as "low" | "medium" | "high" | "xhigh"] ?? value;
+  const queueHint = [canSendQueued && t.sendQueuedHint, queuedJobId && t.queueRecallHint].filter(Boolean).join(" · ");
   const hint = sending && ([...uploads.current.values()].some(upload => upload.key === key) || [...checks.current].some(check => check.key === key)) ? a.waitingUploads
-    : disabledReason === c.terminalRunning ? "" : disabledReason || (queuedJobId && !draft.text && !draft.tokens?.length ? t.queueRecallHint : c.sendHint);
+    : disabledReason && disabledReason !== blockedReason ? disabledReason : blockedReason ? c.sendHint : (queuedJobId || canSendQueued) && !draft.text.trim() && !draft.tokens?.length ? queueHint : c.sendHint;
+  const ownError = error && error !== catalogState.controlError &&
+    !failures.some(failure => errorFailure.current && sameFailure(failure, errorFailure.current)) ? error : undefined;
+  const visibleError = ownError || operationError?.message || jobError;
+  const showingJobError = !ownError && !operationError && Boolean(jobError);
+  const dismissError = () => {
+    if (ownError) setError("");
+    else if (operationError) operationError.onDismiss();
+    else onDismissJobError?.();
+    textarea.current?.focus({ preventScroll: true });
+  };
+  const refreshSlash = (input: HTMLTextAreaElement) => {
+    if (!target && !composing.current && !menu && input.selectionStart === input.selectionEnd) {
+      setSlash(slashTrigger(input.value, input.selectionStart));
+    } else setSlash(undefined);
+  };
   return <div className="composer-stack" ref={root} onKeyDown={event => {
     if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
@@ -403,17 +542,36 @@ export function Composer({ session, kind, cwd, directories = [], allowed, disabl
     }
     if (!menu && !slash && !composing.current && !event.nativeEvent.isComposing && !event.ctrlKey && !event.metaKey && !event.altKey && onShortcut?.(event.key)) event.preventDefault();
   }}>
-    {slash && !menu && editable ? <SlashMenu ref={slashMenu} trigger={slash} kind={kind} cwd={cwd} sessionId={session?.sessionId} listId={listId}
-      anchor={form}
-      onActive={setActiveOption} onSelect={suggestion => void selectSuggestion(suggestion)} onClose={() => setSlash(undefined)} /> : null}
-    <form ref={form} className={`composer ${dragging ? "composer-dragging" : ""}`} aria-label={session ? t.followUp : c.newConversation} onSubmit={event => { event.preventDefault(); void submit(); }}
-      onDragEnter={event => { if (editable && !sending && event.dataTransfer.types.includes("Files")) { event.preventDefault(); dragDepth.current++; setDragging(true); } }}
-      onDragOver={event => { if (editable && !sending && event.dataTransfer.types.includes("Files")) { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; } }}
+    {slash && !menu && writable && !target ? <SlashMenu ref={slashMenu} trigger={slash} kind={kind} cwd={cwd} sessionId={session?.sessionId} listId={listId}
+      anchor={form} input={textarea} value={draft.text}
+      onActive={setActiveOption} onSelect={(suggestion, completeOnly) => void selectSuggestion(suggestion, completeOnly)} onClose={() => setSlash(undefined)} /> : null}
+    <div className="composer-error-slot">
+      {visibleError ? <div className="composer-error" role="status" title={visibleError}>
+        <Icon name="alert" size={14} />
+        <span className="composer-error-message">{visibleError.trim().toLowerCase() === "hub restarted" ? t.restartUnconfirmed : visibleError}</span>
+        {showingJobError && resendJob && !draft.text && !draft.tokens?.length ? <button type="button" className="text-button" disabled={!allowed || Boolean(disabledReason) || sending || running} onClick={() => void submit(false, false, resendJob)}>{t.resend}</button> : null}
+        {!ownError && operationError?.onRetry ? <button type="button" className="text-button" disabled={operationError.retryDisabled} onClick={operationError.onRetry}>{operationError.retryLabel}</button> : null}
+        <button type="button" className="composer-error-dismiss" aria-label={t.dismissError} title={t.dismissError} onClick={dismissError}><Icon name="x" size={13} /></button>
+      </div> : null}
+    </div>
+    <ComposerActionStatus session={session} jobs={catalogState.jobs} />
+    <ClaudeCacheNotice session={session} />
+    <form ref={form} className={`composer ${dragging ? "composer-dragging" : ""}`} data-variant={variant} aria-label={session ? t.followUp : c.newConversation} onSubmit={event => { event.preventDefault(); void submit(); }}
+      onMouseDown={event => {
+        // The textarea is only one line tall; blank space anywhere in the box focuses it too.
+        if (event.button !== 0 || !writable || (event.target as Element).closest("textarea, input, button, select, a, label, .attachment")) return;
+        event.preventDefault();
+        textarea.current?.focus({ preventScroll: true });
+      }}
+      onDragEnter={event => { if (writable && !sending && event.dataTransfer.types.includes("Files")) { event.preventDefault(); dragDepth.current++; setDragging(true); } }}
+      onDragOver={event => { if (writable && !sending && event.dataTransfer.types.includes("Files")) { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; } }}
       onDragLeave={event => { event.preventDefault(); if (--dragDepth.current <= 0) { dragDepth.current = 0; setDragging(false); } }}
-      onDrop={event => { if (!event.dataTransfer.types.includes("Files")) return; event.preventDefault(); dragDepth.current = 0; setDragging(false); addFiles([...event.dataTransfer.files]); }}>
+      onDrop={event => { if (!event.dataTransfer.types.includes("Files")) return; event.preventDefault(); dragDepth.current = 0; setDragging(false); if (writable) addFiles([...event.dataTransfer.files]); }}>
       {dragging ? <div className="composer-drop" role="status">{a.drop}</div> : null}
       {draft.tokens?.length ? <div className="attachment-strip" aria-label={a.attachments}>{draft.tokens.map(token => <div key={token.id} className={`attachment ${token.src ? "attachment-image" : "attachment-token"} ${token.error ? "attachment-error" : ""}`}>
-        {token.src ? <img src={token.src} alt={token.name} /> : <><Icon name={token.item?.type === "skill" ? "sparkles" : token.item?.type === "command" ? "terminal" : "file"} /><span className="attachment-name" title={token.item && "path" in token.item ? token.item.path : token.name}>{token.name}</span>
+        {token.src ? <button type="button" className="attachment-preview" aria-label={a.previewAttachment.replace("{name}", token.name)}
+          onClick={() => setImagePreview(token.id)}>
+          <AttachmentImage src={token.src} alt={token.name} /></button> : <><Icon name={token.item?.type === "skill" ? "sparkles" : token.item?.type === "command" ? "terminal" : "file"} /><span className="attachment-name" title={token.item && "path" in token.item ? token.item.path : token.name}>{token.name}</span>
           {token.size !== undefined ? <small>{token.size < 1024 ? `${token.size} B` : token.size < 1024 * 1024 ? `${(token.size / 1024).toFixed(1)} KiB` : `${(token.size / 1024 / 1024).toFixed(1)} MiB`}</small> : null}</>}
         {token.external ? <small className="attachment-source">{a.external}</small> : null}
         {token.uploading ? <span className="attachment-progress" role="status"><Spinner /><span>{a.uploading.replace("{n}", String(token.progress ?? 0))}</span></span> : null}
@@ -421,11 +579,21 @@ export function Composer({ session, kind, cwd, directories = [], allowed, disabl
         <button type="button" className="attachment-remove" disabled={sending || !editable} aria-label={a.remove.replace("{name}", token.name)} onClick={() => removeToken(token.id)}
           onKeyDown={event => { if (event.key === "Backspace" || event.key === "Delete") { event.preventDefault(); removeToken(token.id); } }}><Icon name="x" size={12} /></button>
       </div>)}</div> : null}
+      {imagePreview && previewImages.some(token => token.id === imagePreview) ? <ImageViewer images={previewImages.map(token => ({ src: token.src!, alt: token.name }))}
+        initial={previewImages.findIndex(token => token.id === imagePreview)} onClose={() => setImagePreview(undefined)} /> : null}
+      <div className="composer-input-row">
+      {blockedReason ? <div className="terminal-hint composer-blocked" role="status"><Icon name="alert" />
+        <span>{blockedReason}{session?.terminal?.codexSource === "subagent" && session.parentSessionId ? <> <a href={`#/s/${encodeURIComponent(session.parentSessionId)}`}>{c.codexParentSession}</a></> : null}</span>
+      </div> : null}
       <textarea key={key} ref={textarea} value={draft.text} rows={1} aria-label={session ? t.followUp : t.prompt} aria-describedby={hintId}
         aria-controls={slash ? listId : undefined} aria-expanded={Boolean(slash)} aria-autocomplete="list" aria-activedescendant={slash ? activeOption : undefined}
         placeholder={!editable ? disabledReason : kind === "codex" ? c.messageCodex : kind === "claude" ? c.messageClaude : c.messageAgy}
-        disabled={!editable} onChange={event => { updateDraft(event.target.value); setNotice(""); if (!composing.current && !sending) setSlash(slashTrigger(event.target.value, event.target.selectionStart)); }}
-        onClick={event => { if (!sending && !menu) setSlash(slashTrigger(event.currentTarget.value, event.currentTarget.selectionStart)); }}
+        disabled={!writable} hidden={Boolean(blockedReason)} onChange={event => { updateDraft(event.target.value); refreshSlash(event.currentTarget); }}
+        onClick={event => refreshSlash(event.currentTarget)}
+        onSelect={event => {
+          const { value, selectionStart, selectionEnd } = event.currentTarget;
+          if (slash && (selectionStart !== slash.caret || selectionEnd !== slash.caret || value.slice(slash.start, slash.caret) !== slash.prefix + slash.query)) refreshSlash(event.currentTarget);
+        }}
         onPaste={event => {
           const files = [...event.clipboardData.files];
           if (files.length) { event.preventDefault(); addFiles(files); return; }
@@ -438,9 +606,17 @@ export function Composer({ session, kind, cwd, directories = [], allowed, disabl
             pastedPath(path, start, start + value.length);
           }
         }}
-        onCompositionStart={() => { composing.current = true; setSlash(undefined); }} onCompositionEnd={() => { composing.current = false; }}
+        onCompositionStart={() => { composing.current = true; setSlash(undefined); }} onCompositionEnd={event => {
+          composing.current = false;
+          // IMEs such as Microsoft Pinyin still report the caret from inside the composition here, which
+          // would match a shorter query ("/a" for "/ai"). Read the caret again once the commit has settled.
+          const input = event.currentTarget;
+          refreshSlash(input);
+          setTimeout(() => { if (!composing.current && document.activeElement === input) refreshSlash(input); }, 0);
+        }}
         onKeyDown={event => {
           if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (event.key === "Enter" && event.repeat && !event.shiftKey && !event.altKey) { event.preventDefault(); return; }
           if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && slash && slashMenu.current?.keyDown(event.key)) { event.preventDefault(); event.stopPropagation(); return; }
           if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) setSlash(undefined);
           if (event.key === "ArrowUp" && queuedJobId && allowed && !disabledReason && !sending && !menu && !slash &&
@@ -451,32 +627,40 @@ export function Composer({ session, kind, cwd, directories = [], allowed, disabl
           if (event.key === "Backspace" && !sending && event.currentTarget.selectionStart === 0 && event.currentTarget.selectionEnd === 0 && draft.tokens?.length) {
             event.preventDefault(); removeToken(draft.tokens.at(-1)!.id); return;
           }
+          if (event.key === "Enter" && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+            event.preventDefault(); setSlash(undefined);
+            if (!draftRef.current.text.trim() && !draftRef.current.tokens?.length) {
+              if (inFlight.current.has(key)) shortcutAfterAck.current.set(key, "queue");
+              else onSendQueued?.();
+            } else if (inFlight.current.has(key)) shortcutAfterAck.current.set(key, "draft");
+            else void submit(true, true);
+            return;
+          }
           if (sendsPrompt({ ...event, isComposing: event.nativeEvent.isComposing || composing.current })) { event.preventDefault(); setSlash(undefined); void submit(); }
         }} />
+      </div>
       <div className="composer-toolbar">
         <div className="composer-chips">
-          {session ? <MachineBadge machine={machine} compact /> : null}
+          {variant !== "embedded" && (session || target) ? <MachineBadge machine={machine} compact /> : null}
           {showControls ? <><input ref={picker} className="attachment-picker" type="file" multiple tabIndex={-1} aria-label={a.attach} onChange={event => { addFiles([...event.target.files ?? []]); event.target.value = ""; }} />
-            <button type="button" className="composer-chip" disabled={!editable || sending} aria-label={a.attach} title={a.attach} onClick={() => picker.current?.click()}>📎</button></> : null}
+            <button type="button" className="composer-chip" disabled={!writable || sending} aria-label={a.attach} title={a.attach} onClick={() => picker.current?.click()}>📎</button></> : null}
           {showControls && onLocation ? <>
             <button type="button" className="composer-chip" disabled={sending} aria-label={t.kind} aria-haspopup="menu" aria-expanded={menu === "agent"} onClick={event => toggle("agent", event.currentTarget)}><KindIcon kind={kind} />{kind}</button>
-            <button type="button" className="composer-chip directory-chip" disabled={sending} aria-label={c.chooseDirectory} title={cwd} aria-haspopup="menu" aria-expanded={menu === "directory"} onClick={event => toggle("directory", event.currentTarget)}><Icon name="folder" /><span>{directoryName(cwd)}</span></button>
+            <button type="button" className="composer-chip directory-chip" disabled={sending} aria-label={c.chooseDirectory} title={cwd} aria-haspopup="dialog" aria-expanded={directoryOpen} onClick={() => { setMenu(undefined); setSlash(undefined); setDirectoryOpen(true); }}><Icon name="folder" /><span>{directoryName(cwd)}</span></button>
           </> : null}
           {showControls && kind !== "agy" ? <>
             <button ref={permissionChip} type="button" className={`composer-chip ${preset === "fullAccess" ? "full-access" : ""}`} aria-label={`${c.permission} · ${permissionKnown ? c[preset] : c.defaultOption}`} aria-haspopup="menu" aria-expanded={menu === "permission"} onClick={event => toggle("permission", event.currentTarget)}><Icon name="shield" /><span>{permissionKnown ? c[preset] : c.defaultOption}</span></button>
-            <button ref={modelChip} type="button" className="composer-chip" aria-label={c.model} aria-haspopup="menu" aria-expanded={menu === "model"} onClick={event => toggle("model", event.currentTarget)}><span>{`${modelLabel || c.defaultModel}${effort ? ` · ${effortLabel(effort)}` : ""}`}</span></button>
+            <button ref={modelChip} type="button" className="composer-chip" aria-label={c.model} aria-haspopup="menu" aria-expanded={menu === "model"} onClick={event => toggle("model", event.currentTarget)}><span>{`${modelLabel}${effort ? ` · ${effortLabel(effort)}` : ""}`}</span></button>
           </> : null}
         </div>
-        <span className="composer-hint" id={hintId} role="status">{hint}</span>
+        <span className="composer-hint" id={hintId} role="status" title={hint}>{hint}</span>
         {showControls ? <div className="composer-actions">
           {canInterrupt ? <button type="button" className="composer-send composer-stop" disabled={interruptDisabled} aria-label={t.interrupt} title={t.interrupt} onClick={onInterrupt}><Icon name="stop" size={16} /></button> : null}
-          {!canInterrupt || !disabledReason ? <button type="submit" className="composer-send" disabled={sendDisabled} aria-label={t.send} title={t.send}><Icon name="arrowUp" size={18} /></button> : null}
+          {!canInterrupt || !disabledReason || approvalCommand ? <button type="submit" className="composer-send" disabled={sendDisabled} aria-label={t.send} title={t.send}><Icon name="arrowUp" size={18} /></button> : null}
         </div> : null}
       </div>
     </form>
-    {error || jobError ? <div className="inline-error composer-error" role="status">{error || jobError}</div> : null}
-    {notice ? <div className="composer-notice" role="status">{notice}</div> : null}
-    {menu ? <ComposerMenu key={menu} anchor={form} label={menu === "permission" ? c.permission : menu === "model" ? c.model : menu === "agent" ? t.kind : c.chooseDirectory} close={close}>
+    {menu ? <ComposerMenu key={menu} anchor={form} chip={trigger}label={menu === "permission" ? c.permission : menu === "model" ? c.model : t.kind} close={close}>
       {menu === "permission" ? <>
         {permissionPresets(kind).map(value => <RadioItem key={value} checked={value === "custom" ? custom || preset === value : !custom && preset === value}
           description={c[`${value}Description`]} onClick={() => {
@@ -493,25 +677,20 @@ export function Composer({ session, kind, cwd, directories = [], allowed, disabl
           </div>
         </> : null}
       </> : menu === "model" ? <>
-        <RadioItem checked={!settings.model} onClick={() => { updateSettings({ model: null, effort: null }); close(); }}>{defaultModelText}</RadioItem>
+        <RadioItem checked={!settings.model} onClick={() => { updateSettings({ model: null, effort: null }); close(); }}>{c.defaultOption}</RadioItem>
         {models.map(model => <RadioItem key={model.id} checked={settings.model === model.id} onClick={() => { updateSettings({ model: model.id, effort: model.efforts?.includes(settings.effort ?? "") ? settings.effort : null }); close(); }}>{model.label}</RadioItem>)}
         <div role="group" aria-label={c.effort} className="composer-menu-group"><span>{c.effort}</span>
           <RadioItem checked={!settings.effort} onClick={() => { updateSettings({ effort: null }); close(); }}>{c.defaultOption}</RadioItem>
           {efforts.map(effort => <RadioItem key={effort} checked={settings.effort === effort} onClick={() => { updateSettings({ effort }); close(); }}>{effortLabel(effort)}</RadioItem>)}
         </div>
-      </> : menu === "agent" ? (["codex", "claude", "agy"] as const).map(value => <RadioItem key={value} checked={value === kind} onClick={() => {
+      </> : (["codex", "claude"] as const).map(value => <RadioItem key={value} checked={value === kind} onClick={() => {
         if (value !== kind) onLocation?.(cwd, value);
         close();
-      }}><span aria-hidden="true"><KindIcon kind={value} /></span> {value}</RadioItem>) : <>
-        {directories.map(directory => <RadioItem key={directory} checked={directory === cwd} onClick={() => { onLocation?.(directory, kind); close(); }}><span className="mono" title={directory}>{directory}</span></RadioItem>)}
-        <div className="composer-path"><label htmlFor={`${hintId}-path`}>{c.path}</label><input id={`${hintId}-path`} value={path} aria-invalid={Boolean(pathError)} onChange={event => setPath(event.target.value)}
-          onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void checkDirectory(); } }} />
-          <button type="button" className="composer-primary" disabled={checking || !path.trim()} onClick={() => void checkDirectory()}>{checking ? c.checkingPath : c.useDirectory}</button>
-          {pathError ? <p className="inline-error" role="status">{pathError}</p> : null}
-        </div>
-      </>}
+      }}><span aria-hidden="true"><KindIcon kind={value} /></span> {value}</RadioItem>)}
       {running && (menu === "permission" || menu === "model") ? <footer>{c.nextTurn}</footer> : null}
     </ComposerMenu> : null}
+    {directoryOpen ? <DirectoryDialog cwd={cwd} recent={directories} target={target}
+      onChoose={path => { setDirectoryOpen(false); onLocation?.(path, kind); }} onCancel={() => setDirectoryOpen(false)} /> : null}
     {confirm && allowed && !terminalBusy ? <TerminalConfirm fork={kind === "codex" && session?.terminal?.holder === "other"} onCancel={() => setConfirm(false)} onConfirm={remember => {
       if (remember && session) rememberTerminalConsent(session.sessionId);
       setConfirm(false); void submit(true);

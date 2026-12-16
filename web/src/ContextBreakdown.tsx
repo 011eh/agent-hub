@@ -3,7 +3,7 @@ import type { CSSProperties } from "react";
 import type { SessionContext } from "./model";
 import { contextUsageRows } from "./contextUsage";
 import { contextText as s, text } from "./strings";
-import { formatTokens } from "./utils";
+import { exactTime, formatTokens } from "./utils";
 
 export function ContextBreakdown({ context, stale = false }: { context?: SessionContext; stale?: boolean }) {
   if (!context) return <div className="context-empty"><p>{s.missing}</p><span>{s.missingHint}</span></div>;
@@ -34,6 +34,6 @@ export function ContextBreakdown({ context, stale = false }: { context?: Session
       {row("system-tools", s.systemTools, context.systemToolTokens, s.estimateHint)}
     </dl> : null}
     {window ? <dl className="context-usage-rows context-free-space">{row("free", s.free, Math.max(0, window - context.used))}</dl> : null}
-    <footer className="context-footer"><span><time dateTime={context.updatedAt} title={new Date(context.updatedAt).toLocaleString(dateLocale, { hour12: false })}>{s.updated} {new Date(context.updatedAt).toLocaleTimeString(dateLocale, { hour12: false })}</time> · {source}{stale ? ` · ${s.stale}` : ""}</span><span>{s.exactHint}</span></footer>
+    <footer className="context-footer"><span><time dateTime={context.updatedAt} title={exactTime(context.updatedAt)}>{s.updated} {new Date(context.updatedAt).toLocaleTimeString(dateLocale, { hour12: false })}</time> · {source}{stale ? ` · ${s.stale}` : ""}</span><span>{s.exactHint}</span></footer>
   </div>;
 }

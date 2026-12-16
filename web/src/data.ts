@@ -1,11 +1,16 @@
 import { useMemo, useSyncExternalStore } from "react";
-import { effectiveStatus, observeError, useDismissedErrors } from "./errorAcknowledgment";
+import { effectiveStatus, inheritErrorAcknowledgment, observeError, useDismissedErrors } from "./errorAcknowledgment";
+import { inheritCompletionAcknowledgment } from "./completionAcknowledgment";
+import { playSoundReminder, SessionSoundReminders } from "./soundReminders";
 import type { ComposerJobRequest, HubEvent, Job, MachineMeta, Page, SessionMeta } from "./model";
-import { applyEvents, emptyTimeline, type Timeline } from "./timeline";
+import { applyEvents, blockFailure, emptyTimeline, type Timeline } from "./timeline";
+import { type Failure } from "../../src/model/failures.ts";
+import { compactionBlocks } from "./compaction";
 import { controlText, labels } from "./strings";
-import { healthAllowsControl, sortJobs } from "./controlState";
-import type { ClientSettings } from "../../src/model/system";
+import { conversationApiPath, healthAllowsControl, sortJobs } from "./controlState";
+import type { ClientSettings, SourceHealth } from "../../src/model/system";
 import type { BlockViewState } from "./components";
+import { hasVisibleText } from "../../src/model/session.ts";
 
 // LAN access: open the page with ?token=<lan token>; it is kept in localStorage
 // and sent as a Bearer header on every API request.
@@ -31,8 +36,25 @@ export async function api<T>(path: string, signal?: AbortSignal): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+export type SessionExportContent = "full" | "messages" | "compact";
+
+export async function exportSession(sessionId: string, content: SessionExportContent, signal: AbortSignal): Promise<Response> {
+  const query = content === "full" ? "" : `?content=${content}`;
+  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/export${query}`, {
+    signal,
+    headers: authHeaders(),
+  });
+  if (!response.ok) throw new Error(`${labels.requestFailed} (HTTP ${response.status})`);
+  if (!/^text\/markdown(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "") ||
+      (content !== "full" && response.headers.get("x-agenthub-export-content") !== content)) {
+    await response.body?.cancel();
+    throw new Error(labels.requestFailed);
+  }
+  return response;
+}
+
 export class ControlRequestError extends Error {
-  constructor(message: string, public status: number, public code?: string) { super(message); }
+  constructor(message: string, public status: number, public code?: string, public detail?: string) { super(message); }
 }
 
 export async function controlApi<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -45,16 +67,17 @@ export async function controlApi<T>(path: string, init: RequestInit = {}): Promi
     const reason = response.status === 403 ? controlText.denied : response.status === 409 ? controlText.conflict : response.status === 503 ? controlText.unavailable : controlText.requestFailed;
     let message = `${reason} (HTTP ${response.status})`;
     let code: string | undefined;
+    let detail: string | undefined;
     try {
       const body = await response.json() as { error?: string | { message?: string; code?: string }; code?: string };
       code = body.code ?? (typeof body.error === "object" ? body.error?.code : undefined);
-      if (typeof body.error === "string") message += ` · ${body.error}`;
-      else if (body.error?.message) message += ` · ${body.error.message}`;
+      detail = typeof body.error === "string" ? body.error : body.error?.message;
+      if (detail) message += ` · ${detail}`;
     } catch { /* Keep the status based error. */ }
-    if (response.status === 403 && write) {
+    if (response.status === 403 && write && code !== "peer_control_denied") {
       catalog.update({ ...catalog.value, controlAllowed: false, controlError: message });
     }
-    throw new ControlRequestError(message, response.status, code);
+    throw new ControlRequestError(message, response.status, code, detail);
   }
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
@@ -68,9 +91,13 @@ export type Connection = {
 type Frame = { type: string; data: unknown; id?: string };
 const connecting: Connection = { state: "reconnecting", retryAt: 0 };
 const fallbackTitles = new Map<string, string>();
-const resolvingTitles = new Set<string>();
+const queuedTitles = new Map<string, number>();
+const resolvingTitles = new Map<string, AbortSignal>();
 const jobFrameVersions = new Map<string, number>();
 const sessionFrameVersions = new Map<string, number>();
+const machineFrameVersions = new Map<string, number>();
+const streamBatchSize = 64;
+const streamBatchChars = 256 * 1024;
 
 // Fetch lets reconnects send the opaque Last-Event-ID and expose a retry countdown.
 export class LiveStream {
@@ -82,9 +109,11 @@ export class LiveStream {
   private path: string;
   private receive: (frames: Frame[]) => void;
   private state: (value: Connection) => void;
-  private reconnect: () => Promise<void>;
+  private reconnect: (signal: AbortSignal) => Promise<void>;
   private pending: Frame[] = [];
-  private frame = 0;
+  private pendingChars = 0;
+  private delivery?: Promise<void>;
+  private flush?: () => void;
   private onOnline = () => this.retry();
   private onOffline = () => {
     this.generation++;
@@ -97,7 +126,7 @@ export class LiveStream {
     path: string,
     receive: (frames: Frame[]) => void,
     state: (value: Connection) => void,
-    reconnect: () => Promise<void>,
+    reconnect: (signal: AbortSignal) => Promise<void>,
   ) {
     this.path = path;
     this.receive = receive;
@@ -106,6 +135,29 @@ export class LiveStream {
     window.addEventListener("online", this.onOnline);
     window.addEventListener("offline", this.onOffline);
     void this.connect();
+  }
+
+  private scheduleDelivery(): Promise<void> {
+    return this.delivery ??= new Promise(resolve => {
+      const flush = () => {
+        if (this.flush !== flush) return;
+        cancelAnimationFrame(frame);
+        clearTimeout(timer);
+        this.flush = undefined;
+        this.delivery = undefined;
+        const batch = this.pending;
+        this.pending = [];
+        this.pendingChars = 0;
+        try {
+          this.receive(batch);
+        } finally {
+          resolve();
+        }
+      };
+      const frame = requestAnimationFrame(flush);
+      const timer = setTimeout(flush, 50);
+      this.flush = flush;
+    });
   }
 
   private async connect(): Promise<void> {
@@ -120,16 +172,18 @@ export class LiveStream {
         headers,
         signal: controller.signal,
       });
+      controller.signal.throwIfAborted();
       if (!response.ok || !response.body)
         throw new Error(`${labels.streamFailed} (HTTP ${response.status})`);
       clearTimeout(watchdog);
-      // Start reading before gap fill. Both paths de-duplicate by sequence.
-      const fill = this.reconnect();
+      // The server has subscribed. Read live data while REST catches up.
+      const fill = this.reconnect(controller.signal);
       this.attempt = 0;
       this.state({ state: "connected", retryAt: 0 });
-      void fill.catch((error) =>
-        this.state({ state: "offline", retryAt: 0, error: String(error) }),
-      );
+      void fill.catch((error) => {
+        if (!controller.signal.aborted)
+          this.state({ state: "offline", retryAt: 0, error: String(error) });
+      });
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -138,6 +192,7 @@ export class LiveStream {
           watchdog = setTimeout(() => controller.abort(), 45000);
           const { value, done } = await reader.read();
           clearTimeout(watchdog);
+          controller.signal.throwIfAborted();
           if (done) throw new Error(labels.streamClosed);
           buffer = (buffer + decoder.decode(value, { stream: true })).replace(
             /\r\n/g,
@@ -145,6 +200,13 @@ export class LiveStream {
           );
           let boundary: number;
           while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+            // Pause parsing as well as reading when delivery is delayed.
+            // A frame larger than the batch budget is delivered by itself.
+            if (this.pending.length && (this.pending.length >= streamBatchSize ||
+                this.pendingChars + boundary > streamBatchChars)) {
+              await this.delivery;
+              controller.signal.throwIfAborted();
+            }
             const lines = buffer.slice(0, boundary).split("\n");
             buffer = buffer.slice(boundary + 2);
             const data = lines
@@ -156,7 +218,6 @@ export class LiveStream {
               .find((line) => line.startsWith("id:"))
               ?.slice(3)
               .trim();
-            if (id) this.cursor = id;
             this.pending.push({
               type:
                 lines
@@ -166,12 +227,13 @@ export class LiveStream {
               data: JSON.parse(data),
               id,
             });
-          }
-          if (this.pending.length && !this.frame) {
-            this.frame = requestAnimationFrame(() => {
-              this.frame = 0;
-              this.receive(this.pending.splice(0));
-            });
+            if (id) this.cursor = id;
+            this.pendingChars += boundary;
+            const delivery = this.scheduleDelivery();
+            if (this.pending.length >= streamBatchSize || this.pendingChars >= streamBatchChars) {
+              await delivery;
+              controller.signal.throwIfAborted();
+            }
           }
           if (buffer.length > 8 * 1024 * 1024)
             throw new Error(labels.streamTooLarge);
@@ -182,6 +244,7 @@ export class LiveStream {
       }
     } catch (error) {
       if (generation !== this.generation) return;
+      controller.abort();
       const timeout = Math.min(30000, 1000 * 2 ** Math.min(this.attempt++, 5));
       this.state({
         state: this.attempt >= 5 ? "offline" : "reconnecting",
@@ -208,8 +271,7 @@ export class LiveStream {
     this.controller.abort();
     window.removeEventListener("online", this.onOnline);
     window.removeEventListener("offline", this.onOffline);
-    cancelAnimationFrame(this.frame);
-    if (this.pending.length) this.receive(this.pending.splice(0));
+    this.flush?.();
   }
 }
 
@@ -232,6 +294,9 @@ class Observable<T> {
   }
 }
 
+export type SessionHighlight = { status: "waiting_approval" | "error"; timer: number };
+type CatalogHealth = Partial<ClientSettings> & { sources: (string | SourceHealth)[]; controlAllowed?: boolean };
+
 interface Catalog extends Partial<ClientSettings> {
   sessions: SessionMeta[];
   jobs: Job[];
@@ -239,10 +304,11 @@ interface Catalog extends Partial<ClientSettings> {
   jobsError?: string;
   machines: MachineMeta[];
   sources: string[];
+  sourcesReady: boolean;
   connection: Connection;
   loading: boolean;
   error?: string;
-  highlighted: Record<string, number>;
+  highlighted: Record<string, SessionHighlight>;
   /** Optional backend hint. LAN clients stay read-only when it is absent. */
   controlAllowed: boolean;
   controlError?: string;
@@ -253,68 +319,126 @@ export const catalog = new Observable<Catalog>({
   jobsLoading: true,
   machines: [],
   sources: [],
+  sourcesReady: false,
   connection: connecting,
   loading: true,
   highlighted: {},
   controlAllowed: false,
 });
 let catalogStream: LiveStream | undefined;
-let catalogGeneration = 0;
+let catalogController: AbortController | undefined;
+let readinessTimer: ReturnType<typeof setTimeout> | undefined;
+let loadingDeadline = 0;
+let catalogRevision = 0;
+const soundReminders = new SessionSoundReminders();
 
-async function refreshCatalog() {
+export function clearSessionHighlight(sessionId: string, timer: number): void {
+  if (catalog.value.highlighted[sessionId]?.timer !== timer) return;
+  window.clearTimeout(timer);
+  const highlighted = { ...catalog.value.highlighted };
+  delete highlighted[sessionId];
+  catalog.update({ ...catalog.value, highlighted });
+}
+
+async function refreshCatalog(signal: AbortSignal, checkReadiness = false) {
+  clearTimeout(readinessTimer);
+  const revision = ++catalogRevision;
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
   const versions = new Map(sessionFrameVersions);
-  const [sessions, machines, health] = await Promise.all([
-    api<SessionMeta[]>("/api/sessions"),
-    api<MachineMeta[]>("/api/machines"),
-    api<Partial<ClientSettings> & { sources: (string | { kind: string })[]; controlAllowed?: boolean }>("/api/health"),
+  const healthRequest = api<CatalogHealth>("/api/health", requestSignal);
+  const [health, initial] = await Promise.all([
+    healthRequest,
+    checkReadiness ? undefined : api<SessionMeta[]>("/api/sessions", requestSignal),
   ]);
-  void refreshJobs();
+  if (signal.aborted || revision !== catalogRevision) return;
+  const starting = health.sources.some(source => typeof source !== "string" && source.state === "starting");
+  const failed = health.sources.some(source => typeof source !== "string" && source.state === "error");
+  const loading = starting && !failed && Date.now() < loadingDeadline;
+  if (starting && catalogController) {
+    const active = catalogController.signal;
+    readinessTimer = setTimeout(() => {
+      if (active.aborted) return;
+      void refreshCatalog(active, true).catch(error => {
+        if (!active.aborted) catalog.update({ ...catalog.value, loading: false, error: String(error) });
+      });
+    }, loading ? 500 : 5000);
+    if (checkReadiness) {
+      if (catalog.value.loading !== loading) catalog.update({ ...catalog.value, loading });
+      return;
+    }
+  }
+  // Take a final snapshot after the scan, including any removals missed before subscription.
+  const sessions = initial ?? await api<SessionMeta[]>("/api/sessions", requestSignal);
+  if (signal.aborted || revision !== catalogRevision) return;
+  const machineVersions = new Map(machineFrameVersions);
+  void api<MachineMeta[]>("/api/machines", requestSignal).then(incoming => {
+    if (signal.aborted || revision !== catalogRevision) return;
+    const machines = new Map(incoming.map(machine => [machine.name, machine]));
+    for (const [name, version] of machineFrameVersions) {
+      if (version === machineVersions.get(name)) continue;
+      const live = catalog.value.machines.find(machine => machine.name === name);
+      if (live) machines.set(name, live);
+      else machines.delete(name);
+    }
+    for (const machine of machines.values()) soundReminders.observeMachine(machine.name, machine.online);
+    catalog.update({ ...catalog.value, machines: [...machines.values()] });
+  }).catch(() => { /* Machine updates also arrive on the session stream. */ });
+  void refreshJobs(signal);
   const previous = new Map(
     catalog.value.sessions.map((meta) => [meta.sessionId, meta]),
   );
-  const current = sessions.map((meta) => {
+  const current: SessionMeta[] = [];
+  for (const meta of sessions) {
     const old = previous.get(meta.sessionId);
-    const latest =
-      old && ((sessionFrameVersions.get(meta.sessionId) ?? 0) !== (versions.get(meta.sessionId) ?? 0) ||
-        old.updatedAt && meta.updatedAt && old.updatedAt > meta.updatedAt)
-        ? old
-        : meta;
-    return {
+    previous.delete(meta.sessionId);
+    const changed = sessionFrameVersions.get(meta.sessionId) !== versions.get(meta.sessionId);
+    if (changed && !old) continue;
+    const latest = old && (changed || old.staleReason !== "cached" && old.updatedAt && meta.updatedAt && old.updatedAt > meta.updatedAt) ? old : meta;
+    inheritErrorAcknowledgment(latest, old);
+    inheritCompletionAcknowledgment(latest);
+    current.push({
       ...latest,
       title: latest.title || fallbackTitles.get(meta.sessionId),
-    };
-  });
+    });
+  }
+  for (const [id, meta] of previous)
+    if (sessionFrameVersions.get(id) !== versions.get(id)) current.push(meta);
+  if (!starting) soundReminders.snapshot(current, catalog.value.machines, catalog.value.jobs);
   catalog.update({
     ...catalog.value,
     sessions: current,
-    machines,
+    sourcesReady: !starting,
     sources: [...new Set(health.sources.map(source => typeof source === "string" ? source : source.kind))],
     directoryFilters: health.directoryFilters,
     recentWindowHours: health.recentWindowHours,
     olderAfterDays: health.olderAfterDays,
     directorySessionLimit: health.directorySessionLimit,
     collapseInactiveDirectories: health.collapseInactiveDirectories,
-    loading: false,
+    loading,
     error: undefined,
     controlAllowed: health.controlAllowed === true || !catalog.value.controlError && healthAllowsControl(health, window.location.hostname),
     controlError: health.controlAllowed === true ? undefined : catalog.value.controlError,
   });
-  for (const meta of current)
-    if (!meta.title && meta.empty !== true) void resolveTitle(meta.sessionId);
+  queueTitles(current, signal);
 }
 
-export async function refreshJobs() {
+export async function refreshJobs(signal?: AbortSignal) {
   const versions = new Map(jobFrameVersions);
   try {
     const snapshots = await Promise.all([
-      api<Job[]>("/api/jobs?limit=100"),
-      api<Job[]>(`/api/jobs?state=queued&limit=${Number.MAX_SAFE_INTEGER}`),
-      api<Job[]>(`/api/jobs?state=running&limit=${Number.MAX_SAFE_INTEGER}`),
+      api<Job[]>("/api/jobs?limit=100", signal),
+      api<Job[]>(`/api/jobs?state=queued&limit=${Number.MAX_SAFE_INTEGER}`, signal),
+      api<Job[]>(`/api/jobs?state=running&limit=${Number.MAX_SAFE_INTEGER}`, signal),
     ]);
+    if (signal?.aborted) return;
     const current = new Map(catalog.value.jobs.map(job => [job.id, job]));
     for (const job of snapshots.flat()) if ((jobFrameVersions.get(job.id) ?? 0) === (versions.get(job.id) ?? 0)) current.set(job.id, job);
-    catalog.update({ ...catalog.value, jobs: sortJobs([...current.values()]), jobsLoading: false, jobsError: undefined });
+    const jobs = sortJobs([...current.values()]);
+    const completionReminders = soundReminders.updateJobs(jobs, catalog.value.sourcesReady);
+    catalog.update({ ...catalog.value, jobs, jobsLoading: false, jobsError: undefined });
+    if (completionReminders) playSoundReminder(completionReminders);
   } catch (error) {
+    if (signal?.aborted) return;
     catalog.update({ ...catalog.value, jobsLoading: false, jobsError: String(error) });
   }
 }
@@ -323,17 +447,20 @@ export function recordJob(job: Job): void {
   jobFrameVersions.set(job.id, (jobFrameVersions.get(job.id) ?? 0) + 1);
   const jobs = new Map(catalog.value.jobs.map(value => [value.id, value]));
   jobs.set(job.id, job);
-  catalog.update({ ...catalog.value, jobs: sortJobs([...jobs.values()]) });
+  const next = sortJobs([...jobs.values()]);
+  const completionReminders = soundReminders.updateJobs(next, catalog.value.sourcesReady);
+  catalog.update({ ...catalog.value, jobs: next });
+  if (completionReminders) playSoundReminder(completionReminders);
 }
 
-export async function createJob(body: ComposerJobRequest): Promise<Job> {
-  const job = await controlApi<Job>("/api/jobs", { method: "POST", body: JSON.stringify(body) });
+export async function createJob(body: ComposerJobRequest, machine?: string): Promise<Job> {
+  const job = await controlApi<Job>(conversationApiPath("jobs", machine), { method: "POST", body: JSON.stringify(body) });
   // Metadata frames may arrive before the POST response.
   if (!catalog.value.jobs.some(value => value.id === job.id)) recordJob(job);
   return job;
 }
 
-async function changeQueuedJob(id: string, suffix: string, init: RequestInit): Promise<Job | undefined> {
+async function changeJob(id: string, suffix: string, init: RequestInit): Promise<Job | undefined> {
   const version = jobFrameVersions.get(id);
   try {
     const job = await controlApi<Job>(`/api/jobs/${encodeURIComponent(id)}${suffix}`, init);
@@ -343,63 +470,122 @@ async function changeQueuedJob(id: string, suffix: string, init: RequestInit): P
   } catch (error) {
     if (!(error instanceof ControlRequestError) || error.status !== 409) throw error;
     void refreshJobs();
+    if (error.code === "input_consumed" || error.code === "input_not_cancellable") throw error;
     return undefined;
   }
 }
 
 export function editQueuedJob(id: string, prompt: string): Promise<Job | undefined> {
-  return changeQueuedJob(id, "", { method: "PATCH", body: JSON.stringify({ prompt }) });
+  return changeJob(id, "", { method: "PATCH", body: JSON.stringify({ prompt }) });
 }
 
 export function unqueueJob(id: string): Promise<Job | undefined> {
-  return changeQueuedJob(id, "/unqueue", { method: "POST" });
+  return changeJob(id, "/unqueue", { method: "POST" });
 }
 
-async function resolveTitle(id: string) {
-  if (resolvingTitles.has(id)) return;
-  resolvingTitles.add(id);
+export function retryJob(id: string): Promise<Job | undefined> {
+  return changeJob(id, "/retry", { method: "POST" });
+}
+
+export function cancelJob(id: string): Promise<Job | undefined> {
+  return changeJob(id, "/cancel", { method: "POST" });
+}
+
+function needsTitle(meta?: SessionMeta): boolean {
+  return !!meta && meta.staleReason !== "cached" && !meta.title && meta.empty !== true;
+}
+
+function queueTitles(sessions: Iterable<SessionMeta>, signal: AbortSignal) {
+  if (signal.aborted) return;
+  for (const meta of sessions) {
+    const id = meta.sessionId;
+    if (needsTitle(meta) && !queuedTitles.has(id) && resolvingTitles.get(id) !== catalogController?.signal)
+      queuedTitles.set(id, 0);
+  }
+  readQueuedTitles();
+}
+
+function readQueuedTitles() {
+  const signal = catalogController?.signal;
+  if (!signal || signal.aborted) return;
+  for (const [id, since] of queuedTitles) {
+    if (resolvingTitles.size >= 2) break;
+    if (resolvingTitles.has(id)) continue;
+    queuedTitles.delete(id);
+    if (!needsTitle(catalog.value.sessions.find(meta => meta.sessionId === id))) continue;
+    resolvingTitles.set(id, signal);
+    void resolveTitle(id, since, signal);
+  }
+}
+
+// Titles resolved during startup arrive one by one. Applying them in one catalog update
+// avoids regrouping and re-rendering the sidebar for every session.
+const resolvedTitles = new Map<string, string>();
+let titleFlush: ReturnType<typeof setTimeout> | undefined;
+function applyResolvedTitle(id: string, title: string) {
+  resolvedTitles.set(id, title);
+  titleFlush ??= setTimeout(() => {
+    titleFlush = undefined;
+    const titles = new Map(resolvedTitles);
+    resolvedTitles.clear();
+    catalog.update({
+      ...catalog.value,
+      sessions: catalog.value.sessions.map((meta) => {
+        const title = titles.get(meta.sessionId);
+        return title && !meta.title ? { ...meta, title } : meta;
+      }),
+    });
+  }, 300);
+}
+
+async function resolveTitle(id: string, since: number, signal: AbortSignal) {
   try {
-    let since = 0;
-    let page: Page<HubEvent>;
-    do {
-      page = await api<Page<HubEvent>>(
-        `/api/sessions/${encodeURIComponent(id)}/events?since=${since}&limit=100`,
-      );
-      const first = page.items.find(
-        (event) =>
-          event.type === "message" &&
-          event.role === "user" &&
-          !event.injected &&
-          event.text.trim(),
-      );
-      if (first?.type === "message") {
-        const title = first.text.replace(/\s+/g, " ").slice(0, 160);
-        fallbackTitles.set(id, title);
-        catalog.update({
-          ...catalog.value,
-          sessions: catalog.value.sessions.map((meta) =>
-            meta.sessionId === id && !meta.title ? { ...meta, title } : meta,
-          ),
-        });
-        return;
-      }
-      if (page.nextCursor <= since) break;
-      since = page.nextCursor;
-    } while (page.hasMore);
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+    const page = await api<Page<HubEvent>>(
+      `/api/sessions/${encodeURIComponent(id)}/events?since=${since}&limit=100`,
+      requestSignal,
+    );
+    if (requestSignal.aborted || !needsTitle(catalog.value.sessions.find(meta => meta.sessionId === id))) return;
+    const first = page.items.find(
+      (event) =>
+        event.type === "message" &&
+        event.role === "user" &&
+        !event.injected &&
+        hasVisibleText(event.text),
+    );
+    if (first?.type === "message") {
+      const title = first.text.replace(/\s+/g, " ").slice(0, 160);
+      fallbackTitles.set(id, title);
+      applyResolvedTitle(id, title);
+    } else if (page.hasMore && page.nextCursor > since) {
+      // Put the next page behind other sessions waiting for a title.
+      queuedTitles.set(id, page.nextCursor);
+    }
   } catch {
     /* The native ID remains available while this machine is offline. */
   } finally {
     resolvingTitles.delete(id);
+    readQueuedTitles();
   }
 }
 
+function closeCatalog() {
+  clearTimeout(readinessTimer);
+  catalogController?.abort();
+  catalogStream?.close();
+  catalogStream = undefined;
+  queuedTitles.clear();
+}
+
 export async function startCatalog() {
-  const generation = ++catalogGeneration;
-  catalog.update({ ...catalog.value, error: undefined });
+  closeCatalog();
+  const { signal } = catalogController = new AbortController();
+  loadingDeadline = Date.now() + 30_000;
+  catalog.update({ ...catalog.value, error: undefined, loading: true, sourcesReady: false });
   try {
-    await refreshCatalog();
-    if (generation !== catalogGeneration) return;
-    catalogStream?.close();
+    await refreshCatalog(signal);
+    if (signal.aborted) return;
+    let reconnect = false;
     catalogStream = new LiveStream(
       "/api/sessions/stream",
       (frames) => {
@@ -411,30 +597,58 @@ export async function startCatalog() {
         );
         const jobs = new Map(catalog.value.jobs.map((job) => [job.id, job]));
         const highlighted = { ...catalog.value.highlighted };
+        const updatedSessions = new Map<string, SessionMeta>();
+        let approvalCount = 0;
+        let completionCount = 0;
         let settings: Partial<ClientSettings> & Partial<Pick<Catalog, "controlAllowed" | "controlError">> = {};
         for (const frame of frames) {
           if (frame.type === "session") {
             const incoming = frame.data as SessionMeta;
+            const reminderKind = catalog.value.sourcesReady && soundReminders.observeKind(incoming);
+            if (reminderKind === "approval") approvalCount++;
+            else if (reminderKind === "completion") completionCount++;
             sessionFrameVersions.set(incoming.sessionId, (sessionFrameVersions.get(incoming.sessionId) ?? 0) + 1);
             const meta = {
               ...incoming,
               title: incoming.title || fallbackTitles.get(incoming.sessionId),
             };
             const previous = sessions.get(meta.sessionId);
-            if (meta.status === "error" && meta.lastError?.at) observeError(meta.sessionId, meta.lastError.at);
-            if (
-              previous?.status !== meta.status &&
-              ["waiting_approval", "error"].includes(meta.status)
-            )
-              highlighted[meta.sessionId] = Date.now();
+            inheritErrorAcknowledgment(meta, previous);
+            inheritCompletionAcknowledgment(meta);
+            if (previous?.status !== meta.status) {
+              window.clearTimeout(highlighted[meta.sessionId]?.timer);
+              delete highlighted[meta.sessionId];
+              if (catalog.value.sourcesReady && previous?.staleReason !== "cached" &&
+                  (meta.status === "waiting_approval" || meta.status === "error" && effectiveStatus(meta) === "error")) {
+                // A hidden row has no animationend event, so expire its highlight too.
+                const timer = window.setTimeout(() => clearSessionHighlight(meta.sessionId, timer), 1800);
+                highlighted[meta.sessionId] = { status: meta.status, timer };
+              }
+            }
             sessions.set(meta.sessionId, meta);
-            if (!meta.title && meta.empty !== true) void resolveTitle(meta.sessionId);
+            updatedSessions.set(meta.sessionId, meta);
+          }
+          if (frame.type === "session_removed") {
+            const sessionId = (frame.data as { sessionId?: string }).sessionId;
+            if (sessionId) {
+              sessionFrameVersions.set(sessionId, (sessionFrameVersions.get(sessionId) ?? 0) + 1);
+              sessions.delete(sessionId);
+              updatedSessions.delete(sessionId);
+              window.clearTimeout(highlighted[sessionId]?.timer);
+              delete highlighted[sessionId];
+            }
           }
           if (frame.type === "machine") {
             const machine = frame.data as MachineMeta;
+            machineFrameVersions.set(machine.name, (machineFrameVersions.get(machine.name) ?? 0) + 1);
+            soundReminders.observeMachine(machine.name, machine.online);
             machines.set(machine.name, machine);
           }
-          if (frame.type === "machine_removed") machines.delete((frame.data as { name: string }).name);
+          if (frame.type === "machine_removed") {
+            const name = (frame.data as { name: string }).name;
+            machineFrameVersions.set(name, (machineFrameVersions.get(name) ?? 0) + 1);
+            machines.delete(name);
+          }
           if (frame.type === "job") {
             const job = frame.data as Job;
             jobFrameVersions.set(job.id, (jobFrameVersions.get(job.id) ?? 0) + 1);
@@ -451,27 +665,41 @@ export async function startCatalog() {
             if (value.controlAllowed === true) settings.controlError = undefined;
           }
         }
+        const nextJobs = sortJobs([...jobs.values()]);
+        const completionReminders = soundReminders.updateJobs(nextJobs, catalog.value.sourcesReady);
         catalog.update({
           ...catalog.value,
           ...settings,
           sessions: [...sessions.values()],
-          jobs: sortJobs([...jobs.values()]),
+          jobs: nextJobs,
           machines: [...machines.values()],
           highlighted,
         });
+        queueTitles(updatedSessions.values(), signal);
+        if (!signal.aborted) {
+          if (approvalCount) playSoundReminder(approvalCount, "approval");
+          if (completionCount) playSoundReminder(completionCount);
+          if (completionReminders) playSoundReminder(completionReminders);
+        }
       },
       (connection) => catalog.update({ ...catalog.value, connection }),
-      refreshCatalog,
+      (signal) => {
+        soundReminders.subscribed(reconnect);
+        reconnect = true;
+        return refreshCatalog(signal).catch(error => {
+          if (!signal.aborted) catalog.update({ ...catalog.value, loading: false, error: String(error) });
+          throw error;
+        });
+      },
     );
-    // Close the fetch/subscribe race with a second snapshot after subscribing.
-    await refreshCatalog();
   } catch (error) {
-    catalog.update({ ...catalog.value, loading: false, error: String(error) });
+    if (!signal.aborted) catalog.update({ ...catalog.value, loading: false, error: String(error) });
   }
 }
 export function stopCatalog() {
-  catalogGeneration++;
-  catalogStream?.close();
+  closeCatalog();
+  for (const { timer } of Object.values(catalog.value.highlighted)) window.clearTimeout(timer);
+  if (Object.keys(catalog.value.highlighted).length) catalog.update({ ...catalog.value, highlighted: {} });
 }
 export function retryCatalog() {
   if (catalog.value.error) void startCatalog();
@@ -480,17 +708,22 @@ export function retryCatalog() {
 export function useCatalog() {
   const raw = useSyncExternalStore(catalog.subscribe, catalog.snapshot);
   const dismissed = useDismissedErrors();
-  return useMemo(() => ({ ...raw, sessions: raw.sessions.map(session => {
-    const status = effectiveStatus(session, dismissed);
+  // Keep `sessions` referentially stable when only jobs, connection or highlights change,
+  // so the sidebar does not regroup the whole catalog on every unrelated update.
+  const sessions = useMemo(() => raw.sessions.map(session => {
+    const status = effectiveStatus(session, dismissed, raw.sourcesReady);
     return status === session.status ? session : { ...session, status };
-  }) }), [raw, dismissed]);
+  }), [raw.sessions, raw.sourcesReady, dismissed]);
+  return useMemo(() => ({ ...raw, sessions }), [raw, sessions]);
 }
 
 interface SessionData {
   timeline: Timeline;
   loading: boolean;
+  settled: boolean;
   olderLoading: boolean;
   hasOlder: boolean;
+  olderError?: string;
   error?: string;
   connection: Connection;
   revision: number;
@@ -513,14 +746,18 @@ export class SessionCache extends Observable<SessionData> {
   scroll: ScrollMemory = { top: 0, follow: true };
   private stream?: LiveStream;
   private highestSeq = 0;
+  private confirmedSeq = 0;
   private generation = 0;
   private filling?: Promise<void>;
-  private olderRequest = false;
+  private olderCursor = 0;
+  private olderRequest?: object;
+  private historyController = new AbortController();
 
   constructor(id: string) {
     super({
       timeline: emptyTimeline(),
       loading: true,
+      settled: false,
       olderLoading: false,
       hasOlder: false,
       connection: connecting,
@@ -540,6 +777,11 @@ export class SessionCache extends Observable<SessionData> {
     this.stream?.close();
     this.stream = undefined;
     const generation = ++this.generation;
+    this.historyController.abort();
+    this.historyController = new AbortController();
+    this.olderRequest = undefined;
+    this.filling = undefined;
+    this.update({ ...this.value, olderLoading: false, settled: false });
     try {
       if (!this.value.timeline.events.size) {
         await this.tail();
@@ -549,20 +791,24 @@ export class SessionCache extends Observable<SessionData> {
           target &&
           this.value.hasOlder &&
           this.value.timeline.firstSeq > target &&
-          generation === this.generation
+          generation === this.generation && !this.value.olderError
         )
           await this.older();
       }
       if (generation !== this.generation) return;
       this.stream = new LiveStream(
-        `/api/stream?session=${encodeURIComponent(this.id)}&since=${this.highestSeq}`,
+        `/api/stream?session=${encodeURIComponent(this.id)}&since=${this.confirmedSeq}`,
         (frames) => {
           const events = frames
             .map((frame) => frame.data as HubEvent)
             .filter((event) => event.sessionId === this.id);
+          // A later frame can be rendered even when an earlier one was lost.
+          // Only advance across gaps after a REST page has confirmed them.
+          for (const event of events)
+            if (event.seq === this.confirmedSeq + 1) this.confirmedSeq = event.seq;
           this.merge(events);
         },
-        (connection) => this.update({ ...this.value, connection }),
+        (connection) => { if (generation === this.generation) this.update({ ...this.value, connection }); },
         () => this.fillGap(),
       );
       await this.fillGap();
@@ -591,14 +837,17 @@ export class SessionCache extends Observable<SessionData> {
       newEvents: this.value.newEvents + count,
       hasOlder: this.value.hasOlder || timeline.trimmed,
     });
+    if (timeline.trimmed) this.olderCursor = timeline.firstSeq;
   }
 
   async tail() {
     const generation = this.generation;
-    const page = await api<Page<HubEvent>>(this.path("tail=1"));
+    const page = await api<Page<HubEvent>>(this.path("tail=1"), this.historySignal());
     if (generation !== this.generation) return;
     this.observeErrors(page.items);
+    this.confirmedSeq = page.nextCursor;
     this.highestSeq = Math.max(this.highestSeq, page.nextCursor);
+    this.olderCursor = Math.min(...page.items.map(event => event.seq), page.nextCursor);
     this.update({
       ...this.value,
       timeline: applyEvents(emptyTimeline(), page.items),
@@ -606,6 +855,7 @@ export class SessionCache extends Observable<SessionData> {
       loading: false,
       detached: false,
       error: undefined,
+      olderError: undefined,
       revision: this.value.revision + 1,
     });
   }
@@ -619,53 +869,69 @@ export class SessionCache extends Observable<SessionData> {
 
   async older() {
     if (this.olderRequest || !this.value.hasOlder) return;
-    this.olderRequest = true;
+    const request = this.olderRequest = {};
     const generation = this.generation;
-    const firstSeq = this.value.timeline.firstSeq;
-    this.update({ ...this.value, olderLoading: true, error: undefined });
+    const before = this.olderCursor;
+    this.update({ ...this.value, olderLoading: true, olderError: undefined });
     try {
       const page = await api<Page<HubEvent>>(
-        this.path(`before=${firstSeq}`),
+        this.path(`before=${before}`), this.historySignal(),
       );
       if (generation !== this.generation) return;
-      const timeline = applyEvents(this.value.timeline, page.items, "older");
+      const items = page.items.filter(event => event.seq < before);
+      // Peers running older versions may return the last item as nextCursor.
+      // An empty filtered page can still advance an opaque numeric scan cursor.
+      const next = Math.min(page.nextCursor, ...items.map(event => event.seq));
+      if (page.hasMore && (!Number.isSafeInteger(next) || next < 0 || next >= before))
+        throw new Error(labels.cursorStalled);
+      this.olderCursor = next;
+      const timeline = applyEvents(this.value.timeline, items, "older");
+      this.observeErrors(items);
       this.update({
         ...this.value,
         timeline,
-        hasOlder: page.hasMore && timeline.firstSeq < firstSeq,
+        hasOlder: page.hasMore,
         olderLoading: false,
+        olderError: undefined,
         olderRevision: this.value.olderRevision + 1,
         detached: this.value.detached || timeline.trimmed,
       });
     } catch (error) {
-      if (generation === this.generation) this.update({ ...this.value, olderLoading: false, error: String(error) });
+      if (generation === this.generation) this.update({ ...this.value, olderLoading: false, olderError: String(error) });
     } finally {
-      this.olderRequest = false;
-      if (this.value.olderLoading) this.update({ ...this.value, olderLoading: false });
+      if (this.olderRequest === request) this.olderRequest = undefined;
     }
   }
 
   fillGap(): Promise<void> {
-    this.filling ??= this.fetchGap().finally(() => {
-      this.filling = undefined;
-    });
+    if (!this.filling) {
+      const filling = this.fetchGap().finally(() => {
+        if (this.filling === filling) this.filling = undefined;
+      });
+      this.filling = filling;
+    }
     return this.filling;
   }
 
   private async fetchGap() {
-    let cursor = this.highestSeq;
+    const generation = this.generation;
+    let cursor = this.confirmedSeq;
     let page: Page<HubEvent>;
     do {
-      page = await api<Page<HubEvent>>(this.path(`since=${cursor}`));
+      page = await api<Page<HubEvent>>(this.path(`since=${cursor}`), this.historySignal());
+      if (generation !== this.generation) return;
       this.merge(page.items);
       if (page.hasMore && page.nextCursor <= cursor)
         throw new Error(labels.cursorStalled);
       cursor = page.nextCursor;
+      this.confirmedSeq = Math.max(this.confirmedSeq, cursor);
+      this.highestSeq = Math.max(this.highestSeq, cursor);
     } while (page.hasMore);
-    this.update({ ...this.value, error: undefined });
+    this.update({ ...this.value, error: undefined, settled: true });
   }
 
   async retry() {
+    const generation = this.generation;
     try {
       if (this.value.loading || !this.stream) await this.open();
       else {
@@ -673,13 +939,19 @@ export class SessionCache extends Observable<SessionData> {
         this.stream.retry();
       }
     } catch (error) {
-      this.update({ ...this.value, error: String(error) });
+      if (generation === this.generation) this.update({ ...this.value, error: String(error) });
     }
   }
   close() {
     this.generation++;
+    this.historyController.abort();
     this.stream?.close();
     this.stream = undefined;
+    if (this.value.settled) this.update({ ...this.value, settled: false });
+  }
+
+  private historySignal() {
+    return AbortSignal.any([this.historyController.signal, AbortSignal.timeout(30_000)]);
   }
 }
 // Bounded LRU keeps scroll positions while limiting retained event data across sessions.
@@ -704,3 +976,14 @@ export function sessionCache(id: string) {
 }
 export const useSession = (cache: SessionCache) =>
   useSyncExternalStore(cache.subscribe, cache.snapshot);
+
+const noSession = new Observable({ timeline: emptyTimeline() });
+export function useSessionFailures(session?: SessionMeta): Failure[] {
+  const cache = useMemo(() => session ? sessionCache(session.sessionId) : noSession, [session?.sessionId]);
+  const data = useSyncExternalStore(cache.subscribe, cache.snapshot);
+  const state = useSyncExternalStore(catalog.subscribe, catalog.snapshot);
+  return useMemo(() => [
+    ...compactionBlocks(data.timeline.blocks, state.jobs, session).flatMap(block => { const failure = blockFailure(block); return failure ? [failure] : []; }),
+    ...session?.lastError ? [session.lastError] : [],
+  ], [data.timeline.blocks, state.jobs, session]);
+}

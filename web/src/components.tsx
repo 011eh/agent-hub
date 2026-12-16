@@ -1,13 +1,14 @@
 import { dateLocale } from "./strings";
 import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { dismissErrors, ErrorSessionContext, isErrorDismissed, useDismissedErrors } from "./errorAcknowledgment";
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { SessionContext, SessionStatus } from "./model";
 import type { Block } from "./timeline";
-import { duration, readableError } from "./utils";
+import { isHookFeedback } from "./timeline";
+import { duration, exactTime, readableError } from "./utils";
 import { copyText } from "./clipboard";
 import { labels, statusText, text } from "./strings";
 import { Icon, Spinner } from "./icons";
@@ -15,9 +16,14 @@ import type { IconName } from "./icons";
 import { compactTool, failedTool, stripTerminalControls, toolCommand, toolKind, toolPath, toolQualifier } from "./toolRows";
 import { shortenPath, type PathRoots } from "./toolPaths";
 import { ApprovalRequest, RewindFilesButton } from "./ControlUI";
-import { MessageFiles, MessageImages } from "./MessageAttachments";
+import { messageAttachments, MessageFiles, MessageImages } from "./MessageAttachments";
 import { TaskContext } from "./TaskContext";
 import { TaskRow } from "./TaskUI";
+import type { ActivityDetail } from "./activityDetail";
+import { CompactionRow } from "./CompactionRow";
+import { isCompaction, withoutFileMentions } from "./timeline";
+import { hasVisibleText } from "../../src/model/session.ts";
+import "./delegatingStatus.css";
 
 export function ContextRing({ context, compact = false, onClick, expanded }: { context?: SessionContext; compact?: boolean; onClick?: () => void; expanded?: boolean }) {
   if (!context) return null;
@@ -45,35 +51,64 @@ export function ContextRing({ context, compact = false, onClick, expanded }: { c
   );
 }
 
-export function StatusDot({ status, stale = false, visible = true, error }: { status: SessionStatus; stale?: boolean; visible?: boolean; error?: string }) {
+export function StatusDot({ status, stale = false, visible = true, error, delegating = false, completed = false }: {
+  status: SessionStatus; stale?: boolean; visible?: boolean; error?: string; delegating?: boolean; completed?: boolean;
+}) {
   if (!visible) return <span className="status-slot" aria-hidden="true" />;
+  const displayStatus = stale ? "unknown" : status !== "idle" ? status : delegating ? "delegating" : completed ? "completed" : "idle";
+  const label = displayStatus === "completed" ? labels.completed : statusText[displayStatus];
   return (
     <span
-      className={`status-dot status-${status}`}
+      className={`status-dot status-${displayStatus}`}
       role="img"
-      aria-label={statusText[status]}
-      title={error && status === "error" ? `${statusText.error}${text.separator}${readableError(error)}` : stale ? `${statusText.unknown}${text.separator}${text.stalledHint}` : status === "unknown" ? `${statusText[status]}${text.separator}${text.unknownHint}` : statusText[status]}
-    />
+      aria-label={label}
+      title={stale ? `${label}${text.separator}${text.stalledHint}` : error && status === "error" ? `${label}${text.separator}${readableError(error)}` : status === "unknown" ? `${label}${text.separator}${text.unknownHint}` : label}
+    >
+      {displayStatus === "delegating" || displayStatus === "completed" ? (
+        <svg className="completion-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+          <circle className="completion-ring" cx="8" cy="8" r="5.4" fill="var(--running)" fillOpacity="0" stroke="var(--running)" strokeWidth="1.5" />
+          {displayStatus === "delegating" ? <>
+            <path d="M5.6 8.2L7.2 9.8L10.5 6.4" fill="none" stroke="var(--running)" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" />
+            <circle className="delegating-orbit" cx="8" cy="1.8" r="2.1" fill="var(--kind-1)" />
+          </> : null}
+        </svg>
+      ) : null}
+    </span>
   );
 }
 export function CopyButton({ value, label, title, accessibleLabel, icon = "copy" }: { value: string; label?: string; title?: string; accessibleLabel?: string; icon?: IconName }) {
   const [feedback, setFeedback] = useState("");
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  const [copied, setCopied] = useState(false);
+  const feedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const successTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearTimeout(feedbackTimer.current);
+      clearTimeout(successTimer.current);
+    };
+  }, []);
   async function copy() {
-    setFeedback(await copyText(value) ? text.copied : text.copyFailed);
-    clearTimeout(timer.current);
-    timer.current = setTimeout(() => setFeedback(""), 2000);
+    const succeeded = await copyText(value);
+    if (!mounted.current) return;
+    setFeedback(succeeded ? text.copied : text.copyFailed);
+    setCopied(succeeded);
+    clearTimeout(feedbackTimer.current);
+    feedbackTimer.current = setTimeout(() => setFeedback(""), 2000);
+    clearTimeout(successTimer.current);
+    successTimer.current = succeeded ? setTimeout(() => setCopied(false), 1500) : undefined;
   }
   return (
     <span className="copy-control">
       <button
-        className={`copy-button ${label ? "copy-labeled" : ""}`}
+        className={`copy-button ${label ? "copy-labeled" : ""}${copied ? " copy-success" : ""}`}
         onClick={() => void copy()}
         aria-label={accessibleLabel || label || text.copy}
         title={title || label || text.copy}
       >
-        <Icon name={feedback === text.copied ? "check" : icon} size={13} />
+        <Icon name={copied ? "check" : icon} size={13} />
         {label}
       </button>
       <span className="copy-feedback" role="status">
@@ -145,7 +180,7 @@ export const Markdown = memo(function Markdown({ value }: { value: string }) {
 
 export function Timestamp({ ts }: { ts: string }) {
   return (
-    <time className="block-time" dateTime={ts} title={ts}>
+    <time className="block-time" dateTime={ts} title={exactTime(ts)}>
       {new Date(ts).toLocaleTimeString(dateLocale, { hour12: false })}
     </time>
   );
@@ -230,23 +265,26 @@ export const ToolBlock = memo(function ToolBlock(props: {
   views: Map<string, BlockViewState>;
   onLayoutChange: LayoutChange;
   roots?: PathRoots;
+  defaultOpen?: boolean;
 }) {
   const { session } = useContext(TaskContext);
   const block = props.block;
+  if (isCompaction(block)) return <CompactionRow {...props} />;
   const task = session?.tasks?.find(task => task.toolUseId === block.key.slice(2) || task.id === block.taskId);
   if (task || block.taskId || block.background || toolKind(block.name) === "agent") return <TaskRow {...props} task={task ?? { id: block.taskId ?? block.key.slice(2), toolUseId: block.key.slice(2), kind: toolKind(block.name) === "command" ? "shell" : "subagent", label: block.title || block.name, background: !!block.background, status: block.status, startedAt: block.ts, endedAt: block.endTs }} />;
   return <PlainToolBlock {...props} />;
 });
 
-const PlainToolBlock = memo(function PlainToolBlock({ block, views, onLayoutChange, roots }: {
+const PlainToolBlock = memo(function PlainToolBlock({ block, views, onLayoutChange, roots, defaultOpen = false }: {
   block: Extract<Block, { k: "tool" }>;
   views: Map<string, BlockViewState>;
   onLayoutChange: LayoutChange;
   roots?: PathRoots;
+  defaultOpen?: boolean;
 }) {
   const [view, setView] = useState(() => views.get(block.key) ?? {});
   const article = useRef<HTMLElement>(null);
-  const expanded = view.open ?? false;
+  const expanded = view.open ?? defaultOpen;
   const failed = failedTool(block);
   const commandOnly = typeof block.input === "object" && block.input !== null &&
     Object.keys(block.input).length === 1 && "command" in block.input &&
@@ -271,7 +309,6 @@ const PlainToolBlock = memo(function PlainToolBlock({ block, views, onLayoutChan
         {block.exitCode !== undefined && failed ? <span className="exit-chip">exit {block.exitCode}</span> : null}
         <span className="tool-duration">{duration(block.ts, block.endTs)}</span>
         <Timestamp ts={block.ts} />
-        <Icon name="chevronRight" className={`chevron ${expanded ? "open" : ""}`} />
       </button>
       {expanded ? <ToolDetails block={block} view={view} onChange={update} /> : null}
     </article>
@@ -289,7 +326,7 @@ function MessageTime({ ts }: { ts: string }) {
     : elapsed < 3600 ? text.minutesAgo.replace("{n}", String(Math.floor(elapsed / 60)))
     : elapsed < 86400 ? text.hoursAgo.replace("{n}", String(Math.floor(elapsed / 3600)))
     : text.daysAgo.replace("{n}", String(Math.floor(elapsed / 86400)));
-  return <time dateTime={ts} title={new Date(ts).toLocaleString(dateLocale, { hour12: false })}>{relative}</time>;
+  return <time dateTime={ts} title={exactTime(ts)}>{relative}</time>;
 }
 
 const MessageBlock = memo(function MessageBlock({ block, views, onLayoutChange }: {
@@ -305,6 +342,11 @@ const MessageBlock = memo(function MessageBlock({ block, views, onLayoutChange }
   const bubble = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLParagraphElement>(null);
   const user = block.role === "user";
+  const { session } = useContext(TaskContext);
+  const attachments = user ? messageAttachments({ text: block.text, files: block.files, images: block.images,
+    sessionId: session?.sessionId, cwd: session?.cwd,
+    clientRequestId: block.key.startsWith("send:") ? block.key.slice(5) : undefined }) : { files: block.files, images: block.images };
+  const hookFeedback = isHookFeedback(block);
   useLayoutEffect(() => {
     if (!user || !body.current) return;
     const element = body.current;
@@ -325,14 +367,25 @@ const MessageBlock = memo(function MessageBlock({ block, views, onLayoutChange }
   }
   // A message without text (a reply still starting, or an empty agent message between tool calls)
   // would show only a time and a copy button; the working indicator and tool rows already cover it.
-  if (!block.text.trim() && !block.images?.length && !block.files?.length) return null;
+  const optimistic = block.key.startsWith("send:") || block.key.startsWith("initial:");
+  const shown = user && session?.kind === "claude" && !optimistic ? withoutFileMentions(block.text, block.files) : block.text;
+  if (block.questions?.length) {
+    const generated = block.questions.map(question => [question.question, ...question.options.map(option => `- ${option.label}`)].join("\n")).join("\n\n");
+    const context = block.text.trim() === generated ? "" : block.text.replace(generated, "").trim();
+    return <>
+      {context ? <article className="timeline-block message message-assistant"><Markdown value={context} /></article> : null}
+      <ApprovalRequest requestId={block.key} value="" questions={block.questions} answers={block.answers} resolved={!!block.answers} decision={block.answers ? "accept" : undefined} asynchronous><Timestamp ts={block.ts} /></ApprovalRequest>
+    </>;
+  }
+  if (!hasVisibleText(shown) && !attachments.images?.length && !attachments.files?.length) return null;
   return (
-    <article className={`timeline-block message message-${block.role}`}>
+    <article className={`timeline-block message message-${block.role}${hookFeedback ? " hook-feedback" : ""}`} aria-label={hookFeedback ? labels.hookFeedback : undefined}>
       <div ref={bubble} className={`message-main ${user && long && !expanded ? "message-collapsed" : ""}`}>
-        {user ? <MessageImages images={block.images} /> : null}
-        {block.role === "assistant" ? <Markdown value={block.text} /> : <p ref={body} className="message-text">{block.text}</p>}
+        {hookFeedback ? <div className="hook-feedback-heading">{labels.hookFeedback}</div> : null}
+        <MessageImages images={attachments.images} />
+        {block.role === "assistant" ? <Markdown value={block.text} /> : <p ref={body} className="message-text">{shown}</p>}
         {user && long ? <button className="message-expand text-button" aria-expanded={expanded} onClick={toggle}>{expanded ? text.collapse : text.more}</button> : null}
-        {user ? <MessageFiles files={block.files} /> : null}
+        {user ? <MessageFiles files={attachments.files} /> : null}
       </div>
       {block.role !== "system" ? <div className="message-meta"><MessageTime ts={block.ts} /><CopyButton value={block.text} />{user && block.key.startsWith("m:") ? <RewindFilesButton itemId={block.key.slice(2)} /> : null}</div> : null}
     </article>
@@ -343,6 +396,7 @@ export const TimelineBlock = memo(function TimelineBlock({
   block,
   showReasoning,
   showInjected,
+  activityDetail = "standard",
   latestPlan,
   views,
   onLayoutChange,
@@ -351,34 +405,47 @@ export const TimelineBlock = memo(function TimelineBlock({
   block: Block;
   showReasoning: boolean;
   showInjected: boolean;
+  activityDetail?: ActivityDetail;
   latestPlan: boolean;
   views: Map<string, BlockViewState>;
   onLayoutChange: LayoutChange;
   roots?: PathRoots;
 }) {
+  const [manualOpen, setOpen] = useState(() => views.get(block.key)?.open);
+  const expanded = manualOpen ?? (block.k === "msg" && !!block.injected && block.injected.kind !== "tool_call_text" && activityDetail === "detailed" && showInjected);
+  const toggleActivity = (event: MouseEvent<HTMLElement>) => {
+    event.preventDefault();
+    onLayoutChange(event.currentTarget.closest("details")!, expanded);
+    views.set(block.key, { ...views.get(block.key), open: !expanded });
+    setOpen(!expanded);
+  };
   if (block.k === "tool") return <ToolBlock block={block} views={views} onLayoutChange={onLayoutChange} roots={roots} />;
-  if (block.k === "msg" && block.injected)
-    return (
-      <details
-        className="timeline-block injected"
-        open={showInjected || undefined}
-        key={String(showInjected)}
-      >
-        <summary>
-          <Icon name="file" size={13} /> <span className="injected-label">{block.injected.label}</span>
-          <span className="injected-preview">
-            {block.text.replace(/\s+/g, " ").slice(0, 60)}
-          </span>
-        </summary>
-        <pre className="injected-text">{block.text}</pre>
-        <Timestamp ts={block.ts} />
-      </details>
-    );
+  if (block.k === "msg" && block.injected) {
+    const heading = <><Icon name="file" size={13} /> <span className="injected-label">{block.injected.label}</span></>;
+    if (!block.text.trim()) return <div className="timeline-block injected-heading">{heading}</div>;
+    return <details className="timeline-block injected" open={expanded}>
+      <summary aria-expanded={expanded} onClick={toggleActivity}>{heading}<Icon name="chevronRight" className={`chevron ${expanded ? "open" : ""}`} /></summary>
+      <pre className="injected-text">{block.text}</pre>
+      <Timestamp ts={block.ts} />
+    </details>;
+  }
   switch (block.k) {
+    case "subagent_message": {
+      const name = (path: string) => path.replace(/^\//, "");
+      const heading = <><Icon name="user" size={13} /><span>{name(block.sender)} → {name(block.recipient)}{block.messageType ? ` · ${block.messageType}` : ""}</span></>;
+      if (!block.text.trim()) return <article className="timeline-block subagent-message" aria-label={text.subagentMessage}>
+        <div className="subagent-message-heading">{heading}{activityDetail === "detailed" && block.encrypted ? <small>{text.encryptedActivity}</small> : null}</div>
+      </article>;
+      return <details className="timeline-block subagent-message" aria-label={text.subagentMessage} open={expanded}>
+        <summary className="subagent-message-heading" aria-expanded={expanded} onClick={toggleActivity}>{heading}<Icon name="chevronRight" className={`chevron ${expanded ? "open" : ""}`} /></summary>
+        <Markdown value={block.text} />
+        <div className="message-meta"><MessageTime ts={block.ts} /><CopyButton value={block.text} /></div>
+      </details>;
+    }
     case "msg":
       return <MessageBlock block={block} views={views} onLayoutChange={onLayoutChange} />;
     case "reasoning":
-      return (
+      return showReasoning ? (
         <details
           className="timeline-block reasoning"
           open={showReasoning || undefined}
@@ -392,7 +459,7 @@ export const TimelineBlock = memo(function TimelineBlock({
           <div className="reasoning-text">{block.text}</div>
           <Timestamp ts={block.ts} />
         </details>
-      );
+      ) : null;
     case "plan":
       return (
         <details
@@ -436,7 +503,7 @@ export const TimelineBlock = memo(function TimelineBlock({
         </details>
       );
     case "approval":
-      return <ApprovalRequest value={block.text} requestId={block.requestId} resolved={block.resolved} decision={block.decision}><Timestamp ts={block.ts} /></ApprovalRequest>;
+      return <ApprovalRequest value={block.text} details={block.details} requestId={block.requestId} resolved={block.resolved} decision={block.decision} answers={block.answers} notes={block.notes} questions={block.questions}><Timestamp ts={block.ts} /></ApprovalRequest>;
     case "status":
       if (block.status === "running") return null;
       if (block.marker === "error" || block.status === "error") return <ErrorMarker block={block} views={views} onLayoutChange={onLayoutChange} />;
@@ -459,7 +526,7 @@ export const TimelineBlock = memo(function TimelineBlock({
 function ErrorMarker({ block, views, onLayoutChange }: { block: Extract<Block, { k: "status" }>; views: Map<string, BlockViewState>; onLayoutChange: LayoutChange }) {
   const sessionId = useContext(ErrorSessionContext);
   const dismissed = useDismissedErrors();
-  const cleared = isErrorDismissed(sessionId, block.ts, dismissed);
+  const cleared = isErrorDismissed(sessionId, block.acknowledgmentAt ?? block.ts, dismissed);
   const raw = block.error || text.errorMessage;
   const message = readableError(raw);
   const stateKey = `${block.key}:error`;
@@ -472,7 +539,7 @@ function ErrorMarker({ block, views, onLayoutChange }: { block: Extract<Block, {
     <div className="status-error-card">
       <div className="status-error-heading">
         <Icon name="alert" size={14} />
-        <span>{statusText.error} · <time dateTime={block.ts} title={new Date(block.ts).toLocaleString(dateLocale, { hour12: false })}>{time}</time></span>
+        <span>{statusText.error} · <time dateTime={block.ts} title={exactTime(block.ts)}>{time}</time></span>
         <span className="status-error-actions">
           {cleared ? <span className="cleared-note">{text.cleared}</span> : <button className="text-button clear-error" onClick={() => dismissErrors([{ sessionId, ts: block.ts }])}>{text.clearError}</button>}
           {long ? <button className="text-button" aria-expanded={expanded} onClick={() => {

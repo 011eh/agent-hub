@@ -1,7 +1,7 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { SessionTask, TaskOutput, TaskStatus } from "./model";
 import type { Block } from "./timeline";
-import { TimelineBlock, ToolSection, pretty, type BlockViewState, type LayoutChange } from "./components";
+import { TimelineBlock, Timestamp, ToolSection, pretty, type BlockViewState, type LayoutChange } from "./components";
 import { TaskContext } from "./TaskContext";
 import { api, sessionCache, useSession } from "./data";
 import { Icon, Spinner } from "./icons";
@@ -87,13 +87,16 @@ export function TaskContents({ task, input, output }: { task: SessionTask; input
   </div>;
 }
 
-export function TaskRow({ block, task: sourceTask, views, onLayoutChange }: { block: Extract<Block, { k: "tool" }>; task: SessionTask; views: Map<string, BlockViewState>; onLayoutChange: LayoutChange }) {
+export function TaskRow({ block, task: sourceTask, views, onLayoutChange, defaultOpen = false }: { block: Extract<Block, { k: "tool" }>; task: SessionTask; views: Map<string, BlockViewState>; onLayoutChange: LayoutChange; defaultOpen?: boolean }) {
   const { focus, session } = useContext(TaskContext);
   const task = displayTask(sourceTask, session);
-  const [open, setOpen] = useState(() => views.get(block.key)?.open ?? false);
+  const [manualOpen, setOpen] = useState(() => views.get(block.key)?.open);
+  const open = manualOpen ?? defaultOpen;
   const article = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (focus?.callId !== block.key.slice(2)) return;
+    // A new reveal request writes open=true before updating focus. An old request must
+    // preserve a later manual close when its group is remounted.
+    if (focus?.callId !== block.key.slice(2) || views.get(block.key)?.open === false) return;
     onLayoutChange(article.current!);
     setOpen(true);
     views.set(block.key, { ...views.get(block.key), open: true });
@@ -110,6 +113,7 @@ export function TaskRow({ block, task: sourceTask, views, onLayoutChange }: { bl
       {task.status !== "running" ? <span className="task-state">{taskStatusText[task.status]}</span> : null}
       <TaskElapsed task={task} />
       <Icon name="chevronRight" className={`chevron ${open ? "open" : ""}`} />
+      <Timestamp ts={task.startedAt} />
     </button>
     {open ? <TaskContents task={task} input={block.input} output={block.output} /> : null}
   </article>;

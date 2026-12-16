@@ -1,0 +1,39 @@
+/* Center the 16px artwork over the existing 8px status slot. */
+span.status-dot:is(.status-delegating, .status-completed) {
+  border: 0;
+  background: transparent;
+  transition: none;
+}
+
+.completion-icon {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  overflow: visible;
+}
+
+.delegating-orbit {
+  transform-origin: 8px 8px;
+  animation: delegating-orbit 1.6s linear infinite;
+}
+
+@keyframes delegating-orbit {
+  to { transform: rotate(360deg); }
+}
+
+.status-completed .completion-ring {
+  r: 4px;
+  stroke-width: 0;
+  fill-opacity: 1;
+  transition: fill-opacity 300ms, r 300ms, stroke-width 300ms;
+}
+
+.status-dot.status-completed {
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--running) 22%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .delegating-orbit { animation: none; transform: rotate(45deg); }
+  .status-completed .completion-ring { transition: none; }
+}

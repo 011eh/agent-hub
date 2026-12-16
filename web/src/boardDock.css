@@ -1,0 +1,76 @@
+.board-dock {
+  flex: none;
+  align-self: center;
+  width: min(var(--conversation-width), calc(100% - 2 * var(--space-4)));
+  min-width: 0;
+  max-height: 48dvh;
+  margin: var(--space-2) 0 var(--space-4);
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  box-shadow: var(--shadow);
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
+.board-dock:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow);
+}
+
+.board-dock-empty, .board-dock-error {
+  padding: var(--space-3) var(--space-4);
+  color: var(--faint);
+}
+
+.board-dock-target {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-half);
+  background: var(--surface);
+  padding: var(--space-2) var(--space-3) var(--space-1) var(--space-4);
+  white-space: nowrap;
+}
+
+.board-dock-target strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.board-dock-target .machine-badge { flex: none; max-width: 28%; }
+.board-dock-target .text-button { flex: none; margin-left: auto; color: var(--muted); }
+.board-dock-target kbd { font: inherit; color: var(--faint); }
+.board-dock .session-control-footer { padding: 0 var(--space-3); }
+.board-dock .session-control-footer::before { display: none; }
+.board-dock .queued-messages, .board-dock .pending-approvals { max-height: 16dvh; }
+
+.composer[data-variant="embedded"] { padding: var(--space-1) 0 var(--space-2); border: 0; border-radius: 0; box-shadow: none; }
+/* The dock already shows its own focus ring; the composer's would be clipped into a vertical line. */
+.composer[data-variant="embedded"]:has(textarea:focus-visible) { box-shadow: none; }
+.composer[data-variant="embedded"] textarea { max-height: min(20dvh, 200px); }
+
+@media (max-width: 600px) {
+  .board-dock {
+    width: calc(100% - 2 * var(--space-2));
+    margin-bottom: max(var(--space-2), env(safe-area-inset-bottom));
+  }
+  .board-dock-target kbd { display: none; }
+  .composer[data-variant="embedded"] .composer-chips { flex-wrap: nowrap; }
+  .composer[data-variant="embedded"] .composer-chip:first-of-type { flex: none; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .board-dock-target { animation: board-dock-in var(--motion-short) var(--ease); }
+  @keyframes board-dock-in {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}

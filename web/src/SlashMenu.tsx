@@ -12,20 +12,21 @@ export interface SlashMenuHandle { keyDown: (key: string) => boolean }
 export const SlashMenu = forwardRef<SlashMenuHandle, {
   trigger: SlashTrigger; kind: string; cwd: string; sessionId?: string; listId: string;
   anchor: RefObject<HTMLFormElement | null>;
-  onSelect: (suggestion: Suggestion) => void; onClose: () => void; onActive: (id?: string) => void;
-}>(function SlashMenu({ trigger, kind, cwd, sessionId, listId, onSelect, onClose, onActive, anchor }, ref) {
+  input: RefObject<HTMLTextAreaElement | null>; value: string;
+  onSelect: (suggestion: Suggestion, completeOnly: boolean) => void; onClose: () => void; onActive: (id?: string) => void;
+}>(function SlashMenu({ trigger, kind, cwd, sessionId, listId, onSelect, onClose, onActive, anchor, input, value }, ref) {
   const { value: commands = [], error: commandError } = useComposerCommands(kind, cwd, sessionId);
   const [files, setFiles] = useState<Suggestion[]>([]);
-  const [selected, setSelected] = useState(0);
+  const [selected, setSelected] = useState<number>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const list = useRef<HTMLDivElement>(null);
   const id = useId();
-  const style = useComposerPopover(anchor, true);
-  const rows = sortSuggestions([...filterCommands(commands, trigger), ...files]);
+  const style = useComposerPopover(anchor, true, input, value, trigger.caret);
+  const rows = sortSuggestions([...filterCommands(commands, trigger), ...files], trigger.query);
   useEffect(() => {
     const controller = new AbortController();
-    setFiles([]); setSelected(0); setError("");
+    setFiles([]); setSelected(undefined); setError("");
     const query = trigger.query;
     if (trigger.prefix === "$" || !/[\\/.]|^[a-z]:/i.test(query)) { setLoading(false); return; }
     setLoading(true);
@@ -44,7 +45,8 @@ export const SlashMenu = forwardRef<SlashMenuHandle, {
     }, 120);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [trigger.query, trigger.prefix, cwd]);
-  const index = Math.min(selected, Math.max(0, rows.length - 1));
+  const exact = rows.findIndex(row => row.name.toLowerCase() === trigger.query.toLowerCase());
+  const index = Math.min(selected ?? Math.max(0, exact), Math.max(0, rows.length - 1));
   useEffect(() => {
     onActive(rows.length ? `${id}-${index}` : undefined);
     const element = list.current;
@@ -57,11 +59,12 @@ export const SlashMenu = forwardRef<SlashMenuHandle, {
   }, [index, rows.length, id, onActive]);
   useImperativeHandle(ref, () => ({ keyDown(key) {
     if (key === "Escape") { onClose(); return true; }
-    if (key === "ArrowDown" || key === "ArrowUp") {
-      setSelected((index + (key === "ArrowUp" ? -1 : 1) + rows.length) % (rows.length || 1)); return true;
+    if ((key === "ArrowDown" || key === "ArrowUp") && rows.length) {
+      setSelected((index + (key === "ArrowUp" ? -1 : 1) + rows.length) % rows.length); return true;
     }
-    if (key === "Home" || key === "End") { setSelected(key === "Home" ? 0 : Math.max(0, rows.length - 1)); return true; }
-    if ((key === "Enter" || key === "Tab") && rows.length) { onSelect(rows[index]); return true; }
+    if ((key === "Home" || key === "End") && rows.length) { setSelected(key === "Home" ? 0 : rows.length - 1); return true; }
+    const accept = key === "Tab" || key === "Enter" && (trigger.prefix !== "/" || selected !== undefined || exact >= 0);
+    if (accept && rows.length) { onSelect(rows[index], key === "Tab"); return true; }
     return false;
   } }));
   return createPortal(<div className="slash-menu" style={style} ref={list} id={listId} role="listbox" aria-label={a.suggestions}>
@@ -70,7 +73,7 @@ export const SlashMenu = forwardRef<SlashMenuHandle, {
       return <div key={`${row.group}-${row.source}-${row.path ?? row.name}`}>
       {position === 0 || rows[position - 1].source !== row.source ? <div className="slash-group">{a[row.source]}</div> : null}
       <div role="option" id={`${id}-${position}`} aria-selected={position === index} className="slash-option"
-        onMouseDown={event => event.preventDefault()} onMouseMove={event => { if (event.movementX || event.movementY) setSelected(position); }} onClick={() => onSelect(row)}>
+        onMouseDown={event => event.preventDefault()} onMouseMove={event => { if (event.movementX || event.movementY) setSelected(position); }} onClick={() => onSelect(row, false)}>
         <div className="slash-name"><span>{[...row.name].map((character, offset) => <span key={offset} className={matches.includes(offset) ? "slash-match" : undefined}>{character}</span>)}</span>
           {row.args ? <small>{row.args}</small> : null}</div>
         <span className="slash-source">{a[row.source]}</span><span className="slash-description">{row.description}</span>

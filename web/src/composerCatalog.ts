@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "./data";
+import { conversationApiPath } from "./controlState";
 import type { ComposerCommand, ComposerConfiguration, ComposerModel, JobKind } from "./model";
 
 function composerCatalog<T>(load = (path: string) => api<T>(path)) {
@@ -30,8 +31,8 @@ function composerCatalog<T>(load = (path: string) => api<T>(path)) {
   };
 }
 
-function params(kind: string, cwd: string, sessionId?: string): string {
-  return new URLSearchParams({ kind, cwd, ...(sessionId ? { sessionId } : {}) }).toString();
+function params(kind: string, cwd: string, sessionId?: string, machine?: string): string {
+  return new URLSearchParams({ kind, cwd, ...(sessionId ? { sessionId } : {}), ...(machine ? { machine } : {}) }).toString();
 }
 
 const useModels = composerCatalog<ComposerModel[]>();
@@ -41,17 +42,17 @@ const useConfiguration = composerCatalog(async (path: string) => {
   const value = await api<ComposerConfiguration>(path);
   const query = new URLSearchParams(path.split("?")[1]);
   query.delete("sessionId");
-  directoryDefaults.set(query.toString(), { defaults: value.defaults, effective: value.defaults, ...(value.defaultModel ? { defaultModel: value.defaultModel } : {}) });
+  directoryDefaults.set(query.toString(), { defaults: value.defaults, effective: value.defaults });
   return value;
 });
 
-export function useComposerModels(kind: JobKind, enabled: boolean) {
-  return useModels(enabled ? `/api/models?kind=${kind}` : undefined).value;
+export function useComposerModels(kind: JobKind, enabled: boolean, machine?: string) {
+  return useModels(enabled ? conversationApiPath(`models?kind=${kind}`, machine) : undefined).value;
 }
 
-export function useComposerConfiguration(kind: JobKind, cwd: string, sessionId: string | undefined, enabled: boolean) {
-  const configuration = useConfiguration(enabled ? `/api/composer/configuration?${params(kind, cwd, sessionId)}` : undefined).value;
-  return { configuration, defaults: enabled ? directoryDefaults.get(params(kind, cwd)) : undefined };
+export function useComposerConfiguration(kind: JobKind, cwd: string, sessionId: string | undefined, enabled: boolean, machine?: string) {
+  const configuration = useConfiguration(enabled ? conversationApiPath(`composer/configuration?${params(kind, cwd, sessionId)}`, machine) : undefined).value;
+  return { configuration, defaults: enabled ? directoryDefaults.get(params(kind, cwd, undefined, machine)) : undefined };
 }
 
 export function useComposerCommands(kind: string, cwd: string, sessionId?: string) {

@@ -1,61 +1,71 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Job, JobKind, SessionMeta } from "./model";
+import type { Job, JobKind, MachineMeta, SessionMeta } from "./model";
 import { useCatalog } from "./data";
-import { Composer } from "./Composer";
+import { Composer, JobRetryNotice } from "./Composer";
 import { CopyButton, Markdown, StatusDot } from "./components";
-import { directoryName, sameDirectory } from "./controlState";
+import { directoryName, machineAllowsNewConversation, sameDirectory } from "./controlState";
 import { composerText as c, controlText as t, text } from "./strings";
 import { sessionRelativeTime } from "./utils";
 import { Icon } from "./icons";
 import type { ComposerToken } from "./controlState";
-import { MessageFiles, MessageImages } from "./MessageAttachments";
+import { messageAttachments, MessageFiles, MessageImages } from "./MessageAttachments";
+import { useUnseenCompletion } from "./completionAcknowledgment";
+import { isDelegating, type ChildrenMap } from "./delegatedActivity";
 
-export function StartingConversation({ prompt, job, tokens = [] }: { prompt: string; job?: Job; tokens?: ComposerToken[] }) {
+export function StartingConversation({ prompt, job, tokens = [], cwd, clientRequestId, machine }: {
+  prompt: string; job?: Job; tokens?: ComposerToken[]; cwd?: string; clientRequestId?: string; machine?: string;
+}) {
   const active = !job || job.state === "running" || job.state === "queued";
+  const attachments = messageAttachments({ text: prompt, tokens, cwd, sessionId: job?.sessionId, jobId: job?.id, clientRequestId, machine });
   return <div className="starting-conversation">
     <article className="timeline-block message message-user"><div className="message-main">
-      <MessageImages images={tokens.filter(token => token.item?.type === "image" && token.src).map(token => ({ src: token.src! }))} />
+      <MessageImages images={attachments.images} />
       <p className="message-text">{prompt}</p>
-      <MessageFiles files={tokens.flatMap(token => token.item?.type === "file" ? [{ name: token.name, path: token.item.path }] : [])} />
+      <MessageFiles files={attachments.files} />
     </div></article>
-    {active ? <div className="conversation-starting" role="status"><span className="working-indicator" aria-hidden="true"><i /><i /><i /></span>{c.starting}</div> : null}
+    {active && !job?.retry ? <div className="conversation-starting" role="status"><span className="working-indicator" aria-hidden="true"><i /><i /><i /></span>{c.starting}</div> : null}
     {job?.finalText ? <article className="timeline-block message message-assistant"><div className="message-main"><Markdown value={job.finalText} /></div></article> : null}
-    {job?.error || job?.state === "failed" ? <div className="status-error-card new-conversation-error" role="status"><Icon name="alert" /><span>{job.error || t.failed}</span><CopyButton value={job.error || t.failed} /></div> : null}
+    {job && !job.retry && (job.error || job.state === "failed") ? <div className="status-error-card new-conversation-error" role="status"><Icon name="alert" /><span>{job.error || t.failed}</span><CopyButton value={job.error || t.failed} /></div> : null}
     {job?.state === "cancelled" ? <p className="system-secondary">{t.cancelled}</p> : null}
   </div>;
 }
 
-export function NewConversation({ cwd, kind, directories, localSessions, onLocation, onSelect, onCreated, onBack }: {
-  cwd: string; kind: JobKind; directories: string[]; localSessions: SessionMeta[];
+export function NewConversation({ cwd, kind, directories, target, machine, sessions, sessionChildren, onLocation, onSelect, onCreated, onBack }: {
+  cwd: string; kind: JobKind; directories: string[]; target?: string; machine?: MachineMeta; sessions: SessionMeta[];
+  sessionChildren: ChildrenMap;
   onLocation: (cwd: string, kind: JobKind) => void;
   onSelect: (id: string) => void;
   onCreated: (job: Job, prompt: string, tokens: ComposerToken[]) => void;
   onBack: () => void;
 }) {
   const state = useCatalog();
+  const unseenCompletion = useUnseenCompletion(state.jobs, state.sessions);
   const [starting, setStarting] = useState<string>();
   const [tokens, setTokens] = useState<ComposerToken[]>([]);
+  const [clientRequestId, setClientRequestId] = useState<string>();
   const submittedTokens = useRef<ComposerToken[]>([]);
   const [jobId, setJobId] = useState<string>();
   const job = state.jobs.find(value => value.id === jobId);
-  const recent = useMemo(() => [...localSessions].filter(session => session.empty !== true && sameDirectory(session.cwd, cwd))
-    .sort((a, b) => (b.lastPromptAt || b.startedAt || b.updatedAt || "").localeCompare(a.lastPromptAt || a.startedAt || a.updatedAt || "")).slice(0, 3), [localSessions, cwd]);
+  const recent = useMemo(() => sessions.filter(session => session.empty !== true && sameDirectory(session.cwd, cwd))
+    .sort((a, b) => (b.lastPromptAt || b.startedAt || b.updatedAt || "").localeCompare(a.lastPromptAt || a.startedAt || a.updatedAt || "")).slice(0, 3), [sessions, cwd]);
   const active = starting !== undefined && (!job || job.state === "running" || job.state === "queued");
   useEffect(() => { setStarting(undefined); setJobId(undefined); }, [cwd, kind]);
-  const reason = !state.controlAllowed ? t.denied : state.connection.state !== "connected" ? t.disconnected : !cwd ? t.cwdRequired : active ? t.runningReason : undefined;
+  const remoteReason = target && !machineAllowsNewConversation(machine) ? (machine?.online ? c.remoteReason : c.remoteOffline) : undefined;
+  const reason = !state.controlAllowed ? t.denied : state.connection.state !== "connected" ? t.disconnected : remoteReason ?? (!cwd ? t.cwdRequired : active ? t.runningReason : undefined);
   return <section className={`new-conversation ${starting !== undefined ? "has-started" : ""}`}>
-    <header className="new-conversation-header"><button type="button" className="mobile-back" aria-label={text.back} onClick={onBack}><Icon name="arrowLeft" /></button>
-      <h1>{c.newConversation}</h1><span className="mono" title={cwd}>{cwd}</span>{cwd ? <CopyButton value={cwd} /> : null}</header>
+    <button type="button" className="mobile-back" aria-label={text.back} onClick={onBack}><Icon name="arrowLeft" /></button>
     <div className="new-conversation-body">
-      {starting !== undefined ? <StartingConversation prompt={starting} job={job} tokens={tokens} /> : <h2>{c.startIn.replace("{dir}", directoryName(cwd))}</h2>}
+      {starting !== undefined ? <StartingConversation prompt={starting} job={job} tokens={tokens} cwd={cwd} clientRequestId={clientRequestId} machine={target} /> : <h2>{c.startIn.replace("{dir}", directoryName(cwd))}</h2>}
       <div className="new-conversation-composer">
-        <Composer kind={kind} cwd={cwd} directories={directories} allowed={state.controlAllowed && !state.controlError}
+        {job?.retry ? <JobRetryNotice key={job.retry.nextRetryAt} id={job.id} retry={job.retry}
+          writable={state.controlAllowed && !state.controlError && state.connection.state === "connected" && !remoteReason} showStop /> : null}
+        <Composer kind={kind} cwd={cwd} directories={directories} target={target} machine={machine} allowed={state.controlAllowed && !state.controlError && !remoteReason}
           disabledReason={reason} running={active} onLocation={onLocation} autoFocus
-          onStarting={(prompt, tokens) => { submittedTokens.current = tokens; setStarting(prompt); setTokens(tokens); }} onFailed={() => setStarting(undefined)}
+          onStarting={(prompt, tokens, requestId) => { submittedTokens.current = tokens; setStarting(prompt); setTokens(tokens); setClientRequestId(requestId); }} onFailed={() => setStarting(undefined)}
           onCreated={created => { setJobId(created.id); onCreated(created, created.prompt, submittedTokens.current); }} />
       </div>
       {starting === undefined && recent.length ? <nav className="new-conversation-recents" aria-label={c.recentSessions}>{recent.map(session => <button type="button" key={session.sessionId} onClick={() => onSelect(session.sessionId)}>
-        <StatusDot status={session.status} visible={session.status !== "idle"} /><span>{session.title || text.untitled}</span><time>{sessionRelativeTime(session.updatedAt || session.startedAt, Date.now())}</time>
+        <StatusDot status={session.status} stale={session.stale} delegating={isDelegating(session, sessionChildren)} completed={unseenCompletion(session)} /><span>{session.title || text.untitled}</span><time>{sessionRelativeTime(session.updatedAt || session.startedAt, Date.now())}</time>
       </button>)}</nav> : null}
     </div>
   </section>;
