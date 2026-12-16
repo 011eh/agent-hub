@@ -238,6 +238,7 @@ export class HubStore {
     } else row = save();
     const meta = job.sessionId ? this.sessions.get(job.sessionId) : undefined;
     if (job.sessionId) {
+      if (job.tag?.trim() && !this.jobTitles.get(job.sessionId)) this.jobTitles.set(job.sessionId, job.tag.trim().slice(0, 120));
       const settings = {};
       for (const saved of this.listSessionJobs(job.sessionId).reverse()) Object.assign(settings, controlSettings(saved));
       this.sessionSettings.set(job.sessionId, settings);
@@ -358,6 +359,18 @@ export class HubStore {
     this.upsertSession({ ...meta, uncollectedCodexResults: results.length ? results : undefined });
   }
 
+  private jobTitles = new Map<string, string | null>();
+
+  /** Tag of the first dispatch job that created this session; null when it has none. */
+  private jobTitle(sessionId: string): string | null {
+    let title = this.jobTitles.get(sessionId);
+    if (title === undefined) {
+      title = this.listSessionJobs(sessionId).reverse().find(job => job.tag?.trim())?.tag?.trim().slice(0, 120) ?? null;
+      this.jobTitles.set(sessionId, title);
+    }
+    return title;
+  }
+
   upsertSession(meta: SessionMeta): void {
     const previousStart = this.persistedTurnStarts.get(meta.sessionId);
     const start = meta.lastTurnStartedAt ? Date.parse(meta.lastTurnStartedAt) : NaN;
@@ -370,6 +383,9 @@ export class HubStore {
       meta = { ...meta, lastTurnStartedAt, uncollectedCodexResults };
     }
     if (this.sessionSettings.has(meta.sessionId)) meta = { ...meta, controlSettings: this.sessionSettings.get(meta.sessionId) };
+    // A dispatch tag names the session, since prompt-derived titles look identical across delegated tasks.
+    const jobTitle = this.jobTitle(meta.sessionId);
+    if (jobTitle && meta.title !== jobTitle) meta = { ...meta, title: jobTitle };
     // The first source snapshot replaces the restored row, including omitted optional fields.
     const stored = this.sessions.get(meta.sessionId);
     const previous = stored?.staleReason === "cached" && meta.staleReason !== "cached" ? undefined : stored;
