@@ -9,9 +9,10 @@
   "fake": true,
   "dispatch": {
     "maxConcurrent": 0, "retry": 3, "claudeIdleMinutes": 30,
+    "directReportMinutes": 30,
+    "codexResultCommand": "node \"$HOME/.claude/skills/cli-agents/scripts/codex-run.mjs\" --wait",
     "codex": { "approvalPolicy": "on-request", "sandbox": "workspace-write" }
   },
-  "control": { "lan": false },
   "sources": {},
   "contextWindows": {},
   "directoryFilters": { "collapse": [], "hide": [] },

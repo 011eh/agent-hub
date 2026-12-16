@@ -52,7 +52,21 @@ function Test-HubListener {
 
 if (-not (Test-HubListener $Port)) {
   $node = Get-Command node.exe -ErrorAction Stop
-  Start-Process -FilePath $node.Source -ArgumentList "src/main.ts" -WorkingDirectory $projectRoot -WindowStyle Hidden | Out-Null
+  $logs = Join-Path $projectRoot "data"
+  New-Item -ItemType Directory -Path $logs -Force | Out-Null
+  # Start-Process truncates redirected logs; keep the previous run's output for crash analysis.
+  foreach ($name in @("hub.out.log", "hub.err.log")) {
+    $current = Join-Path $logs $name
+    if ((Test-Path -LiteralPath $current) -and (Get-Item -LiteralPath $current).Length -gt 0) {
+      Move-Item -LiteralPath $current -Destination (Join-Path $logs ($name -replace "\.log$", ".prev.log")) -Force
+    }
+  }
+  New-Item -ItemType Directory -Path (Join-Path $logs "reports") -Force | Out-Null
+  # The watchdog starts node, restarts it after abnormal exits and records every exit code in data\watch.log.
+  $watcher = Join-Path $PSScriptRoot "watch-agenthub.ps1"
+  $shell = (Get-Command powershell.exe -ErrorAction Stop).Source
+  Start-Process -FilePath $shell -WorkingDirectory $projectRoot -WindowStyle Hidden `
+    -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$watcher`" -Port $Port" | Out-Null
 
   $ready = $false
   for ($attempt = 0; $attempt -lt 30; $attempt++) {
@@ -64,8 +78,6 @@ if (-not (Test-HubListener $Port)) {
   }
 
   if (-not $ready) {
-    throw "AgentHub did not start on 127.0.0.1:$Port. Check the remote project configuration and Node.js installation."
+    throw "AgentHub did not start on localhost:$Port. Check data\hub.err.log, the project configuration and the Node.js installation."
   }
 }
-
-Start-Process "http://127.0.0.1:$Port"

@@ -53,7 +53,8 @@ $tarArguments = @(
   "--exclude=.git", "--exclude=*/.git",
   "--exclude=node_modules", "--exclude=*/node_modules",
   "--exclude=data", "--exclude=./data",
-  "--exclude=.env", "--exclude=agenthub.config.json", "--exclude=wheelhouse.config.json", "--exclude=agent-hub.config.json", "--exclude=agent-hub.config.json.bak",
+  "--exclude=.env", "--exclude=agenthub.config.json", "--exclude=wheelhouse.config.json", "--exclude=agent-hub.config.json", "--exclude=*.config.json.bak",
+  "--exclude=.claude", "--exclude=.idea", "--exclude=.tmp-*",
   "--exclude=.claude-rewind-probe.mjs", "--exclude=.codex-briefs", "--exclude=NUL", "--exclude=*/NUL",
   "--exclude=*.log",
   "--exclude=web/test-results", "--exclude=web/playwright-report",
@@ -88,19 +89,16 @@ try {
 } finally {
   Pop-Location
 }
-foreach (`$name in @('AgentHub.lnk', 'Wheelhouse.lnk', 'agent-hub.lnk')) {
-  `$remoteShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) `$name
-  if (Test-Path -LiteralPath `$remoteShortcut) { Remove-Item -LiteralPath `$remoteShortcut -Force }
-}
+& (Join-Path `$destination 'scripts\install-start-menu.ps1')
 "@
   $encodedRemoteScript = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($remoteScript))
   $remoteCommand = "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encodedRemoteScript"
 
-  Write-Host "Installing remote dependencies and removing the old remote shortcut..."
+  Write-Host "Installing remote dependencies and the remote Start Menu shortcut..."
   Invoke-CheckedCommand "ssh" @("-T", $RemoteHost, $remoteCommand)
   Write-Host "Creating the local Start Menu shortcut..."
   & (Join-Path $PSScriptRoot "install-start-menu.ps1")
-  Write-Host "Deployment complete. Use the local AgentHub shortcut to monitor the remote machine."
+  Write-Host "Deployment complete. Restart the remote hub to load the new backend code."
 }
 finally {
   Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue

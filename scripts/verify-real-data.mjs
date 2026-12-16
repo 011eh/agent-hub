@@ -40,7 +40,10 @@ for (const [kind, options] of Object.entries(config.sources)) {
     try { await copyFile(spool, snapshot); } catch (error) { if (error.code !== "ENOENT") throw error; }
     Object.assign(isolated, { dataDir: join(root, "data"), spoolPath: snapshot });
   }
-  if (kind === "codex") isolated.statePath = join(root, "data", "codex.sqlite");
+  if (kind === "codex") {
+    isolated.statePath = join(root, "data", "codex.sqlite");
+    isolated.appServer = { ...isolated.appServer, autoStart: false };
+  }
   config.sources[kind] = isolated;
 }
 const configPath = join(root, "config.json");
