@@ -78,6 +78,8 @@
 .job-result summary { gap: 5px; }
 .system-attention { border-color: color-mix(in srgb, var(--waiting) 55%, var(--border)); background: color-mix(in srgb, var(--waiting) 7%, var(--surface)); }
 .system-attention ul { display: grid; gap: 7px; margin: 0; padding-left: 18px; color: var(--text-2); font-size: var(--font-small); }
+.system-failed-job { min-width: 0; }
+.system-failed-job > .system-truncate { display: block; width: fit-content; max-width: 100%; }
 .system-attention a { color: inherit; }
 .system-process-line { display: flex; flex-wrap: wrap; gap: 8px 18px; color: var(--text-2); font-size: var(--font-small); }
 .system-process-line span { min-width: 0; overflow-wrap: anywhere; }

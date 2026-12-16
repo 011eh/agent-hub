@@ -135,7 +135,13 @@ function Status({ data, hiddenEmpty, machines, jobs, sessions }: { data: SystemH
     {attention.length || offlinePeers.length || failedJobs.length ? <Section title={s.attention} className="system-attention"><ul>
       {attention.map(item => <li key={`${item.machine}:${item.kind}:${item.windowMinutes}`}>{s.lowQuota} · {machineDisplayName(machines.find(value => value.name === item.machine), item.machine)} · {item.kind} · {Math.max(0, item.remaining).toFixed(1)}%</li>)}
       {offlinePeers.map(peer => <li key={`peer:${peer.name}`}>{peer.errorCategory === "timeout" ? s.timeout : s.offline} · {machineDisplayName(peer)}</li>)}
-      {failedJobs.map(job => <li key={`job:${job.id}`}>{job.sessionId ? <a href={`#/s/${encodeURIComponent(job.sessionId)}`}>{s.recentFailedJobs} · {job.prompt}</a> : <span>{s.recentFailedJobs} · {job.prompt}</span>}</li>)}
+      {failedJobs.map(job => {
+        const label = `${s.recentFailedJobs} · ${job.prompt}`;
+        return <li key={`job:${job.id}`} className="system-failed-job">
+          {job.sessionId ? <a className="system-truncate" title={label} href={`#/s/${encodeURIComponent(job.sessionId)}`}>{label}</a>
+            : <span className="system-truncate" title={label}>{label}</span>}
+        </li>;
+      })}
     </ul></Section> : null}
     <Section title={s.process} aside={<div className="system-process-heading-aside"><State ok>{s.online}</State><ProcessControls health={data} /></div>}>
       <div className="system-process-line">

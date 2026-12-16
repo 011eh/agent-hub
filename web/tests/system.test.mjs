@@ -139,7 +139,8 @@ test("status surfaces low quota, offline peers, failed jobs and titled Codex sub
   const context = await browser.newContext({ locale: "zh-CN", viewport: { width: 1200, height: 850 } });
   const page = await context.newPage();
   t.after(async () => { await context.close(); await browser.close(); await server.close(); store.close(); });
-  const failedJob = { id: "failed-status-job", kind: "codex", state: "failed", prompt: "Recent failed status job", sessionId, attempts: 1, createdAt: now, endedAt: now };
+  const failedJob = { id: "failed-status-job", kind: "codex", state: "failed", prompt: "Recent failed status job\n".repeat(100), sessionId, attempts: 1, createdAt: now, endedAt: now };
+  const unlinkedJob = { ...failedJob, id: "unlinked", sessionId: undefined, prompt: "x".repeat(2000) };
   const health = {
     ok: true, pid: 100, machine: "test", machineLabel: "开发机器", hostname: "test-host", version: "test-version", startedAt: now,
     sources: [], uptimeMs: 1000, rss: 1024 * 1024, limits: [{ machine: "test", kind: "codex", primary: { usedPercent: 85, windowMinutes: 300 }, secondary: { usedPercent: 30, windowMinutes: 10080 }, updatedAt: now }],
@@ -149,12 +150,27 @@ test("status surfaces low quota, offline peers, failed jobs and titled Codex sub
   };
   await page.route("**/api/health", route => route.fulfill({ json: health }));
   await page.route("**/api/limits", route => route.fulfill({ json: health.limits }));
-  await page.route(/\/api\/jobs(?:\?.*)?$/, route => route.fulfill({ json: [failedJob] }));
+  await page.route(/\/api\/jobs(?:\?.*)?$/, route => route.fulfill({ json: [failedJob, unlinkedJob] }));
   await page.goto(`http://127.0.0.1:${port}/#/system/status`);
   await page.getByRole("heading", { name: "需要注意", exact: true }).waitFor();
-  await page.locator(".system-attention li").nth(2).waitFor();
-  assert.equal(await page.locator(".system-attention li").count(), 3);
+  await page.locator(".system-attention li").nth(3).waitFor();
+  assert.equal(await page.locator(".system-attention li").count(), 4);
   assert.match(await page.locator(".system-attention").innerText(), /额度低于 20%.*开发机器.*15\.0%/);
+  const linked = page.locator(".system-attention li > a");
+  const unlinked = page.locator(".system-attention li > span");
+  assert.equal(await linked.getAttribute("href"), `#/s/${encodeURIComponent(sessionId)}`);
+  for (const width of [1200, 390]) {
+    await page.setViewportSize({ width, height: 850 });
+    for (const [notice, job] of [[linked, failedJob], [unlinked, unlinkedJob]]) {
+      assert.ok((await notice.getAttribute("title")).endsWith(job.prompt));
+      assert.ok(await notice.evaluate(element => {
+        const style = getComputedStyle(element);
+        return style.textOverflow === "ellipsis" && element.scrollWidth > element.clientWidth
+          && element.clientHeight <= Math.ceil(parseFloat(style.lineHeight))
+          && element.getBoundingClientRect().right <= innerWidth;
+      }));
+    }
+  }
   await page.locator(".quota-low").waitFor();
   const peers = page.locator(".system-section").filter({ has: page.getByRole("heading", { name: "节点", exact: true }) });
   await peers.locator(".system-peer").waitFor();
@@ -163,7 +179,7 @@ test("status surfaces low quota, offline peers, failed jobs and titled Codex sub
   await threadLink.waitFor();
   assert.equal(await threadLink.innerText(), "Subscribed thread title");
   assert.equal(await threadLink.getAttribute("href"), `#/s/${encodeURIComponent(sessionId)}`);
-  assert.match(await page.locator(".system-codex .system-state").innerText(), /未信任/);
+  assert.match(await page.locator(".system-codex .system-state.is-error").innerText(), /未信任/);
   assert.match(await page.locator(".system-two-columns").last().innerText(), /在 Codex 中运行 \/hooks/);
   assert.match(await page.locator(".system-process-line").innerText(), /PID 100[\s\S]*运行时间 0分 1秒[\s\S]*RSS 内存 1 MB/);
 });
