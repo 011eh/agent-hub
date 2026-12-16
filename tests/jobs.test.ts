@@ -1882,6 +1882,71 @@ test("a finished child job waits in the parent's queue while the parent is busy"
   await waitJob(store, report.id);
 });
 
+test("reading a queued automatic report withdraws it from a busy parent", async t => {
+  const { source, store, runner } = fixture(t);
+  const parentId = "local:codex:session:read-busy-parent";
+  store.upsertSession({ sessionId: parentId, machine: "local", kind: "codex", nativeId: "session:read-busy-parent", status: "running", capabilities: source.capabilities });
+  const child = runner.dispatch({ ...request("child work"), parentSessionId: parentId });
+  await waitJob(store, child.id, job => !!job.sessionId);
+  source.complete(runner.get(child.id).sessionId!.slice("local:codex:".length), { outcome: "completed", finalText: "child result" });
+  await waitJob(store, child.id);
+  const finished = store.getJob(child.id)!;
+  const report = store.getJob(finished.parentReportJobId!)!;
+  assert.equal(report.state, "queued");
+  store.markJobReport(child.id, "read");
+  await waitJob(store, report.id);
+  assert.equal(store.getJob(report.id)?.state, "cancelled");
+  assert.deepEqual(source.sends, []);
+});
+
+test("get_job read recalls an already forwarded report from a busy Claude parent", async t => {
+  const { source, store, runner } = fixture(t, 1, 3, [0, 0, 0], "claude");
+  const parentId = "local:claude:session:forwarded-report-parent";
+  store.upsertSession({ sessionId: parentId, machine: "local", kind: "claude", nativeId: "session:forwarded-report-parent", status: "running", capabilities: source.capabilities });
+  const endedAt = new Date().toISOString();
+  const child: Job = { id: "reported-child", kind: "claude", state: "completed", prompt: "child", attempts: 1,
+    createdAt: endedAt, endedAt, parentSessionId: parentId, parentReportState: "direct", parentReportJobId: "report-job" };
+  const report: Job = { id: "report-job", kind: "claude", state: "running", prompt: "A delegated hub job finished", attempts: 1,
+    createdAt: endedAt, startedAt: endedAt, sessionId: parentId, reportForJobId: child.id,
+    forwardedInput: { uuid: "native-report-input", priority: "later" } };
+  store.saveJob(child); store.saveJob(report);
+  let recallCount = 0;
+  let release!: (withdrawn: boolean) => void;
+  const gate = new Promise<boolean>(resolve => { release = resolve; });
+  source.control.cancelInput = async (_nativeId, uuid) => { assert.equal(uuid, "native-report-input"); recallCount++; return gate; };
+  store.append({ sessionId: parentId, seq: 1, ts: new Date(Date.now() + 1000).toISOString(), type: "tool_call", callId: "parent-get-child",
+    name: "mcp__agenthub__get_job", server: "agenthub", input: { id: child.id } });
+  await waitForCondition(() => recallCount === 1);
+  for (let seq = 2; seq <= 4; seq++) store.upsertSession({ ...store.sessions.get(parentId)!, updatedAt: new Date(Date.now() + seq).toISOString() });
+  await delay(0);
+  assert.equal(recallCount, 1);
+  release(true);
+  await waitJob(store, report.id);
+  assert.equal(store.getJob(report.id)?.state, "cancelled");
+  assert.equal(store.getJob(child.id)?.parentReportState, "read");
+});
+
+test("get_job read quietly leaves an already-consumed forwarded report alone", async t => {
+  const { source, store, runner } = fixture(t, 1, 3, [0, 0, 0], "claude");
+  const parentId = "local:claude:session:consumed-report-parent";
+  store.upsertSession({ sessionId: parentId, machine: "local", kind: "claude", nativeId: "session:consumed-report-parent", status: "running", capabilities: source.capabilities });
+  const endedAt = new Date().toISOString();
+  const child: Job = { id: "consumed-child", kind: "claude", state: "completed", prompt: "child", attempts: 1,
+    createdAt: endedAt, endedAt, parentSessionId: parentId, parentReportState: "direct", parentReportJobId: "consumed-report" };
+  const report: Job = { id: "consumed-report", kind: "claude", state: "running", prompt: "A delegated hub job finished", attempts: 1,
+    createdAt: endedAt, startedAt: endedAt, sessionId: parentId, reportForJobId: child.id,
+    forwardedInput: { uuid: "consumed-input", priority: "later", consumed: true } };
+  store.saveJob(child); store.saveJob(report);
+  let recallCount = 0;
+  source.control.cancelInput = async () => { recallCount++; return true; };
+  store.append({ sessionId: parentId, seq: 1, ts: new Date(Date.now() + 1000).toISOString(), type: "tool_call", callId: "parent-get-consumed-child",
+    name: "mcp__agenthub__get_job", server: "agenthub", input: { id: child.id } });
+  await delay(0);
+  assert.equal(recallCount, 0);
+  assert.equal(store.getJob(report.id)?.state, "running");
+  await runner.stop();
+});
+
 test("automatic completion reports allow a closed parent terminal", async t => {
   const { source, store, runner } = fixture(t);
   const parentId = "local:codex:session:closed-terminal-parent";

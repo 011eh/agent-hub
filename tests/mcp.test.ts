@@ -137,11 +137,14 @@ test("MCP get_resume_context returns a compact continuation handoff", async t =>
   hub.store.append({ sessionId: hub.id, seq: 2, ts: "2026-12-09T10:00:01.000Z", type: "tool_call", callId: "call-1", name: "command", input: { command: "npm test", cwd: "D:/repo" } });
   hub.store.append({ sessionId: hub.id, seq: 3, ts: "2026-12-09T10:00:02.000Z", type: "tool_call_update", callId: "call-1", status: "completed", output: "1 failed" });
   hub.store.append({ sessionId: hub.id, seq: 4, ts: "2026-12-09T10:00:03.000Z", type: "message", role: "assistant", text: "The test fails in the parser." });
+  hub.store.append({ sessionId: hub.id, seq: 5, ts: "2026-12-09T10:00:04.000Z", type: "message", role: "user",
+    text: "A delegated hub job finished. Job id: child-1. State: completed. finalText: result\nCall get_job with id child-1 for the full result. This agy job has no child session context.",
+    injected: { kind: "delegated_report", label: "任务回报" } });
   const context = await call(client, "get_resume_context", { id: hub.id });
   assert.equal(context.session.id, hub.id);
   assert.equal(context.lastUserMessage.text, "Inspect the failing test");
   assert.equal(context.lastAssistantMessage.text, "The test fails in the parser.");
-  assert.deepEqual(context.recentEvents.map((event: { type: string }) => event.type), ["message", "tool_call", "tool_call_update", "message"]);
+  assert.deepEqual(context.recentEvents.map((event: { type: string }) => event.type), ["message", "tool_call", "tool_call_update", "message", "message"]);
   assert.equal(context.recentEvents[1].input, undefined);
   assert.match(context.note, /dispatch/);
   assert.match((await call(client, "get_session", { id: hub.id })).note, /get_resume_context/);

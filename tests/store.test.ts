@@ -8,7 +8,30 @@ import { JobRunner } from "../src/core/jobs.ts";
 import { FakeSource } from "../src/sources/fake/index.ts";
 import { SourceRuntime } from "../src/core/runtime.ts";
 import { meta, message } from "./helpers.ts";
-import type { AgentSource } from "../src/model/index.ts";
+import type { AgentSource, Job } from "../src/model/index.ts";
+
+test("only a successful parent cancel_job event suppresses a cancelled child report", () => {
+  const store = new HubStore(":memory:");
+  const parentSessionId = meta("local", "parent").sessionId;
+  store.upsertSession(meta("local", "parent"));
+  let seq = 0;
+  const save = (id: string, endedAt: string) => store.saveJob({ id, kind: "claude", state: "cancelled", prompt: "child", attempts: 1,
+    createdAt: endedAt, endedAt, parentSessionId });
+  const event = (id: string, callId: string, ts: string, type: "tool_call" | "tool_call_update", status?: "completed" | "failed") =>
+    store.append({ sessionId: parentSessionId, seq: ++seq, ts, type,
+      ...(type === "tool_call" ? { callId, name: "mcp__agenthub__cancel_job", server: "agenthub", input: { id } } : { callId, status }) } as never);
+  try {
+    const end = new Date().toISOString();
+    save("ok", end); save("denied", end);
+    event("ok", "call-ok", end, "tool_call");
+    event("ok", "call-ok", new Date(Date.now() + 1).toISOString(), "tool_call_update", "completed");
+    event("denied", "call-denied", end, "tool_call");
+    event("denied", "call-denied", new Date(Date.now() + 1).toISOString(), "tool_call_update", "failed");
+    assert.equal(store.parentCancelledJob("ok", parentSessionId, end), true);
+    assert.equal(store.parentCancelledJob("denied", parentSessionId, end), false);
+    assert.equal(store.parentCancelledJob("ok", "other-parent", end), false);
+  } finally { store.close(); }
+});
 
 test("store pages ring and sqlite with exclusive cursors and monotonic sequences", async () => {
   const session = meta("local", "native:with:colons");
@@ -27,6 +50,21 @@ test("store pages ring and sqlite with exclusive cursors and monotonic sequences
     assert.equal((await store.readEvents(session.sessionId, 6)).nextCursor, 6);
     await assert.rejects(store.readEvents(session.sessionId, -1), /since/);
     await assert.rejects(store.readEvents(session.sessionId, 0, 0), /limit/);
+  } finally { store.close(); }
+});
+
+test("job lookups by parent, session and report use expression indexes", () => {
+  const store = new HubStore(":memory:");
+  try {
+    for (const [field, index] of [["parentSessionId", "job_parent_session"], ["sessionId", "job_session"], ["reportForJobId", "job_report_for"]] as const) {
+      const plan = store["db"].prepare(`EXPLAIN QUERY PLAN SELECT rowid, body FROM jobs WHERE json_extract(body, '$.${field}')=? ORDER BY rowid DESC`).all("session");
+      assert.match(plan.map(row => String(row.detail)).join(" "), new RegExp(index));
+    }
+    for (let i = 0; i < 100; i++) store.saveJob({ id: `child-${i}`, kind: "codex", state: "completed", prompt: "", parentSessionId: i % 10 ? "other" : "parent", sessionId: `session-${i % 7}` } as Job);
+    assert.equal(store.listChildJobs("parent").length, 10);
+    assert.equal(store.listSessionJobs("session-1").length, 15);
+    store.saveJob({ id: "report", kind: "codex", state: "queued", prompt: "", reportForJobId: "child-0" } as Job);
+    assert.equal(store.jobReportFor("child-0")?.id, "report");
   } finally { store.close(); }
 });
 

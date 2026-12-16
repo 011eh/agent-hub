@@ -102,7 +102,18 @@ export class HubStore {
       this.metadataJson.set(sessionId, JSON.stringify(next));
       this.notifySession(next, meta.status);
     }
-    if (event.type !== "tool_call" || !/(?:^|__)get_job$/.test(event.name) ||
+    if (event.type === "tool_call_update") {
+      const key = `${event.sessionId}:${event.callId}`;
+      const pending = this.parentCancelCalls.get(key);
+      if (!pending || !["completed", "failed"].includes(event.status ?? "")) return;
+      this.parentCancelCalls.delete(key);
+      if (event.status === "failed") return;
+      this.parentCancels.set(pending.jobId, { parentSessionId: pending.parentSessionId, at: pending.at });
+      const job = this.getJob(pending.jobId);
+      if (job?.state === "cancelled" && job.endedAt && Date.parse(pending.at) <= Date.parse(job.endedAt)) this.markJobReport(pending.jobId, "read", undefined, pending.at);
+      return;
+    }
+    if (event.type !== "tool_call" ||
       !(/^mcp__(?:agenthub|wheelhouse|agent-hub)__/.test(event.name) || ["agenthub", "wheelhouse", "agent-hub"].includes(event.server ?? ""))) return;
     const input = event.input as { id?: unknown; json?: unknown } | null | undefined;
     let id = typeof input?.id === "string" ? input.id : undefined;
@@ -113,11 +124,23 @@ export class HubStore {
       } catch { /* tool input may be truncated */ }
     }
     if (!id) return;
+    if (/(?:^|__)cancel_job$/.test(event.name)) {
+      const job = this.getJob(id);
+      if (job?.parentSessionId === event.sessionId) {
+        this.parentCancelCalls.set(`${event.sessionId}:${event.callId}`, { jobId: id, parentSessionId: event.sessionId, at: event.ts });
+      }
+      return;
+    }
+    if (!/(?:^|__)get_job$/.test(event.name)) return;
     const job = this.getJob(id);
     if (!job || job.parentSessionId !== event.sessionId || !["completed", "failed", "cancelled"].includes(job.state) || !job.endedAt) return;
     const readAt = Date.parse(event.ts), endedAt = Date.parse(job.endedAt);
     if (!Number.isFinite(readAt) || readAt < endedAt) return;
     this.markJobReport(id, "read", undefined, event.ts);
+  }
+  parentCancelledJob(id: string, parentSessionId: string, endedAt: string): boolean {
+    const cancel = this.parentCancels.get(id);
+    return cancel?.parentSessionId === parentSessionId && Number.isFinite(Date.parse(cancel.at)) && Date.parse(cancel.at) <= Date.parse(endedAt);
   }
   readonly sessions = new Map<string, SessionMeta>();
   private sessionParents = new Map<string, string>();
@@ -132,6 +155,8 @@ export class HubStore {
   private sessionListeners = new Set<SessionListener>();
   private sessionRemovalListeners = new Set<(sessionId: string) => void>();
   private jobListeners = new Set<(job: Job) => void>();
+  private parentCancels = new Map<string, { parentSessionId: string; at: string }>();
+  private parentCancelCalls = new Map<string, { jobId: string; parentSessionId: string; at: string }>();
   private metadataJson = new Map<string, string>();
   private legacyHistory = new Set<string>();
   private pending = new Map<string, HubEvent>();
@@ -157,6 +182,9 @@ export class HubStore {
       CREATE TABLE IF NOT EXISTS session_images (session_id TEXT NOT NULL, idx INTEGER NOT NULL, path TEXT NOT NULL, event_seq INTEGER NOT NULL, slot INTEGER NOT NULL,
         PRIMARY KEY(session_id, idx), UNIQUE(session_id, event_seq, slot));
       CREATE INDEX IF NOT EXISTS job_states ON jobs(state);
+      CREATE INDEX IF NOT EXISTS job_parent_session ON jobs(json_extract(body, '$.parentSessionId'));
+      CREATE INDEX IF NOT EXISTS job_session ON jobs(json_extract(body, '$.sessionId'));
+      CREATE INDEX IF NOT EXISTS job_report_for ON jobs(json_extract(body, '$.reportForJobId'));
       CREATE TABLE IF NOT EXISTS events (
         session_id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, snapshot_item TEXT,
         PRIMARY KEY (session_id, seq)
@@ -290,6 +318,11 @@ export class HubStore {
 
   listChildJobs(parentSessionId: string): Job[] {
     return this.prepare("SELECT rowid, body FROM jobs WHERE json_extract(body, '$.parentSessionId')=? ORDER BY rowid DESC").all(parentSessionId).map(readJob);
+  }
+
+  jobReportFor(id: string): Job | undefined {
+    const row = this.prepare("SELECT rowid, body FROM jobs WHERE json_extract(body, '$.reportForJobId')=? ORDER BY rowid DESC LIMIT 1").get(id);
+    return row ? readJob(row) : undefined;
   }
 
   /** Jobs of one session, newest first, without parsing every job in the table. */

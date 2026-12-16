@@ -113,6 +113,7 @@ export class JobRunner {
   private started = false;
   private stopped = false;
   private unsubscribeSessions?: () => void;
+  private reportRecalls = new Map<string, Promise<void>>();
 
   constructor(store: HubStore, config: Pick<HubConfig, "machine" | "dispatch"> & { fake?: boolean }, options: JobRunnerOptions = {}) {
     this.store = store;
@@ -149,13 +150,18 @@ export class JobRunner {
         this.externalEffectiveSettings.delete(meta.sessionId);
       }
       for (const active of this.active.values()) active.completeExternal?.(meta);
-      for (const job of this.store.listJobs(undefined, Number.MAX_SAFE_INTEGER)) {
-        if (job.parentSessionId !== meta.sessionId || job.parentReportState !== "read" || !job.parentReportJobId) continue;
+      const childJobs = this.store.listChildJobs(meta.sessionId);
+      for (const job of childJobs) {
+        if (job.parentReportState !== "read" || !job.parentReportJobId) continue;
         const report = this.store.getJob(job.parentReportJobId);
-        if (report?.state === "queued") this.cancelQueued(report);
+        if (!report || report.state === "completed" || report.state === "failed" || report.state === "cancelled") continue;
+        if (!this.reportRecalls.has(report.id)) {
+          const recall = this.unqueue(report.id).then(() => undefined, () => undefined).finally(() => this.reportRecalls.delete(report.id));
+          this.reportRecalls.set(report.id, recall);
+        }
       }
       if (meta.terminal?.state === "closed") {
-        for (const job of this.store.listChildJobs(meta.sessionId)) {
+        for (const job of childJobs) {
           if (job.parentReportState === "reminder" && job.parentReportWaitForTerminalClose && ["completed", "failed", "cancelled"].includes(job.state)) {
             this.reportFinishedJob(job);
           }
@@ -1209,8 +1215,13 @@ export class JobRunner {
   private finish(job: Job, state: JobState, exitCode: number, error?: string, members?: Job[]): void {
     Object.assign(job, { state, exitCode, endedAt: new Date().toISOString(), error, retry: undefined });
     const completedMembers = members ?? this.active.get(job.id)?.mergedJobs ?? [];
-    if (job.parentSessionId && !job.reportForJobId && !job.parentReportState) job.parentReportState = "pending";
-    for (const member of completedMembers) if (member.parentSessionId && !member.parentReportState) member.parentReportState = "pending";
+    if (job.parentSessionId && state === "cancelled" && job.endedAt && this.store.parentCancelledJob(job.id, job.parentSessionId, job.endedAt)) {
+      job.parentReportState = "handled";
+    } else if (job.parentSessionId && !job.reportForJobId && !job.parentReportState) job.parentReportState = "pending";
+    for (const member of completedMembers) {
+      if (member.parentSessionId && state === "cancelled" && member.endedAt && this.store.parentCancelledJob(member.id, member.parentSessionId, member.endedAt)) member.parentReportState = "handled";
+      else if (member.parentSessionId && !member.parentReportState) member.parentReportState = "pending";
+    }
     this.saveRunningJob(job, completedMembers);
     this.reportFinishedJob(job);
     for (const member of completedMembers) this.reportFinishedJob(member);
@@ -1224,7 +1235,7 @@ export class JobRunner {
     if (parent?.machine !== this.machine && !current.parentSessionId.startsWith(`${this.machine}:`)) return;
 
     // Reconcile a persisted report input before re-evaluating the elapsed-time window.
-    const existing = this.store.listJobs(undefined, Number.MAX_SAFE_INTEGER).find(candidate => candidate.reportForJobId === current.id);
+    const existing = this.store.jobReportFor(current.id);
     if (existing) {
       this.store.markJobReport(current.id, "direct", existing.id);
       return;
