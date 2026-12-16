@@ -1,7 +1,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { HubStore } from "../src/core/store.ts";
 import { HubHttpServer } from "../src/http/server.ts";
@@ -115,7 +115,7 @@ test("busy terminals reject follow-up HTTP requests with and without consent on 
   assert.equal(f.sends.length, 1);
 });
 
-test("uploads round-trip bytes and MIME, survive new service instances and enforce size and local read access", async t => {
+test("uploads round-trip bytes and MIME, survive new service instances and enforce size and LAN authentication", async t => {
   const f = await fixture(t);
   const bytes = Buffer.from("synthetic PNG bytes");
   const uploaded = await fetch(`${f.url}/api/uploads?name=..%2Fphoto.png`, { method: "POST", headers: { "content-type": "image/png" }, body: bytes });
@@ -130,14 +130,15 @@ test("uploads round-trip bytes and MIME, survive new service instances and enfor
   const response = await fetch(`${f.url}/api/uploads/${upload.id}`);
   assert.equal(response.headers.get("content-type"), "image/png");
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
-  assert.equal((await fetch(`${f.lan}/api/uploads/${upload.id}?token=test-token`)).status, 403);
+  assert.deepEqual(Buffer.from(await (await fetch(`${f.lan}/api/uploads/${upload.id}?token=test-token`)).arrayBuffer()), bytes);
+  assert.equal((await fetch(`${f.lan}/api/uploads/${upload.id}`)).status, 401);
   const large = await fetch(`${f.url}/api/uploads?name=large.bin`, { method: "POST", body: Buffer.alloc(20 * 1024 * 1024 + 1) });
   assert.equal(large.status, 413);
   assert.equal((await fetch(`${f.url}/api/uploads/missing`)).status, 404);
   const text = await (await fetch(`${f.url}/api/uploads?name=file.txt`, { method: "POST", headers: { "content-type": "text/plain" }, body: "text" })).json();
   assert.equal(text.image, false);
   assert.equal((await fetch(`${f.url}/api/uploads/${text.id}`)).headers.get("content-type"), "text/plain");
-  assert.equal((await fetch(`${f.lan}/api/uploads`, { method: "POST", body: "denied" })).status, 403);
+  assert.equal((await fetch(`${f.lan}/api/uploads`, { method: "POST", body: "denied" })).status, 401);
 });
 
 test("path stat and fuzzy file search report external paths, cap results and skip generated directories", async t => {
@@ -162,7 +163,68 @@ test("path stat and fuzzy file search report external paths, cap results and ski
   const capped = await (await fetch(`${f.url}/api/files/search?${new URLSearchParams({ cwd: f.root, q: "./src/match", limit: "100" })}`)).json();
   assert.equal(capped.length, 50);
   assert.equal((await fetch(`${f.url}/api/files/search?cwd=${encodeURIComponent(f.root)}&limit=0`)).status, 400);
-  assert.equal((await fetch(`${f.lan}/api/files/search?${query}&token=test-token`)).status, 403);
+  assert.deepEqual(await (await fetch(`${f.lan}/api/files/search?${query}`, { headers: { authorization: "Bearer test-token" } })).json(), files);
+});
+
+test("directory browsing starts at home and returns sorted, bounded folders with roots", async t => {
+  const f = await fixture(t);
+  const root = join(f.root, "browse");
+  await mkdir(root);
+  await Promise.all(Array.from({ length: 502 }, (_, index) => mkdir(join(root, `folder-${String(index).padStart(3, "0")}`))));
+  const folder = join(root, "folder-000");
+  const file = join(folder, "not-a-folder.txt");
+  await writeFile(file, "file");
+
+  const response = await f.post("/api/paths/list", { path: root });
+  assert.equal(response.status, 200);
+  const listed = await response.json() as { path: string; parent: string | null; directories: { name: string; path: string }[]; roots: { name: string; path: string }[]; truncated: boolean };
+  assert.equal(listed.path, root);
+  assert.equal(listed.parent, f.root);
+  assert.equal(listed.directories.length, 500);
+  assert.equal(listed.directories[0]?.name, "folder-000");
+  assert.equal(listed.directories.at(-1)?.name, "folder-499");
+  assert.equal(listed.truncated, true);
+  assert.ok(listed.directories.every(directory => directory.path === join(root, directory.name)));
+  assert.ok(listed.roots.some(directory => directory.path === homedir()));
+  assert.ok(listed.roots.some(directory => process.platform === "win32" ? /^[A-Z]:\\$/.test(directory.path) : directory.path === "/"));
+
+  const child = await (await f.post("/api/paths/list", { path: folder })).json() as { parent: string; directories: unknown[]; truncated: boolean };
+  assert.equal(child.parent, root);
+  assert.deepEqual(child.directories, []);
+  assert.equal(child.truncated, false);
+
+  for (const body of [{}, { path: "" }]) {
+    const start = await (await f.post("/api/paths/list", body)).json() as { path: string };
+    assert.equal(start.path, homedir());
+  }
+  const missing = await f.post("/api/paths/list", { path: join(f.root, "missing") });
+  assert.equal(missing.status, 400);
+  assert.match((await missing.json()).error, /does not exist/);
+  const nonDirectory = await f.post("/api/paths/list", { path: file });
+  assert.equal(nonDirectory.status, 400);
+  assert.match((await nonDirectory.json()).error, /not a directory/);
+  assert.equal((await f.post("/api/paths/list", { path: 3 })).status, 400);
+  const lan = await fetch(`${f.lan}/api/paths/list`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer test-token" }, body: JSON.stringify({ path: root }) });
+  assert.deepEqual(await lan.json(), listed);
+});
+
+test("the hub folder dialog is single-instance across listeners and reports cancellation", async t => {
+  const f = await fixture(t);
+  const composer = (f.server as unknown as { composer: ComposerService }).composer;
+  const initials: (string | undefined)[] = [];
+  let finish!: (path: string | null) => void;
+  composer.pickFolder = initial => { initials.push(initial); return new Promise(resolve => { finish = resolve; }); };
+  const first = f.post("/api/paths/pick", { path: f.root });
+  await waitFor(() => initials.length === 1);
+  assert.equal((await f.post("/api/paths/pick", {})).status, 409);
+  finish(f.root);
+  assert.deepEqual(await (await first).json(), { path: f.root });
+  const cancelled = fetch(`${f.lan}/api/paths/pick`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer test-token" }, body: "{}" });
+  await waitFor(() => initials.length === 2);
+  finish(null);
+  assert.deepEqual(await (await cancelled).json(), { path: null });
+  assert.deepEqual(initials, [f.root, undefined]);
+  assert.equal((await fetch(`${f.lan}/api/paths/pick`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status, 401);
 });
 
 test("composer catalogs and session actions expose supported operations and preserve access rules", async t => {
@@ -175,12 +237,65 @@ test("composer catalogs and session actions expose supported operations and pres
     const response = await f.post(`/api/sessions/${encodeURIComponent(f.session.sessionId)}/actions`, { action, args: { name: "title" } });
     assert.equal(response.status, 202);
     if (action === "fork") assert.equal((await response.json()).sessionId, "local:codex:forked");
+    if (action === "compact" || action === "review") {
+      const { jobId } = await response.json();
+      await waitFor(() => f.server.jobs.get(jobId).state === "completed");
+    }
   }
   assert.equal(f.actions.length, 5);
   assert.equal((await f.post(`/api/sessions/${encodeURIComponent(f.session.sessionId)}/actions`, { action: "invalid" })).status, 400);
-  assert.equal((await fetch(`${f.lan}/api/commands?kind=codex&token=test-token`)).status, 403);
+  const remoteCommands = await fetch(`${f.lan}/api/commands?kind=codex&cwd=${encodeURIComponent(f.root)}`, { headers: { authorization: "Bearer test-token" } });
+  assert.deepEqual(await remoteCommands.json(), commands);
   assert.equal((await f.post("/api/jobs", { sessionId: f.session.sessionId, prompt: "", items: [{ type: "command", name: "check" }] })).status, 201);
   assert.equal((await f.post("/api/jobs", { sessionId: f.session.sessionId, prompt: "", items: [{ type: "image", path: "relative.png" }] })).status, 400);
+});
+
+test("typed Codex session commands dispatch actions and preserve ordinary slash prompts", async t => {
+  const f = await fixture(t);
+  const sessionId = f.session.sessionId;
+  for (const prompt of [" /compact  ", "/rename New title", "/review Check the changes", "/undo", "/fork", "/usr/bin", "/unrecognized", "Inspect /compact"]) {
+    const response = await f.post("/api/jobs", { sessionId, prompt });
+    assert.equal(response.status, 201);
+    const { id } = await response.json();
+    await waitFor(() => f.server.jobs.get(id).state === "completed");
+  }
+  assert.deepEqual(f.actions, [
+    { nativeId: "external", action: "compact", args: undefined },
+    { nativeId: "external", action: "rename", args: "New title" },
+    { nativeId: "external", action: "review", args: "Check the changes" },
+    { nativeId: "external", action: "undo", args: undefined },
+    { nativeId: "external", action: "fork", args: undefined },
+  ]);
+  assert.deepEqual(f.sends.map(send => send.text), ["/usr/bin", "/unrecognized", "Inspect /compact"]);
+  assert.equal((await f.post("/api/jobs", { sessionId, prompt: "/rename" })).status, 400);
+  assert.equal((await f.post("/api/jobs", { sessionId, prompt: "/compact unexpected" })).status, 400);
+});
+
+test("typed and action-menu commands queue on a busy session and retain editable command text", async t => {
+  const f = await fixture(t);
+  const sessionId = f.session.sessionId;
+  f.store.upsertSession({ ...f.session, status: "running" });
+  const typed = await f.post("/api/jobs", { sessionId, prompt: "/compact" });
+  assert.equal(typed.status, 201);
+  assert.equal((await typed.json()).state, "queued");
+  for (const action of ["compact", "review", "fork", "rename", "undo"]) {
+    const response = await f.post(`/api/sessions/${encodeURIComponent(sessionId)}/actions`, { action, ...(action === "rename" ? { args: "Queued title" } : {}) });
+    assert.equal(response.status, 202);
+    const job = f.server.jobs.get((await response.json()).jobId);
+    assert.equal(job.state, "queued");
+    assert.equal(job.action, action);
+    assert.equal(job.prompt, action === "rename" ? "/rename Queued title" : `/${action}`);
+  }
+  assert.deepEqual(f.actions, []);
+  assert.deepEqual(f.sends, []);
+});
+
+test("Codex attached file paths reach the model without showing in the user message", () => {
+  const block = "<agenthub_attached_files>\nD:\\uploads\\hooks.json\n</agenthub_attached_files>";
+  const live = mapItem({ type: "userMessage", id: "live", content: [{ type: "text", text: "name?" }, { type: "text", text: block }, { type: "mention", name: "hooks.json", path: "D:\\uploads\\hooks.json" }] }, true);
+  const stored = mapItem({ type: "message", id: "stored", role: "user", content: [{ type: "input_text", text: "name?" }, { type: "input_text", text: block }] }, true);
+  for (const events of [live, stored]) assert.equal(events.length === 1 && events[0]!.body.type === "message" && events[0]!.body.text, "name?");
+  assert.equal(live[0]!.body.type === "message" && live[0]!.body.files?.[0]?.name, "hooks.json");
 });
 
 test("message attachments from both transcript formats and job items use stable local image routes", async t => {
@@ -199,13 +314,31 @@ test("message attachments from both transcript formats and job items use stable 
   assert.match(src, /^\/api\/sessions\/.+\/images\/0$/);
   assert.equal(await (await fetch(`${f.url}${src}`)).text(), "image-bytes");
   assert.equal((await fetch(`${f.url}${src.replace(/0$/, "99")}`)).status, 404);
-  assert.equal((await fetch(`${f.lan}${src}?token=test-token`)).status, 403);
+  assert.equal(await (await fetch(`${f.lan}${src}?token=test-token`)).text(), "image-bytes");
   const publicAgain = f.store.publicEvent(event);
   assert.equal(publicAgain.type === "message" && publicAgain.images?.[0]?.src, src);
   const job = await f.server.jobs.dispatchChecked({ sessionId: f.session.sessionId, prompt: "file prompt", items: [{ type: "file", path: imagePath, name: "file.png" }] });
   assert.ok(job.items?.length);
   const fromJob = f.store.publicEvent({ sessionId: f.session.sessionId, seq: 2, ts: new Date().toISOString(), type: "message", role: "user", text: "file prompt" });
   assert.deepEqual(fromJob.type === "message" && fromJob.files, [{ name: "file.png", path: imagePath }]);
+});
+
+test("merged follow-up events recover attachments from every persisted member job", async t => {
+  const f = await fixture(t);
+  const firstPath = join(f.root, "first.png");
+  const secondPath = join(f.root, "second.txt");
+  await writeFile(firstPath, "first image");
+  await writeFile(secondPath, "second file");
+  const ts = new Date().toISOString();
+  f.store.saveJob({ id: "merge-leader", kind: "codex", state: "completed", prompt: "first", sessionId: f.session.sessionId,
+    items: [{ type: "image", path: firstPath }], attempts: 1, createdAt: ts, startedAt: ts, endedAt: ts, exitCode: 0 });
+  f.store.saveJob({ id: "merge-follower", kind: "codex", state: "completed", prompt: "second", sessionId: f.session.sessionId,
+    mergedInto: "merge-leader", items: [{ type: "file", path: secondPath, name: "second.txt" }], attempts: 1, createdAt: ts, startedAt: ts, endedAt: ts, exitCode: 0 });
+  const event = { sessionId: f.session.sessionId, seq: 33, ts, type: "message", role: "user", text: "first\n\nsecond" } as HubEvent;
+  const publicEvent = f.store.publicEvent(event);
+  assert.deepEqual(publicEvent.type === "message" && publicEvent.files, [{ name: "second.txt", path: secondPath }]);
+  assert.match(publicEvent.type === "message" ? publicEvent.images?.[0]?.src ?? "" : "", /^\/api\/sessions\/.+\/images\/0$/);
+  assert.equal(await f.store.imagePath(f.session.sessionId, 0), firstPath);
 });
 
 test("Claude fallback commands scan project and user commands and skills with descriptions", async t => {
@@ -259,8 +392,13 @@ test("composer configuration resolves agent defaults, session values and explici
   const session = await read(new URLSearchParams({ sessionId: f.session.sessionId }));
   assert.deepEqual(session.effective, { permissionMode: "plan", model: "sonnet", effort: "low" });
   assert.equal(f.server.jobs.list().length, 0);
+  f.source.control!.defaults = async () => ({ permissionMode: "default" });
+  assert.deepEqual(await read(new URLSearchParams({ kind: "claude", cwd: f.root })), {
+    defaults: { permissionMode: "default" }, effective: { permissionMode: "default" },
+  });
   assert.equal((await fetch(`${f.url}/api/composer/configuration?kind=unknown`)).status, 400);
-  assert.equal((await fetch(`${f.lan}/api/composer/configuration?kind=claude`)).status, 200);
+  assert.equal((await fetch(`${f.lan}/api/composer/configuration?kind=claude`)).status, 401);
+  assert.equal((await fetch(`${f.lan}/api/composer/configuration?kind=claude`, { headers: { authorization: "Bearer test-token" } })).status, 200);
 });
 
 test("Claude defaults merge user and project settings and expose only composer fields", async t => {

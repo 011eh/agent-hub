@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { networkInterfaces } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import { fixture, meta, message } from "./helpers.ts";
+import { config, fixture, meta, message } from "./helpers.ts";
 import { readSseFrames } from "../src/http/sse.ts";
-import type { SessionMeta } from "../src/model/index.ts";
+import type { Job, SessionMeta } from "../src/model/index.ts";
 
 function lanAddress(t: TestContext): string {
   const address = Object.values(networkInterfaces()).flat().find(item => item && !item.internal && item.family === "IPv4")?.address;
@@ -108,6 +108,97 @@ test("a hub aggregates a LAN peer's sessions, online state and live streams", as
   }
 });
 
+test("authenticated LAN metadata streams include peer jobs and machines only in the aggregate view", async t => {
+  const address = lanAddress(t);
+  const peer = await fixture({ machine: "leaf", lan: { listen: `${address}:0`, token: "leaf-token" } });
+  const options = config({ machine: "bridge", lan: { listen: `${address}:0`, token: "bridge-token" },
+    peers: [{ name: "leaf", url: `http://${address}:${peer.lanPort}`, token: "leaf-token" }] });
+  const hub = await fixture(options);
+  const controller = new AbortController();
+  const readers: Promise<void>[] = [];
+  async function subscribe(query: string) {
+    const frames = new Set<string>();
+    const response = await fetch(`http://${address}:${hub.lanPort}/api/sessions/stream${query}`, {
+      headers: { authorization: "Bearer bridge-token" }, signal: controller.signal,
+    });
+    assert.equal(response.status, 200);
+    readers.push(readSseFrames(response.body!, (type, data) => {
+      const value = data as { id?: string; name?: string; recentWindowHours?: number };
+      if (type === "job") frames.add(`job:${value.id}`);
+      if (type === "machine") frames.add(`machine:${value.name}`);
+      if (type === "settings") frames.add(`settings:${value.recentWindowHours}`);
+    }).catch(error => { if (!controller.signal.aborted) throw error; }));
+    return frames;
+  }
+  try {
+    const aggregate = await subscribe("");
+    const local = await subscribe("?local=1");
+    const job: Job = { id: "remote", kind: "codex", state: "completed", prompt: "finished", createdAt: new Date().toISOString(), attempts: 1 };
+    peer.store.saveJob(job);
+    await hub.server.peers.refresh();
+    hub.server.applySettings({ ...options, recentWindowHours: 48 });
+    hub.store.saveJob({ ...job, id: "local" });
+    await until(() => [aggregate, local].every(frames => frames.has("job:local")));
+    for (const frame of ["machine:bridge", "settings:48"]) {
+      assert.ok(aggregate.has(frame), frame);
+      assert.ok(local.has(frame), frame);
+    }
+    for (const frame of ["job:leaf:job:remote", "machine:leaf"]) {
+      assert.ok(aggregate.has(frame), frame);
+      assert.ok(!local.has(frame), frame);
+    }
+  } finally {
+    controller.abort();
+    await Promise.allSettled(readers);
+    await hub.close();
+    await peer.close();
+  }
+});
+
+test("session export uses LAN history permissions and resolves peer aliases", async t => {
+  const address = lanAddress(t);
+  const peer = await fixture({ machine: "export-host", lan: { listen: `${address}:0`, token: "export-secret" } });
+  t.after(() => peer.close());
+  const peerUrl = `http://${address}:${peer.lanPort}`;
+  const hub = await fixture({ peers: [{ name: "export-peer", url: peerUrl, token: "export-secret" }] });
+  t.after(() => hub.close());
+  peer.store.append(message(peer.id, 1, "First peer export message"));
+  peer.store.append(message(peer.id, 2, "Last peer export message"));
+  peer.store.append({ sessionId: peer.id, seq: 3, ts: new Date().toISOString(), type: "reasoning", text: "Private peer reasoning" });
+
+  const path = (id: string) => `/api/sessions/${encodeURIComponent(id)}/export`;
+  const denied = await fetch(peerUrl + path(peer.id));
+  assert.equal(denied.status, 401);
+  await denied.text();
+  const headers = { Authorization: "Bearer export-secret" };
+  const health = await fetch(`${peerUrl}/api/health?local=1`, { headers }).then(response => response.json()) as { controlAllowed: boolean };
+  assert.equal(health.controlAllowed, true);
+  const direct = await fetch(peerUrl + path(peer.id), { headers });
+  const viaHub = await fetch(hub.url + path("export-peer:fake:scripted"));
+  assert.equal(direct.status, 200);
+  assert.equal(viaHub.status, 200);
+  assert.match(viaHub.headers.get("content-type")!, /^text\/markdown\b/);
+  assert.match(viaHub.headers.get("content-disposition")!, /\.md\b/);
+  assert.equal(viaHub.headers.get("cache-control"), "no-store");
+  const markdown = await viaHub.text();
+  assert.equal(markdown, await direct.text());
+  assert.match(markdown, /First peer export message[\s\S]*Last peer export message/);
+  assert.match(markdown, /Private peer reasoning/);
+  const directMessages = await fetch(peerUrl + path(peer.id) + "?content=messages", { headers });
+  const viaMessages = await fetch(hub.url + path("export-peer:fake:scripted") + "?content=messages");
+  assert.equal(viaMessages.status, 200);
+  assert.equal(directMessages.headers.get("x-agenthub-export-content"), "messages");
+  assert.equal(viaMessages.headers.get("x-agenthub-export-content"), "messages");
+  assert.match(viaMessages.headers.get("content-disposition")!, /-messages\.md"$/);
+  const conversation = await viaMessages.text();
+  assert.equal(conversation, await directMessages.text());
+  assert.match(conversation, /First peer export message[\s\S]*Last peer export message/);
+  assert.doesNotMatch(conversation, /Private peer reasoning/);
+  const localOnly = await fetch(hub.url + path("export-peer:fake:scripted") + "?local=1");
+  assert.equal(localOnly.status, 404);
+  await localOnly.text();
+});
+
 for (const failure of ["no headers", "HTTP 503"]) {
   test(`REST polling keeps a peer online when both streams fail with ${failure}`, { timeout: 12000 }, async () => {
     let remote = meta("peer", "rest-only");
@@ -130,6 +221,7 @@ for (const failure of ["no headers", "HTTP 503"]) {
       const streams = [false, true].map(metadata => hub!.server.peers.stream(undefined, {}, () => {}, controller.signal, metadata, false));
       await until(() => closedStreams >= 2, 5000);
       remote = { ...remote, title: "Updated through REST" };
+      await hub.server.peers.refresh();
       const sessions = await fetch(`${hub.url}/api/sessions`).then(response => response.json()) as SessionMeta[];
       assert.equal(sessions.find(session => session.sessionId === remote.sessionId)?.title, remote.title);
       const machines = await fetch(`${hub.url}/api/machines`).then(response => response.json()) as { name: string; online: boolean }[];
@@ -147,3 +239,38 @@ for (const failure of ["no headers", "HTTP 503"]) {
     }
   });
 }
+
+test("session export rejects older peers that ignore messages content without blocking full exports", async t => {
+  const remote = meta("old-host");
+  const requests: URL[] = [];
+  const peer = createServer((req, res) => {
+    assert.equal(req.headers.authorization, "Bearer old-token");
+    const url = new URL(req.url!, "http://localhost");
+    if (url.pathname.endsWith("/export")) {
+      requests.push(url);
+      res.writeHead(200, { "content-type": "text/markdown", "content-disposition": 'attachment; filename="old-full.md"' });
+      res.end("# Old full record\\n\\nPrivate reasoning");
+    } else {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(url.pathname.endsWith("/health") ? { machine: remote.machine } : url.pathname.endsWith("/sessions") ? [remote] : []));
+    }
+  });
+  await new Promise<void>(resolve => peer.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => peer.close(() => resolve())));
+  const hub = await fixture({ peers: [{ name: "old-peer", url: `http://127.0.0.1:${(peer.address() as { port: number }).port}`, token: "old-token" }] });
+  t.after(() => hub.close());
+  const path = `${hub.url}/api/sessions/${encodeURIComponent("old-peer:fake:scripted")}/export`;
+  for (const method of ["GET", "HEAD"]) {
+    const messages = await fetch(path + "?content=messages", { method });
+    assert.equal(messages.status, 502);
+    if (method === "GET") assert.match(await messages.text(), /does not support conversation-only export/);
+    assert.equal(requests.at(-1)?.searchParams.get("content"), "messages");
+    assert.equal(requests.at(-1)?.searchParams.get("local"), "1");
+  }
+  const full = await fetch(path);
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get("content-disposition"), 'attachment; filename="old-full.md"');
+  assert.match(await full.text(), /Private reasoning/);
+  assert.equal(requests.at(-1)?.searchParams.get("content"), null);
+  assert.equal(hub.server.peers.machines()[0]?.online, true);
+});

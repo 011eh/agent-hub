@@ -1,3 +1,4 @@
+import "./codex-env.ts";
 import { createServer, type Server } from "node:http";
 import { createHash } from "node:crypto";
 import type { Duplex } from "node:stream";

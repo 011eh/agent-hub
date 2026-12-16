@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { addContextText, claudeUsage, codexContext, contextText, contextWindow, estimateContext } from "../src/sources/context.ts";
+import { addContextText, claudeCache, claudeUsage, codexContext, contextText, contextWindow, estimateContext } from "../src/sources/context.ts";
 import { validateConfig } from "../src/config.ts";
 import { HubStore } from "../src/core/store.ts";
 import { HubHttpServer } from "../src/http/server.ts";
@@ -32,6 +32,18 @@ test("Claude usage sums input caches and configuration uses the longest model pr
   assert.equal(contextWindow("claude-opus-5-5-2026", { "claude-opus": 200000 }), 200000);
   assert.equal(contextWindow("claude-opus-5-5-2026", { "claude-opus": 200000, "claude-opus-5-5": 500000 }), 500000);
   assert.equal(contextWindow("other-model", {}), undefined);
+});
+
+test("Claude cache TTL follows explicit creation lifetimes and retains an observed hour on reads", () => {
+  const updatedAt = "2026-01-01T00:00:00Z";
+  const hour = claudeCache({ cache_creation_input_tokens: 100, cache_creation: { ephemeral_1h_input_tokens: 100, ephemeral_5m_input_tokens: 0 } }, updatedAt);
+  assert.deepEqual(hour, { updatedAt, ttlMs: 3600000 });
+  assert.deepEqual(claudeCache({ cache_read_input_tokens: 100 }, updatedAt, hour), hour);
+  assert.deepEqual(claudeCache({ cache_creation_input_tokens: 100 }, updatedAt, hour), { updatedAt, ttlMs: 300000 });
+  assert.deepEqual(claudeCache({ cache_creation_input_tokens: 100, cache_creation: { ephemeral_1h_input_tokens: 50, ephemeral_5m_input_tokens: 50 } }, updatedAt), { updatedAt, ttlMs: 300000 });
+  assert.equal(claudeCache({ cache_read_input_tokens: 0 }, updatedAt), undefined);
+  assert.equal(claudeCache({ cache_read_input_tokens: -1 }, updatedAt), undefined);
+  assert.equal(claudeCache({ cache_read_input_tokens: 100 }, "invalid"), undefined);
 });
 
 test("contextWindows validates positive model windows", () => {

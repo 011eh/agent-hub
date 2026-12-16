@@ -14,7 +14,7 @@ import { JobRunner } from "../src/core/jobs.ts";
 
 const fake = `
 import { createInterface } from "node:readline";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 const args = process.argv.slice(2);
 const id = args[args.indexOf(args.includes("--resume") ? "--resume" : "--session-id") + 1];
@@ -24,10 +24,16 @@ if (id === "code-mode" && settings.env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE !== "1
   process.exit(1);
 }
 const send = message => process.stdout.write(JSON.stringify(message) + "\\n");
+const queuedInputs = new Set();
 createInterface({ input: process.stdin }).on("line", line => {
   const message = JSON.parse(line);
   appendFileSync(join(process.cwd(), "received.jsonl"), line + "\\n");
   if (message.type === "control_request") {
+    if (message.request.subtype === "cancel_async_message") {
+      send({ type: "control_response", response: { subtype: "success", request_id: message.request_id,
+        response: { cancelled: queuedInputs.delete(message.request.message_uuid) } } });
+      return;
+    }
     if (message.request.subtype === "rewind_files") {
       const known = message.request.user_message_id === "11111111-2222-4333-8444-555555555555";
       send({ type: "control_response", response: known
@@ -35,12 +41,34 @@ createInterface({ input: process.stdin }).on("line", line => {
         : { subtype: "error", request_id: message.request_id, error: "No file checkpoint found for this message." } });
       return;
     }
-    send({ type: "control_response", response: { subtype: "success", request_id: message.request_id, response: {} } });
+    send({ type: "control_response", response: { subtype: "success", request_id: message.request_id, response: message.request.subtype === "get_usage" ? { rate_limits: { five_hour: { utilization: 56, resets_at: "2026-12-07T17:40:00+00:00" } } } : {} } });
     if (message.request.subtype === "interrupt") send({ type: "result", subtype: "success", is_error: false, result: "interrupted" });
   } else if (message.type === "control_response") {
     send({ type: "result", subtype: "success", is_error: false, result: message.response.response.behavior });
   } else if (message.type === "user") {
     const text = message.message.content;
+    if (text === "delegate status") {
+      const base = { type: "system", hook_id: "native-hook", hook_event: "UserPromptSubmit" };
+      send({ type: "command_lifecycle", state: "started", command_uuid: message.uuid });
+      send({ ...base, subtype: "hook_started" });
+      send({ ...base, subtype: "hook_response", stdout: JSON.stringify({ decision: "block", reason: "Delegate mode is on", hookSpecificOutput: { additionalContext: "private policy" } }), outcome: "success", exit_code: 0 });
+      send({ type: "system", subtype: "init" });
+      const project = join(process.cwd(), "projects", "fixture");
+      mkdirSync(project, { recursive: true });
+      appendFileSync(join(project, id + ".jsonl"), JSON.stringify({ type: "system", subtype: "informational", uuid: "native-reply", sessionId: id,
+        timestamp: new Date().toISOString(), content: "UserPromptSubmit operation blocked by hook:\\nDelegate mode is on\\n\\nOriginal prompt: delegate status",
+        promptSubmitEnding: { ending: { kind: "blocked_by_hook", reason: "Delegate mode is on" }, promptKept: false } }) + "\\n");
+      setTimeout(() => {
+        send({ type: "system", subtype: "informational", uuid: "native-reply", prompt_submit_outcome: { kind: "blocked_by_hook", prompt_kept: false, reason: "Delegate mode is on" } });
+        send({ type: "result", subtype: "success", is_error: false, user_message_uuids: [message.uuid], result: "UserPromptSubmit operation blocked by hook" });
+        send({ type: "command_lifecycle", state: "completed", command_uuid: message.uuid });
+      }, 75);
+      return;
+    }
+    if (message.priority) {
+      if (text !== "consume immediately") queuedInputs.add(message.uuid);
+      return;
+    }
     if (typeof text === "string" && (text === "/compact" || text.startsWith("/compact "))) {
       send({ type: "system", subtype: "status", status: "compacting" });
       return;
@@ -72,20 +100,743 @@ async function setup(t: TestContext, idleMinutes = 30) {
   const root = await mkdtemp(join(tmpdir(), "agenthub-claude-control-"));
   const script = join(root, "fake-cli.mjs"); await writeFile(script, fake);
   const launches: string[][] = [], envs: Record<string, string>[] = [], children: ChildProcessWithoutNullStreams[] = [];
+  const transcripts = new Map<string, string>();
+  const forks: { id: string; path: string; cwd: string }[] = [];
   const launch = (args: string[], cwd: string, env: Record<string, string> = {}) => {
     launches.push(args); envs.push(env);
     const child = spawn(process.execPath, [script, ...args], { cwd, stdio: "pipe", windowsHide: true });
     children.push(child); return child;
   };
   const statuses: Array<{ status: string; compactError?: string }> = [];
-  const control = new ClaudeControl({ launch, idleMinutes, changed: (_id, _request, status, compactError) => statuses.push({ status, compactError }) });
+  const hookReplies: Array<{ id: string; text: string; input?: { uuid: string; content: unknown } }> = [];
+  const control = new ClaudeControl({ launch, idleMinutes, lookup: id => transcripts.has(id) ? ({ cwd: root, status: "idle", transcriptPath: transcripts.get(id) }) : undefined,
+    forked: (id, path, cwd) => { forks.push({ id, path, cwd }); }, hookReply: (_id, reply, input) => hookReplies.push({ ...reply, input }), changed: (_id, _request, status, compactError) => statuses.push({ status, compactError }) });
   t.after(async () => {
     await control.stop();
     await Promise.all(children.map(child => child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : new Promise<void>(resolve => { child.once("close", () => resolve()); child.kill(); })));
     await rm(root, { recursive: true, force: true });
   });
   const messages = async (): Promise<Record<string, any>[]> => (await readFile(join(root, "received.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  return { root, launch, launches, envs, children, control, messages, statuses };
+  return { root, launch, launches, envs, children, control, messages, statuses, transcripts, forks, hookReplies };
+}
+
+const backgroundProtocol: Record<"shell" | "agent", { launch: Record<string, unknown>[]; completion: Record<string, unknown>[]; turn: Record<string, unknown>[]; progress?: Record<string, unknown>[] }> = JSON.parse(await readFile(new URL("./fixtures/claude/background-protocol.json", import.meta.url), "utf8"));
+function emitProtocol(child: ChildProcessWithoutNullStreams, messages: Record<string, unknown>[]): void {
+  child.stdout.emit("data", messages.map(message => JSON.stringify(message)).join("\n") + "\n");
+}
+
+test("Claude exposes the native prompt-hook reason and preserves the blocked command input", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "delegate status" });
+  assert.deepEqual(await turn.done, { outcome: "completed", finalText: "Delegate mode is on" });
+  assert.ok(f.launches[0]?.includes("--include-hook-events"));
+  const input = (await f.messages()).find(message => message.type === "user")!;
+  assert.deepEqual(f.hookReplies, [{ id: "native-reply", text: "Delegate mode is on", input: { uuid: input.uuid, content: "delegate status" } }]);
+  assert.equal(f.control.status(turn.nativeId), "idle");
+});
+
+test("Claude source stores a blocked command and hook reply once across transcript replay and restart", async t => {
+  const f = await setup(t);
+  const projectsRoot = join(f.root, "projects"), project = join(projectsRoot, "fixture");
+  await mkdir(project, { recursive: true });
+  const options = { homeDir: f.root, projectsRoot, dataDir: join(f.root, "data"), spoolPath: join(f.root, "hooks.jsonl"), launch: f.launch, pollIntervalMs: 10 };
+  let source = new ClaudeSource("test", options);
+  t.after(() => source.stop());
+  await source.start(() => {});
+  const turn = await source.control.start({ cwd: f.root, prompt: "delegate status" });
+  await turn.done;
+  const history = await waitFor(async () => {
+    const page = await source.readEvents(turn.nativeId);
+    return page.items.some(event => event.type === "message" && event.itemId === "hook:native-reply") ? page : undefined;
+  });
+  const messages = history.items.filter(event => event.type === "message");
+  assert.deepEqual(messages.map(event => [event.role, event.text]), [["user", "delegate status"], ["system", "Delegate mode is on"]]);
+  assert.equal(messages[1]?.injected, undefined);
+  assert.equal(JSON.stringify(history).includes("private policy"), false);
+  const original = (await f.messages()).find(message => message.type === "user")!;
+  const at = new Date().toISOString();
+  await writeFile(join(project, `${turn.nativeId}.jsonl`), [
+    { type: "user", sessionId: turn.nativeId, uuid: original.uuid, timestamp: at, message: { role: "user", content: "delegate status" } },
+    { type: "system", subtype: "informational", sessionId: turn.nativeId, uuid: "native-reply", timestamp: at,
+      promptSubmitEnding: { ending: { kind: "blocked_by_hook", reason: "Delegate mode is on" }, promptKept: false } },
+  ].map(value => JSON.stringify(value)).join("\n") + "\n");
+  await source.stop();
+  source = new ClaudeSource("test", options);
+  await source.start(() => {});
+  const restored = (await source.readEvents(turn.nativeId)).items.filter(event => event.type === "message");
+  assert.deepEqual(restored, messages);
+  await source.stop();
+});
+
+test("Claude correlates a blocked queued command whose result omits message UUIDs", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const queued = await f.control.steer(turn.nativeId, "handled by prompt hook", undefined, undefined, "later");
+  const initial = await waitFor(async () => (await f.messages()).find(message => message.type === "user"));
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [initial.uuid], result: "original response" },
+    { type: "command_lifecycle", command_uuid: queued.uuid, state: "started" },
+    { type: "system", subtype: "hook_started", hook_id: "queued-hook", hook_event: "UserPromptSubmit" },
+    { type: "system", subtype: "hook_response", hook_id: "queued-hook", hook_event: "UserPromptSubmit", output: JSON.stringify({ decision: "block", reason: "Delegate mode enabled" }) },
+    { type: "system", subtype: "informational", uuid: "queued-reply", prompt_submit_outcome: { kind: "blocked_by_hook", reason: "Delegate mode enabled" } },
+    { type: "result", subtype: "success", result: "blocked wrapper" },
+    { type: "command_lifecycle", command_uuid: queued.uuid, state: "completed" }]);
+  assert.deepEqual(await turn.done, { outcome: "completed", finalText: "Delegate mode enabled" });
+  assert.equal(f.hookReplies[0]?.input?.uuid, queued.uuid);
+  assert.equal(f.children[0]?.exitCode, null);
+  assert.equal(f.launches.length, 1);
+});
+
+test("a Claude hook consumes queued input without finishing an unrelated active response", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const queued = await f.control.steer(turn.nativeId, "handled by prompt hook", undefined, undefined, "later");
+  let settled = false;
+  void turn.done.then(() => { settled = true; });
+  emitProtocol(f.children[0]!, [{ type: "command_lifecycle", command_uuid: queued.uuid, state: "started" },
+    { type: "system", subtype: "hook_started", hook_id: "busy-hook", hook_event: "UserPromptSubmit" },
+    { type: "system", subtype: "hook_response", hook_id: "busy-hook", hook_event: "UserPromptSubmit", stdout: JSON.stringify({ decision: "block", reason: "Delegate mode disabled" }) },
+    { type: "system", subtype: "informational", uuid: "busy-reply", prompt_submit_outcome: { kind: "blocked_by_hook", reason: "Delegate mode disabled" } },
+    { type: "command_lifecycle", command_uuid: queued.uuid, state: "completed" }]);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  assert.equal(f.control.status(turn.nativeId), "running");
+  const initial = await waitFor(async () => (await f.messages()).find(message => message.type === "user"));
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [initial.uuid], result: "original finished" }]);
+  assert.deepEqual(await turn.done, { outcome: "completed", finalText: "original finished" });
+  assert.equal(f.launches.length, 1);
+});
+
+test("Claude settles a consumed hook command from its lifecycle when an earlier failure was the last result", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const queued = await f.control.steer(turn.nativeId, "handled by prompt hook", undefined, undefined, "later");
+  const initial = await waitFor(async () => (await f.messages()).find(message => message.type === "user"));
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "error_during_execution", is_error: true, user_message_uuids: [initial.uuid], errors: ["earlier response failed"] },
+    { type: "command_lifecycle", command_uuid: queued.uuid, state: "started" },
+    { type: "system", subtype: "hook_started", hook_id: "lifecycle-hook", hook_event: "UserPromptSubmit" },
+    { type: "system", subtype: "hook_response", hook_id: "lifecycle-hook", hook_event: "UserPromptSubmit", stdout: JSON.stringify({ decision: "block", reason: "Native command handled" }) },
+    { type: "system", subtype: "informational", uuid: "lifecycle-reply", prompt_submit_outcome: { kind: "blocked_by_hook", reason: "Native command handled" } },
+    { type: "command_lifecycle", command_uuid: queued.uuid, state: "completed" }]);
+  assert.deepEqual(await turn.done, { outcome: "completed", finalText: "Native command handled" });
+  assert.equal(f.control.status(turn.nativeId), "idle");
+  assert.equal(f.children[0]?.exitCode, null);
+});
+
+test("Claude steering sends attachments into the active turn and completes its original handle", async t => {
+  const f = await setup(t);
+  const image = join(f.root, "image.png");
+  await writeFile(image, Buffer.from([137, 80, 78, 71]));
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  await f.control.steer(turn.nativeId, "Inspect this", [{ type: "image", path: image }, { type: "file", name: "source.ts", path: join(f.root, "source.ts") }]);
+  const messages = await waitFor(async () => {
+    const inputs = (await f.messages()).filter(message => message.type === "user");
+    return inputs.length === 2 ? inputs : undefined;
+  });
+  const [initial, followup] = messages;
+  assert.equal(followup!.priority, "next");
+  assert.deepEqual(followup!.origin, { kind: "human" });
+  assert.notEqual(followup!.uuid, initial!.uuid);
+  assert.deepEqual(followup!.message.content, [
+    { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw==" } },
+    { type: "text", text: `Inspect this\n@${join(f.root, "source.ts")}` },
+  ]);
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: messages.map(message => message.uuid), result: "both handled" }]);
+  assert.deepEqual(await turn.done, { outcome: "completed", finalText: "both handled" });
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.control.status(turn.nativeId), "idle");
+});
+
+for (const priority of ["next", "now", "later"] as const) test(`Claude ${priority} input waits for its correlated result across native turns`, async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  await f.control.steer(turn.nativeId, "follow-up", undefined, undefined, priority);
+  const messages = await waitFor(async () => {
+    const inputs = (await f.messages()).filter(message => message.type === "user");
+    return inputs.length === 2 ? inputs : undefined;
+  });
+  assert.equal(messages[1]!.priority, priority);
+  let completed = false;
+  void turn.done.then(() => { completed = true; });
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: priority === "now" ? "error_during_execution" : "success", user_message_uuids: [messages[0]!.uuid], result: "first response" }]);
+  await Promise.resolve();
+  assert.equal(completed, false);
+  assert.equal(f.control.status(turn.nativeId), "running");
+  emitProtocol(f.children[0]!, [{ type: "system", subtype: "init" }, { type: "result", subtype: "success", user_message_uuids: [messages[1]!.uuid], result: "follow-up handled" }]);
+  assert.deepEqual(await turn.done, { outcome: "completed", finalText: "follow-up handled" });
+  assert.equal(f.launches.length, 1);
+});
+
+test("Claude steering supports merged results with only the last message UUID", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  await f.control.steer(turn.nativeId, "follow-up");
+  const followup = await waitFor(async () => (await f.messages()).find(message => message.priority));
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuid: followup.uuid, result: "merged response" }]);
+  assert.equal((await turn.done).finalText, "merged response");
+});
+
+test("Claude single-UUID results keep deferred input pending when immediate input overtakes it", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  await f.control.steer(turn.nativeId, "deferred", undefined, undefined, "later");
+  await f.control.steer(turn.nativeId, "immediate", undefined, undefined, "now");
+  const inputs = await waitFor(async () => {
+    const messages = (await f.messages()).filter(message => message.type === "user");
+    return messages.length === 3 ? messages : undefined;
+  });
+  let completed = false;
+  void turn.done.then(() => { completed = true; });
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuid: inputs[2]!.uuid, result: "immediate response" }]);
+  await Promise.resolve();
+  assert.equal(completed, false);
+  emitProtocol(f.children[0]!, [{ type: "system", subtype: "init" }, { type: "result", subtype: "success", user_message_uuid: inputs[1]!.uuid, result: "deferred response" }]);
+  assert.equal((await turn.done).finalText, "deferred response");
+});
+
+test("Claude bounds pending native input to the result correlation capacity", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  for (let index = 1; index < 64; index++) await f.control.steer(turn.nativeId, `follow-up ${index}`);
+  await assert.rejects(f.control.steer(turn.nativeId, "excess input"), { code: "busy" });
+  const inputs = await waitFor(async () => {
+    const messages = (await f.messages()).filter(message => message.type === "user");
+    return messages.length === 64 ? messages : undefined;
+  });
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: inputs.map(message => message.uuid), result: "all 64 handled" }]);
+  assert.equal((await turn.done).finalText, "all 64 handled");
+  const next = await f.control.send(turn.nativeId, "next group");
+  assert.equal((await next.done).finalText, "next group");
+});
+
+test("Claude steering guards commands, approvals, stale turns and compaction", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  await assert.rejects(f.control.steer(turn.nativeId, " "), { code: "invalid" });
+  await assert.rejects(f.control.steer(turn.nativeId, "input", undefined, ""), { code: "invalid" });
+  await assert.rejects(f.control.steer(turn.nativeId, "input", undefined, "stale-turn"), { code: "busy" });
+  for (const command of ["/compact", "! echo hello", "delegate status", " Delegate max 3 ", "delegate fallback self"]) await assert.rejects(f.control.steer(turn.nativeId, command), { code: "invalid" });
+  for (const type of ["command", "skill"] as const) {
+    await assert.rejects(f.control.steer(turn.nativeId, "inspect", [{ type, name: "inspect", path: join(f.root, "skill.md") }]), { code: "invalid" });
+  }
+  emitProtocol(f.children[0]!, [{ type: "control_request", request_id: "steer-approval", request: { subtype: "can_use_tool", tool_name: "Write", input: {} } }]);
+  await assert.rejects(f.control.steer(turn.nativeId, "input"), { code: "busy" });
+  emitProtocol(f.children[0]!, [{ type: "control_cancel_request", request_id: "steer-approval" }, { type: "system", subtype: "status", status: "compacting" }]);
+  await assert.rejects(f.control.steer(turn.nativeId, "input"), { code: "busy" });
+  await f.control.interrupt(turn.nativeId);
+  await turn.done;
+  await assert.rejects(f.control.steer(turn.nativeId, "too late"), { code: "not_found" });
+  await assert.rejects(f.control.steer("external", "input"), { code: "not_controllable" });
+});
+
+test("Claude steering rechecks the turn after loading an attachment", async t => {
+  const f = await setup(t);
+  const image = join(f.root, "image.png");
+  await writeFile(image, "image");
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const adding = f.control.steer(turn.nativeId, "old turn", [{ type: "image", path: image }]);
+  const rejected = assert.rejects(adding, (error: { code?: string }) => error.code === "busy" || error.code === "not_found");
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", result: "done" }]);
+  await turn.done;
+  const next = await f.control.send(turn.nativeId, "hold");
+  await rejected;
+  assert.equal((await f.messages()).some(message => message.priority), false);
+  await f.control.interrupt(next.nativeId);
+  await next.done;
+});
+
+test("Claude cancels a later input by its returned UUID while preserving the active turn", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const input = await f.control.steer(turn.nativeId, "queued input", undefined, undefined, "later");
+  const inputs = await waitFor(async () => {
+    const messages = (await f.messages()).filter(message => message.type === "user");
+    return messages.length === 2 ? messages : undefined;
+  });
+  assert.equal(input.uuid, inputs[1]!.uuid);
+  assert.equal(inputs[1]!.priority, "later");
+  assert.equal(await f.control.cancelInput(turn.nativeId, input.uuid), true);
+  const cancellation = (await f.messages()).find(message => message.request?.subtype === "cancel_async_message");
+  assert.deepEqual(cancellation!.request, { subtype: "cancel_async_message", message_uuid: input.uuid });
+  assert.equal(f.control.status(turn.nativeId), "running");
+  assert.equal(f.control.loaded(turn.nativeId), true);
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", result: "original handled" }]);
+  assert.equal((await turn.done).finalText, "original handled");
+  assert.equal(await f.control.cancelInput(turn.nativeId, input.uuid), false);
+  assert.equal(await f.control.cancelInput("released-session", input.uuid), false);
+});
+
+test("Claude retains a consumed input until its own result when native cancellation returns false", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const input = await f.control.steer(turn.nativeId, "consume immediately", undefined, undefined, "later");
+  assert.equal(await f.control.cancelInput(turn.nativeId, input.uuid), false);
+  const inputs = (await f.messages()).filter(message => message.type === "user");
+  let completed = false;
+  void turn.done.then(() => { completed = true; });
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [inputs[0]!.uuid], result: "original handled" }]);
+  await Promise.resolve();
+  assert.equal(completed, false);
+  assert.equal(f.control.status(turn.nativeId), "running");
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [input.uuid], result: "consumed input handled" }]);
+  assert.equal((await turn.done).finalText, "consumed input handled");
+});
+
+test("Claude promotion preserves submitted attachments and the turn result while cancellation is pending", async t => {
+  const f = await setup(t);
+  const image = join(f.root, "queued.png");
+  await writeFile(image, "submitted bytes");
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const input = await f.control.steer(turn.nativeId, "inspect", [{ type: "image", path: image }], undefined, "later");
+  const inputs = await waitFor(async () => {
+    const users = (await f.messages()).filter(message => message.type === "user");
+    return users.length === 2 ? users : undefined;
+  });
+  await rm(image);
+  const promotion = f.control.promoteInput(turn.nativeId, input.uuid);
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [inputs[0]!.uuid], result: "original result" }]);
+  const replacement = await promotion;
+  assert.equal(replacement.status, "promoted");
+  assert.notEqual(replacement.uuid, input.uuid);
+  assert.equal(f.control.status(turn.nativeId), "running");
+  const wire = await waitFor(async () => (await f.messages()).find(message => message.uuid === replacement.uuid));
+  assert.deepEqual(wire.message.content, inputs[1]!.message.content);
+  assert.equal(wire.priority, "now");
+  assert.deepEqual(await f.control.promoteInput(turn.nativeId, input.uuid), { status: "consumed" });
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [replacement.uuid], result: "expedited result" }]);
+  assert.equal((await turn.done).finalText, "expedited result");
+});
+
+test("Claude promotion never resends a message the native consumer already took", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const input = await f.control.steer(turn.nativeId, "consume immediately", undefined, undefined, "later");
+  assert.deepEqual(await f.control.promoteInput(turn.nativeId, input.uuid), { status: "consumed" });
+  const inputs = (await f.messages()).filter(message => message.type === "user");
+  assert.equal(inputs.length, 2);
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: inputs.map(message => message.uuid), result: "already handled" }]);
+  assert.equal((await turn.done).finalText, "already handled");
+});
+
+test("Claude cancelling the last later input releases the saved result and its watchdog", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const input = await f.control.steer(turn.nativeId, "queued input", undefined, undefined, "later");
+  const inputs = await waitFor(async () => {
+    const messages = (await f.messages()).filter(message => message.type === "user");
+    return messages.length === 2 ? messages : undefined;
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [inputs[0]!.uuid], result: "original handled" }]);
+  assert.equal(await f.control.cancelInput(turn.nativeId, input.uuid), true);
+  assert.equal((await turn.done).finalText, "original handled");
+  t.mock.timers.tick(120_000);
+  t.mock.timers.reset();
+  assert.equal(f.control.status(turn.nativeId), "idle");
+  assert.equal(f.control.loaded(turn.nativeId), true);
+});
+
+test("Claude cancels later input queued during an autonomous turn without a hub turn handle", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hello" });
+  await turn.done;
+  emitProtocol(f.children[0]!, backgroundProtocol.shell.turn.slice(0, -1));
+  const input = await f.control.steer(turn.nativeId, "queued input", undefined, undefined, "later");
+  emitProtocol(f.children[0]!, backgroundProtocol.shell.turn.slice(-1));
+  assert.equal(f.control.status(turn.nativeId), "running");
+  assert.equal(await f.control.cancelInput(turn.nativeId, input.uuid), true);
+  assert.equal(f.control.status(turn.nativeId), "idle");
+  assert.equal(f.control.loaded(turn.nativeId), true);
+});
+
+test("Claude cancellation releases the process so unread native input cannot run afterwards", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  await f.control.steer(turn.nativeId, "queued input");
+  await waitFor(async () => (await f.messages()).some(message => message.priority));
+  await f.control.interrupt(turn.nativeId);
+  assert.equal((await turn.done).outcome, "interrupted");
+  assert.equal(f.control.loaded(turn.nativeId), false);
+  const next = await f.control.send(turn.nativeId, "resumed input");
+  assert.equal((await next.done).finalText, "resumed input");
+  assert.equal(f.launches.length, 2);
+  assert.equal(f.launches[1]![f.launches[1]!.indexOf("--resume") + 1], turn.nativeId);
+});
+
+test("Claude cancelling an approval drains pending native messages and keeps the session idle", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  await f.control.steer(turn.nativeId, "queued input");
+  emitProtocol(f.children[0]!, [{ type: "control_request", request_id: "pending-input-approval", request: { subtype: "can_use_tool", tool_name: "Write", input: {} } }]);
+  await f.control.respond(turn.nativeId, "pending-input-approval", "cancel");
+  assert.equal((await turn.done).outcome, "interrupted");
+  assert.equal(f.control.loaded(turn.nativeId), false);
+  assert.equal(f.control.status(turn.nativeId), "idle");
+});
+
+test("Claude steering detects a dropped queued input without completing it from an earlier result", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  await f.control.steer(turn.nativeId, "dropped input");
+  const inputs = await waitFor(async () => {
+    const messages = (await f.messages()).filter(message => message.type === "user");
+    return messages.length === 2 ? messages : undefined;
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [inputs[0]!.uuid], result: "earlier response" }]);
+  t.mock.timers.tick(60_000);
+  t.mock.timers.reset();
+  const result = await turn.done;
+  assert.equal(result.outcome, "failed");
+  assert.match(result.error!, /queued input/);
+  assert.equal(f.control.loaded(turn.nativeId), false);
+});
+
+test("Claude pending input can spend longer than the admission timeout generating its response", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  await f.control.steer(turn.nativeId, "long response");
+  const inputs = await waitFor(async () => {
+    const messages = (await f.messages()).filter(message => message.type === "user");
+    return messages.length === 2 ? messages : undefined;
+  });
+  assert.ok(f.launches[0]!.includes("--include-partial-messages"));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  emitProtocol(f.children[0]!, [
+    { type: "result", subtype: "success", user_message_uuids: [inputs[0]!.uuid] },
+    { type: "stream_event", event: { type: "message_start" }, parent_tool_use_id: null },
+  ]);
+  t.mock.timers.tick(120_000);
+  assert.equal(f.control.loaded(turn.nativeId), true);
+  t.mock.timers.reset();
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [inputs[1]!.uuid], result: "long response handled" }]);
+  assert.equal((await turn.done).finalText, "long response handled");
+});
+
+test("Claude stop clears the pending-input watchdog without publishing a later error", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  await f.control.steer(turn.nativeId, "queued input");
+  const inputs = await waitFor(async () => {
+    const messages = (await f.messages()).filter(message => message.type === "user");
+    return messages.length === 2 ? messages : undefined;
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [inputs[0]!.uuid] }]);
+  await f.control.stop();
+  const statuses = structuredClone(f.statuses);
+  t.mock.timers.tick(120_000);
+  t.mock.timers.reset();
+  assert.deepEqual(f.statuses, statuses);
+  assert.equal((await turn.done).outcome, "interrupted");
+});
+
+test("Claude accepts input during a held autonomous turn and waits for its own response", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hello" });
+  await turn.done;
+  emitProtocol(f.children[0]!, backgroundProtocol.shell.turn.slice(0, -1));
+  await f.control.steer(turn.nativeId, "follow-up");
+  const followup = await waitFor(async () => (await f.messages()).find(message => message.priority));
+  emitProtocol(f.children[0]!, backgroundProtocol.shell.turn.slice(-1));
+  assert.equal(f.control.status(turn.nativeId), "running");
+  emitProtocol(f.children[0]!, [{ type: "system", subtype: "init" }, { type: "result", subtype: "success", user_message_uuids: [followup.uuid], result: "follow-up handled" }]);
+  assert.equal(f.control.status(turn.nativeId), "idle");
+});
+
+for (const kind of ["shell", "agent"] as const) test(`Claude defers idle release for a background ${kind} and restarts idle time after its autonomous result`, async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const child = f.children[0]!;
+  const protocol = backgroundProtocol[kind];
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  emitProtocol(child, protocol.launch);
+  assert.equal((await turn.done).finalText, "launched");
+  t.mock.timers.tick(31 * 60_000);
+  assert.equal(f.control.loaded(turn.nativeId), true);
+  assert.equal(f.control.status(turn.nativeId), "idle");
+  if (protocol.progress) emitProtocol(child, protocol.progress);
+  assert.equal(f.control.status(turn.nativeId), "idle", "subagent messages must not start a main turn");
+  emitProtocol(child, protocol.completion);
+  t.mock.timers.tick(29 * 60_000);
+  assert.equal(f.control.loaded(turn.nativeId), true, "completion starts a fresh idle period");
+  emitProtocol(child, protocol.turn.slice(0, -1));
+  assert.equal(f.control.status(turn.nativeId), "running");
+  f.control.configure({ idleMinutes: 30 });
+  t.mock.timers.tick(7 * 60 * 60_000);
+  assert.equal(f.control.loaded(turn.nativeId), true, "an autonomous turn outlives both idle and task deadlines");
+  emitProtocol(child, protocol.turn.slice(-1));
+  assert.equal(f.control.status(turn.nativeId), "idle");
+  t.mock.timers.tick(30 * 60_000 - 1);
+  assert.equal(f.control.loaded(turn.nativeId), true);
+  t.mock.timers.tick(1);
+  assert.equal(f.control.loaded(turn.nativeId), false);
+  t.mock.timers.reset();
+});
+
+test("Claude bounds background task retention at six hours despite repeated snapshots and progress", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const child = f.children[0]!;
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  emitProtocol(child, backgroundProtocol.agent.launch);
+  await turn.done;
+  t.mock.timers.tick(5 * 60 * 60_000);
+  emitProtocol(child, backgroundProtocol.agent.launch.slice(1, 3));
+  emitProtocol(child, backgroundProtocol.agent.progress!);
+  f.control.configure({ idleMinutes: 30 });
+  t.mock.timers.tick(60 * 60_000 - 1);
+  assert.equal(f.control.loaded(turn.nativeId), true);
+  t.mock.timers.tick(1);
+  assert.equal(f.control.loaded(turn.nativeId), false);
+  t.mock.timers.reset();
+});
+
+test("Claude retains other background tasks when one completes or fails", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const child = f.children[0]!;
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  emitProtocol(child, backgroundProtocol.shell.launch);
+  await turn.done;
+  emitProtocol(child, [{ type: "system", subtype: "task_started", task_id: "another-task", is_backgrounded: true, task_type: "local_agent" }]);
+  emitProtocol(child, backgroundProtocol.shell.completion.slice(0, 2));
+  t.mock.timers.tick(31 * 60_000);
+  assert.equal(f.control.loaded(turn.nativeId), true);
+  emitProtocol(child, [{ type: "system", subtype: "task_notification", task_id: "another-task", status: "failed" }]);
+  t.mock.timers.tick(30 * 60_000 - 1);
+  assert.equal(f.control.loaded(turn.nativeId), true);
+  t.mock.timers.tick(1);
+  assert.equal(f.control.loaded(turn.nativeId), false);
+  t.mock.timers.reset();
+});
+
+for (const kind of ["shell", "agent"] as const) test(`Claude tracks ${kind} launch results and notification XML without system task events`, async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const child = f.children[0]!;
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  emitProtocol(child, backgroundProtocol[kind].launch.filter(message => message.type !== "system"));
+  await turn.done;
+  t.mock.timers.tick(31 * 60_000);
+  assert.equal(f.control.loaded(turn.nativeId), true);
+  emitProtocol(child, [{ type: "user", message: { role: "user", content: `<task-notification><task-id>${kind}-task</task-id><status>completed</status></task-notification>` } }]);
+  t.mock.timers.tick(30 * 60_000);
+  assert.equal(f.control.loaded(turn.nativeId), false);
+  t.mock.timers.reset();
+});
+
+test("Claude rewind keeps background tasks held while explicit restart, close and stop release them", async t => {
+  const f = await setup(t);
+  const first = await f.control.start({ cwd: f.root, prompt: "hold" });
+  emitProtocol(f.children[0]!, backgroundProtocol.shell.launch);
+  await first.done;
+  await f.control.action(first.nativeId, "rewind", { userMessageId: "11111111-2222-4333-8444-555555555555", dryRun: true });
+  assert.equal(f.control.loaded(first.nativeId), true);
+  assert.equal(f.launches.length, 1);
+  const restarted = await f.control.send(first.nativeId, "changed settings", { model: "haiku", permissionMode: "plan" });
+  assert.equal((await restarted.done).finalText, "changed settings");
+  assert.equal(f.launches.length, 2);
+  f.control.configure({ idleMinutes: 0.001 });
+  await waitFor(() => !f.control.loaded(first.nativeId));
+  f.control.configure({ idleMinutes: 30 });
+  const resumed = await f.control.send(first.nativeId, "hold");
+  emitProtocol(f.children[2]!, backgroundProtocol.agent.launch);
+  await resumed.done;
+  await f.control.close(first.nativeId);
+  assert.equal(f.control.loaded(first.nativeId), false);
+  const last = await f.control.send(first.nativeId, "hold");
+  emitProtocol(f.children[3]!, backgroundProtocol.shell.launch);
+  await last.done;
+  await f.control.stop();
+  assert.equal(f.control.loaded(first.nativeId), false);
+  assert.equal(f.control.owns(first.nativeId), false);
+});
+
+test("Claude autonomous failures and process exits update status and preserve interrupt and close", async t => {
+  const f = await setup(t);
+  const first = await f.control.start({ cwd: f.root, prompt: "hello" });
+  await first.done;
+  const child = f.children[0]!;
+  emitProtocol(child, backgroundProtocol.shell.turn.slice(0, -1));
+  await assert.rejects(f.control.action(first.nativeId, "rewind", { userMessageId: "11111111-2222-4333-8444-555555555555" }), { code: "busy" });
+  emitProtocol(child, [{ type: "result", subtype: "error_during_execution", is_error: true, errors: ["autonomous failure"], origin: { kind: "task-notification" } }]);
+  assert.equal(f.control.status(first.nativeId), "error");
+  emitProtocol(child, backgroundProtocol.shell.turn.slice(0, -1));
+  await f.control.interrupt(first.nativeId);
+  await waitFor(() => f.control.status(first.nativeId) === "idle");
+  emitProtocol(child, backgroundProtocol.shell.turn.slice(0, -1));
+  child.kill();
+  await waitFor(() => f.control.status(first.nativeId) === "error");
+  const second = await f.control.send(first.nativeId, "hello again");
+  assert.equal((await second.done).finalText, "hello again");
+  emitProtocol(f.children[1]!, backgroundProtocol.shell.turn.slice(0, -1));
+  await f.control.close(first.nativeId);
+  assert.equal(f.control.loaded(first.nativeId), false);
+});
+
+for (const autonomousFirst of [false, true]) test(`Claude keeps follow-up results separate when the autonomous init arrives ${autonomousFirst ? "before" : "after"} the send`, async t => {
+  const f = await setup(t);
+  const first = await f.control.start({ cwd: f.root, prompt: "hello" });
+  await first.done;
+  const child = f.children[0]!;
+  const { turn } = backgroundProtocol.shell;
+  if (autonomousFirst) emitProtocol(child, turn.slice(0, -1));
+  const next = await f.control.send(first.nativeId, "hold");
+  let settled = false;
+  void next.done.then(() => { settled = true; });
+  emitProtocol(child, autonomousFirst ? turn.slice(-1) : turn);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  assert.equal(f.control.status(first.nativeId), "running");
+  emitProtocol(child, [{ type: "system", subtype: "init" }, { type: "result", subtype: "success", is_error: false, result: "follow-up result" }]);
+  assert.equal((await next.done).finalText, "follow-up result");
+});
+
+test("Claude correlated user results complete when an autonomous turn absorbs the prompt", async t => {
+  const f = await setup(t);
+  const first = await f.control.start({ cwd: f.root, prompt: "hello" });
+  await first.done;
+  emitProtocol(f.children[0]!, backgroundProtocol.shell.turn.slice(0, -1));
+  const next = await f.control.send(first.nativeId, "hold");
+  const input = await waitFor(async () => (await f.messages()).find(message => message.type === "user" && message.message.content === "hold"));
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", origin: { kind: "task-notification" }, user_message_uuids: [input.uuid], result: "absorbed prompt handled" }]);
+  assert.equal((await next.done).finalText, "absorbed prompt handled");
+  assert.equal(f.control.status(first.nativeId), "idle");
+});
+
+test("Claude autonomous results preserve the confirmation required by a queued compact command", async t => {
+  const f = await setup(t);
+  const first = await f.control.start({ cwd: f.root, prompt: "hello" });
+  await first.done;
+  const next = await f.control.send(first.nativeId, "/compact");
+  await waitFor(() => f.control.status(first.nativeId) === "compacting");
+  emitProtocol(f.children[0]!, backgroundProtocol.shell.turn);
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", is_error: false, result: "", local_command: "compact" }]);
+  assert.equal((await next.done).outcome, "failed", "an autonomous result cannot confirm the queued compact command");
+});
+
+test("Claude forwards hub follow-ups during autonomous turns and completes only their own jobs", async t => {
+  t.after(async () => { await jobs.stop(); await source.stop(); store.close(); });
+  const f = await setup(t);
+  const source = new ClaudeSource("test", { homeDir: f.root, projectsRoot: join(f.root, "projects"), dataDir: join(f.root, "data"), spoolPath: join(f.root, "hooks.jsonl"), launch: f.launch, pollIntervalMs: 60_000 });
+  const store = new HubStore(":memory:", [source]);
+  const jobs = new JobRunner(store, { machine: "test" });
+  await source.start(event => store.append(event), meta => store.upsertSession(meta));
+  jobs.start();
+  const first = await jobs.dispatchChecked({ kind: "claude", cwd: f.root, prompt: "hello" });
+  await waitFor(() => jobs.get(first.id).state === "completed");
+  const sessionId = jobs.get(first.id).sessionId!;
+  emitProtocol(f.children[0]!, backgroundProtocol.shell.turn.slice(0, -1));
+  await waitFor(() => store.sessions.get(sessionId)?.status === "running");
+  const next = await jobs.dispatchChecked({ sessionId, prompt: "follow-up" });
+  const forwarded = await waitFor(() => jobs.get(next.id).forwardedInput?.uuid);
+  const input = await waitFor(async () => (await f.messages()).find(message => message.uuid === forwarded));
+  assert.equal(input.priority, "later");
+  assert.equal(jobs.get(next.id).state, "running");
+  emitProtocol(f.children[0]!, backgroundProtocol.shell.turn.slice(-1));
+  assert.equal(jobs.get(next.id).state, "running");
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [forwarded], result: "follow-up reply" }]);
+  await waitFor(() => jobs.get(next.id).state === "completed");
+  assert.equal(jobs.get(next.id).finalText, "follow-up reply");
+  assert.equal(jobs.get(first.id).finalText, "hello");
+  assert.equal(f.launches.length, 1);
+});
+
+for (const immediate of [false, true]) test(`Claude source and jobs correlate ${immediate ? "immediate" : "normal"} follow-ups across native responses`, async t => {
+  t.after(async () => { await jobs.stop(); await source.stop(); store.close(); });
+  const f = await setup(t);
+  const source = new ClaudeSource("test", { homeDir: f.root, projectsRoot: join(f.root, "projects"), dataDir: join(f.root, "data"), spoolPath: join(f.root, "hooks.jsonl"), launch: f.launch, pollIntervalMs: 60_000 });
+  const store = new HubStore(":memory:", [source]);
+  const jobs = new JobRunner(store, { machine: "test" });
+  await source.start(event => store.append(event), meta => store.upsertSession(meta));
+  jobs.start();
+  const first = await jobs.dispatchChecked({ kind: "claude", cwd: f.root, prompt: "hold" });
+  const leader = await waitFor(() => {
+    const job = jobs.get(first.id);
+    return job.sessionId && store.sessions.has(job.sessionId) ? job : undefined;
+  });
+  const followup = await jobs.dispatchChecked({ sessionId: leader.sessionId, prompt: "follow-up", ...(immediate ? { interrupt: true } : {}) });
+  await waitFor(() => jobs.get(followup.id).mergedInto === first.id);
+  const inputs = await waitFor(async () => {
+    const messages = (await f.messages()).filter(message => message.type === "user");
+    return messages.length === 2 ? messages : undefined;
+  });
+  assert.equal(inputs[1]!.priority, immediate ? "now" : "later");
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [inputs[0]!.uuid], result: "first only" }]);
+  await Promise.resolve();
+  assert.equal(jobs.get(first.id).state, "running");
+  assert.equal(jobs.get(followup.id).state, "running");
+  emitProtocol(f.children[0]!, [{ type: "system", subtype: "init" }, { type: "result", subtype: "success", user_message_uuids: [inputs[1]!.uuid], result: "all handled" }]);
+  await waitFor(() => jobs.get(followup.id).state === "completed");
+  assert.equal(jobs.get(first.id).state, "completed");
+  assert.equal(jobs.get(followup.id).finalText, "all handled");
+  assert.equal(jobs.get(first.id).finalText, "all handled");
+  assert.equal(f.launches.length, 1);
+  assert.equal((await f.messages()).some(message => message.request?.subtype === "interrupt"), false);
+});
+
+for (const consumed of [false, true]) test(`Claude jobs recall ${consumed ? "reports consumed native input" : "returns native queued input after the earlier result"}`, async t => {
+  t.after(async () => { await jobs.stop(); await source.stop(); store.close(); });
+  const f = await setup(t);
+  const source = new ClaudeSource("test", { homeDir: f.root, projectsRoot: join(f.root, "projects"), dataDir: join(f.root, "data"), spoolPath: join(f.root, "hooks.jsonl"), launch: f.launch, pollIntervalMs: 60_000 });
+  const store = new HubStore(":memory:", [source]);
+  const jobs = new JobRunner(store, { machine: "test" });
+  await source.start(event => store.append(event), meta => store.upsertSession(meta));
+  jobs.start();
+  const first = await jobs.dispatchChecked({ kind: "claude", cwd: f.root, prompt: "hold" });
+  const sessionId = await waitFor(() => {
+    const id = jobs.get(first.id).sessionId;
+    return id && store.sessions.has(id) ? id : undefined;
+  });
+  const prompt = consumed ? "consume immediately" : "queued input";
+  const next = await jobs.dispatchChecked({ sessionId, prompt });
+  const uuid = await waitFor(() => jobs.get(next.id).forwardedInput?.uuid);
+  const inputs = await waitFor(async () => {
+    const messages = (await f.messages()).filter(message => message.type === "user");
+    return messages.length === 2 ? messages : undefined;
+  });
+  emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [inputs[0]!.uuid], result: "earlier result" }]);
+  assert.equal(jobs.get(first.id).state, "running");
+  if (consumed) {
+    await assert.rejects(jobs.unqueue(next.id), { code: "input_consumed" });
+    assert.equal(jobs.get(next.id).state, "running");
+    assert.equal(jobs.get(next.id).forwardedInput?.consumed, true);
+    emitProtocol(f.children[0]!, [{ type: "result", subtype: "success", user_message_uuids: [uuid], result: "consumed input handled" }]);
+    await waitFor(() => jobs.get(next.id).state === "completed");
+  } else {
+    const recalled = await jobs.unqueue(next.id);
+    assert.equal(recalled.prompt, prompt);
+    assert.equal(recalled.state, "cancelled");
+    assert.equal(recalled.mergedInto, undefined);
+  }
+  await waitFor(() => jobs.get(first.id).state === "completed");
+  assert.equal(jobs.get(next.id).state, consumed ? "completed" : "cancelled");
+  assert.equal((await f.messages()).some(message => message.request?.subtype === "interrupt"), false);
+  assert.equal(f.launches.length, 1);
+});
+
+const rewindIds = {
+  previous: "aaaaaaaa-2222-4333-8444-555555555555",
+  assistant: "bbbbbbbb-2222-4333-8444-555555555555",
+  checkpoint: "11111111-2222-4333-8444-555555555555",
+  noFiles: "22222222-2222-4333-8444-555555555555",
+  noCheckpoint: "33333333-2222-4333-8444-555555555555",
+  later: "cccccccc-2222-4333-8444-555555555555",
+};
+
+async function addRewindTranscript(f: Awaited<ReturnType<typeof setup>>, nativeId: string): Promise<string> {
+  const path = join(f.root, `${nativeId}.jsonl`);
+  const records = [
+    { type: "user", uuid: rewindIds.previous, parentUuid: null, sessionId: nativeId, cwd: f.root, timestamp: "2026-12-02T10:00:00.000Z", message: { role: "user", content: "previous prompt" } },
+    { type: "assistant", uuid: rewindIds.assistant, parentUuid: rewindIds.previous, sessionId: nativeId, timestamp: "2026-12-02T10:00:01.000Z", message: { role: "assistant", content: [{ type: "text", text: "previous reply" }], stop_reason: "end_turn" } },
+    { type: "user", uuid: rewindIds.checkpoint, parentUuid: rewindIds.assistant, sessionId: nativeId, timestamp: "2026-12-02T10:00:02.000Z", message: { role: "user", content: "restore checkpoint" } },
+    { type: "user", uuid: rewindIds.noFiles, parentUuid: rewindIds.checkpoint, sessionId: nativeId, timestamp: "2026-12-02T10:00:03.000Z", message: { role: "user", content: "rewind without files" } },
+    { type: "user", uuid: rewindIds.noCheckpoint, parentUuid: rewindIds.noFiles, sessionId: nativeId, timestamp: "2026-12-02T10:00:04.000Z", message: { role: "user", content: "rewind without checkpoint" } },
+    { type: "assistant", uuid: rewindIds.later, parentUuid: rewindIds.noCheckpoint, sessionId: nativeId, timestamp: "2026-12-02T10:00:05.000Z", message: { role: "assistant", content: [{ type: "text", text: "later response" }], stop_reason: "end_turn" } },
+  ];
+  await writeFile(path, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+  f.transcripts.set(nativeId, path);
+  return path;
 }
 
 test("Claude rewinds files through the rewind_files control request and keeps the session as loaded as it was", async t => {
@@ -93,21 +844,51 @@ test("Claude rewinds files through the rewind_files control request and keeps th
   const checkpoint = "11111111-2222-4333-8444-555555555555";
   const first = await f.control.start({ cwd: f.root, prompt: "hello" });
   await first.done;
+  const originalPath = await addRewindTranscript(f, first.nativeId);
+  const original = await readFile(originalPath, "utf8");
   assert.equal(f.envs[0]!.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING, "true");
   const preview = await f.control.action(first.nativeId, "rewind", { userMessageId: checkpoint, dryRun: true });
   assert.deepEqual(preview, { rewind: { canRewind: true, filesChanged: [join(f.root, "a.txt")], insertions: 1, deletions: 2 } });
   assert.equal(f.control.loaded(first.nativeId), true);
   assert.equal(f.launches.length, 1);
+  assert.equal(f.forks.length, 0, "dry run must not create a fork");
   const requests = (await f.messages()).filter(message => message.request?.subtype === "rewind_files");
   assert.deepEqual(requests.map(message => message.request), [{ subtype: "rewind_files", user_message_id: checkpoint, dry_run: true }]);
 
-  await assert.rejects(f.control.action(first.nativeId, "rewind", { userMessageId: "11111111-2222-4333-8444-000000000000" }), { code: "invalid", message: "No file checkpoint found for this message." });
+  const rewound = await f.control.action(first.nativeId, "rewind", { userMessageId: checkpoint });
+  assert.ok(rewound.nativeId);
+  assert.equal(rewound.rewind.draft, "restore checkpoint");
+  assert.equal(rewound.rewind.filesChanged?.length, undefined);
+  assert.equal(await readFile(originalPath, "utf8"), original, "the original transcript is left untouched");
+  const forkPath = f.forks.find(fork => fork.id === rewound.nativeId)?.path;
+  assert.ok(forkPath);
+  const forkRecords = (await readFile(forkPath!, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.ok(forkRecords.some(record => record.uuid === rewindIds.previous));
+  assert.ok(forkRecords.some(record => record.uuid === rewindIds.assistant));
+  assert.ok(!forkRecords.some(record => record.uuid === rewindIds.checkpoint || record.uuid === rewindIds.later));
+  assert.ok(forkRecords.filter(record => record.sessionId).every(record => record.sessionId === rewound.nativeId));
+  assert.equal(forkRecords.find(record => record.subtype === "agenthub_rewind")?.rewoundFrom, first.nativeId);
+
+  const withoutCheckpoint = await f.control.action(first.nativeId, "rewind", { userMessageId: rewindIds.noCheckpoint });
+  assert.ok(withoutCheckpoint.nativeId, "missing file checkpoints still create a conversation fork");
+  assert.equal(withoutCheckpoint.rewind.draft, "rewind without checkpoint");
+  const withoutFiles = await f.control.action(first.nativeId, "rewind", { userMessageId: rewindIds.noFiles, dryRun: true });
+  assert.equal(withoutFiles.rewind.canRewind, true, "no file changes still allow conversation rewind confirmation");
+  assert.deepEqual(withoutFiles.rewind.filesChanged, []);
+  const beforeNoFilesFork = f.forks.length;
+  const noFilesFork = await f.control.action(first.nativeId, "rewind", { userMessageId: rewindIds.noFiles });
+  assert.ok(noFilesFork.nativeId);
+  assert.equal(noFilesFork.rewind.draft, "rewind without files");
+  assert.equal(f.forks.length, beforeNoFilesFork + 1);
+
   await assert.rejects(f.control.action(first.nativeId, "rewind", { userMessageId: "not-a-uuid" }), { code: "invalid" });
   await assert.rejects(f.control.action(first.nativeId, "compact"), { code: "invalid" });
 
   // A closed session is resumed only for the rewind and closed again.
   await f.control.close(first.nativeId);
-  assert.deepEqual(await f.control.action(first.nativeId, "rewind", { userMessageId: checkpoint }), { rewind: { canRewind: true, skippedLinks: 0 } });
+  const resumedRewind = await f.control.action(first.nativeId, "rewind", { userMessageId: checkpoint });
+  assert.ok(resumedRewind.nativeId);
+  assert.equal(resumedRewind.rewind.draft, "restore checkpoint");
   assert.equal(f.launches.length, 2);
   assert.ok(f.launches[1]!.includes("--resume"));
   assert.equal(f.envs[1]!.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING, "true");
@@ -138,7 +919,8 @@ test("Claude initializes stream-json, starts and follows up on the same process"
   const messages = await f.messages();
   assert.equal(messages[0]!.type, "control_request");
   assert.deepEqual(messages[0]!.request, { subtype: "initialize", hooks: {} });
-  assert.deepEqual(messages[1], { type: "user", session_id: first.nativeId, message: { role: "user", content: "hello" }, parent_tool_use_id: null });
+  assert.equal(typeof messages[1]!.uuid, "string");
+  assert.deepEqual(messages[1], { type: "user", uuid: messages[1]!.uuid, session_id: first.nativeId, message: { role: "user", content: "hello" }, parent_tool_use_id: null });
 });
 
 test("Claude idle exit retains ownership and follow-up respawns with --resume", async t => {
@@ -182,6 +964,8 @@ test("Claude approvals allow with original input, deny and clear pending metadat
   const first = await f.control.start({ cwd: f.root, prompt: "permission" });
   await waitFor(() => f.control.pendingApprovals(first.nativeId).length);
   assert.deepEqual(f.control.pendingApprovals(first.nativeId)[0]!.options, ["accept", "decline", "cancel"]);
+  assert.equal(f.control.pendingApprovals(first.nativeId)[0]!.text, "probe.txt");
+  assert.equal(f.control.pendingApprovals(first.nativeId)[0]!.details, JSON.stringify({ subtype: "can_use_tool", tool_name: "Write", display_name: "Write", input: { file_path: "probe.txt", content: "ok" }, description: "probe.txt", tool_use_id: "toolu-1" }, null, 2));
   await f.control.respond(first.nativeId, "permission-1", "accept");
   assert.equal((await first.done).finalText, "allow");
   assert.equal(f.control.pendingApprovals(first.nativeId).length, 0);
@@ -209,10 +993,11 @@ test("Claude AskUserQuestion exposes questions and returns answers in updatedInp
   ]);
   await assert.rejects(f.control.respond(first.nativeId, "ask-1", "accept"), { code: "invalid" });
   await assert.rejects(f.control.respond(first.nativeId, "ask-1", "accept", { "Which name?": "Conductor" }), { code: "invalid" });
-  await f.control.respond(first.nativeId, "ask-1", "accept", { "Which name?": "Conductor", "Which targets?": "Codex, Claude" });
+  await f.control.respond(first.nativeId, "ask-1", "accept", { "Which name?": "Conductor", "Which targets?": "Codex, Claude" }, { "Which targets?": "Keep both adapters" });
   assert.equal((await first.done).finalText, "allow");
   const response = (await f.messages()).find(message => message.type === "control_response")?.response.response;
   assert.deepEqual(response.updatedInput.answers, { "Which name?": "Conductor", "Which targets?": "Codex, Claude" });
+  assert.deepEqual(response.updatedInput.annotations, { "Which targets?": { notes: "Keep both adapters" } });
   assert.equal(response.updatedInput.questions.length, 2);
   const second = await f.control.send(first.nativeId, "ask");
   await waitFor(() => f.control.pendingApprovals(first.nativeId).length);
@@ -253,14 +1038,23 @@ test("Claude source upserts controlled sessions and approval events while passiv
   assert.equal(meta.capabilities.control, true); assert.equal(meta.status, "waiting_approval");
   assert.equal(meta.loaded, true);
   assert.equal(meta.cwd, f.root);
+  assert.deepEqual(source.diagnostics().sessions, [{ sessionId: meta.sessionId, title: "permission", status: "waiting_approval", terminalOpen: false, loaded: true }]);
   assert.ok(events.some(event => event.type === "approval_request" && event.requestId === "permission-1" && event.options?.includes("accept")));
+  const approval = events.find(event => event.type === "approval_request" && event.requestId === "permission-1");
+  assert.ok(approval?.type === "approval_request");
+  assert.equal(approval.details, JSON.stringify({ subtype: "can_use_tool", tool_name: "Write", display_name: "Write", input: { file_path: "probe.txt", content: "ok" }, description: "probe.txt", tool_use_id: "toolu-1" }, null, 2));
+  assert.equal(meta.pendingApprovals?.[0]?.details, approval.details);
   await source.control.respond(turn.nativeId, "permission-1", "accept"); await turn.done;
   await waitFor(async () => (await source.listSessions()).find(meta => meta.nativeId === turn.nativeId)?.status === "idle");
   assert.ok(upserts.some(meta => meta.pendingApprovals?.length));
   assert.equal((await source.listSessions()).find(meta => meta.nativeId === turn.nativeId)?.pendingApprovals?.length, 0);
+  assert.equal(source.diagnostics().sessions[0]?.status, "idle");
+  assert.equal(source.diagnostics().sessions[0]?.loaded, true);
   const history = await source.readEvents(turn.nativeId);
+  assert.equal(history.items.find(event => event.type === "approval_request")?.details, approval.details);
   await source.control.close(turn.nativeId);
   assert.equal((await source.listSessions()).find(meta => meta.nativeId === turn.nativeId)?.loaded, false);
+  assert.deepEqual(source.diagnostics().sessions, []);
   assert.ok(upserts.some(meta => meta.nativeId === turn.nativeId && meta.loaded === false));
   assert.deepEqual(await source.readEvents(turn.nativeId), history);
   await (await source.control.send(turn.nativeId, "after close")).done;
@@ -617,7 +1411,8 @@ test("Claude result modelUsage reports the main model's context window", async t
   const script = join(root, "fake-cli.mjs"); await writeFile(script, fake);
   const children: ChildProcessWithoutNullStreams[] = [];
   const reports: { id: string; model?: string; contextWindow?: number }[] = [];
-  const control = new ClaudeControl({ launch: (args, cwd) => { const child = spawn(process.execPath, [script, ...args], { cwd, stdio: "pipe", windowsHide: true }); children.push(child); return child; }, usage: (id, usage) => reports.push({ id, ...usage }) });
+  const control = new ClaudeControl({ launch: (args, cwd) => { const child = spawn(process.execPath, [script, ...args], { cwd, stdio: "pipe", windowsHide: true }); children.push(child); return child; }, usage: (id, usage) => reports.push({ id, ...usage }), limits: value => limits.push(value) });
+  const limits: Record<string, unknown>[] = [];
   t.after(async () => {
     await control.stop();
     await Promise.all(children.map(child => child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : new Promise<void>(resolve => { child.once("close", () => resolve()); child.kill(); })));
@@ -626,4 +1421,24 @@ test("Claude result modelUsage reports the main model's context window", async t
   const turn = await control.start({ cwd: root, prompt: "usage" });
   await turn.done;
   assert.deepEqual(reports, [{ id: turn.nativeId, model: "claude-test-5", contextWindow: 1000000 }]);
+  await waitFor(() => limits.length);
+  assert.deepEqual(limits, [{ five_hour: { utilization: 56, resets_at: "2026-12-07T17:40:00+00:00" } }]);
+});
+
+test("closing Claude with an unanswered question records cancellation", async t => {
+  const f = await setup(t);
+  const source = new ClaudeSource("test", { homeDir: f.root, projectsRoot: join(f.root, "projects"), dataDir: join(f.root, "question-data"),
+    spoolPath: join(f.root, "question-hooks.jsonl"), launch: f.launch, pollIntervalMs: 60_000 });
+  try {
+    await source.start(() => {});
+    const turn = await source.control.start({ cwd: f.root, prompt: "ask" });
+    await waitFor(() => source.control.pendingApprovals(turn.nativeId).length);
+    await source.control.close(turn.nativeId);
+    const events = (await source.readEvents(turn.nativeId, 0, 500)).items;
+    const resolved = events.findLast(event => event.type === "approval_resolved");
+    assert.ok(resolved?.type === "approval_resolved");
+    assert.equal(resolved.decision, "cancel");
+    const request = events.find(event => event.type === "approval_request");
+    assert.ok(request?.type === "approval_request" && request.questions?.length === 2);
+  } finally { await source.stop(); }
 });

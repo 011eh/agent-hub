@@ -75,11 +75,13 @@ test("sessionLinksPath defaults to the user profile, accepts an override and val
   }
 });
 
-test("dispatch and LAN control settings validate types, ranges and documented defaults", () => {
+test("dispatch defaults and legacy LAN control settings validate", () => {
   const base = configFromFile({}, {});
-  assert.deepEqual(configDefaults.dispatch, { maxConcurrent: 0, retry: 3, claudeIdleMinutes: 30 });
-  assert.deepEqual(configDefaults.control, { lan: false });
-  for (const dispatch of [null, [], "x", { maxConcurrent: -1 }, { maxConcurrent: 1.5 }, { retry: -1 }, { retry: "3" }, { claudeIdleMinutes: 0 }, { claudeIdleMinutes: 1.5 }]) {
+  assert.deepEqual(configDefaults.dispatch, { maxConcurrent: 0, retry: 3, claudeIdleMinutes: 30, directReportMinutes: 30, codexResultCommand: 'node "$HOME/.claude/skills/cli-agents/scripts/codex-run.mjs" --wait' });
+  assert.equal(base.dispatch, undefined);
+  const report = configFromFile({ dispatch: { directReportMinutes: 12 } }, {});
+  assert.equal(report.dispatch?.directReportMinutes, 12);
+  for (const dispatch of [null, [], "x", { maxConcurrent: -1 }, { maxConcurrent: 1.5 }, { retry: -1 }, { retry: "3" }, { claudeIdleMinutes: 0 }, { claudeIdleMinutes: 1.5 }, { directReportMinutes: 0 }, { directReportMinutes: 1.5 }, { directReportMinutes: "30" }]) {
     assert.throws(() => validateConfig({ ...base, dispatch } as unknown as typeof base), /dispatch/);
   }
   for (const control of [null, [], true, { lan: "true" }, { lan: 1 }]) {
@@ -89,6 +91,12 @@ test("dispatch and LAN control settings validate types, ranges and documented de
   assert.doesNotThrow(() => validateConfig(loaded));
   assert.equal(loaded.dispatch?.maxConcurrent, 2);
   assert.equal(loaded.control?.lan, true);
+  assert.equal(loaded.dispatch?.directReportMinutes, undefined);
+  assert.doesNotThrow(() => validateConfig({ ...base, dispatch: { codexResultCommand: "node custom-codex-run.mjs --wait" } }));
+  for (const codexResultCommand of [null, "", "  ", "line one\nline two", "x".repeat(101)]) {
+    assert.throws(() => validateConfig({ ...base, dispatch: { codexResultCommand } } as unknown as typeof base), /dispatch.codexResultCommand/);
+  }
+  assert.doesNotThrow(() => validateConfig(configFromFile({ control: { lan: false } }, {})));
 });
 
 test("Codex dispatch approval defaults are optional and use strict policy validation", () => {
@@ -105,6 +113,22 @@ test("Codex dispatch approval defaults are optional and use strict policy valida
     assert.throws(() => validateConfig({ ...base, dispatch: { codex } } as unknown as typeof base), /dispatch.codex/);
   }
   assert.doesNotThrow(() => validateConfig({ ...base, dispatch: { codex: {} } }));
+});
+
+test("Codex spin action defaults to flag and accepts only flag or interrupt", () => {
+  const base = configFromFile({}, {});
+  assert.equal(configDefaults.codexSpinAction, "flag");
+  assert.equal(base.codexSpinAction, undefined);
+  assert.doesNotThrow(() => validateConfig(base));
+  for (const codexSpinAction of ["flag", "interrupt"] as const) {
+    const loaded = configFromFile({ codexSpinAction }, {});
+    assert.equal(loaded.codexSpinAction, codexSpinAction);
+    assert.doesNotThrow(() => validateConfig(loaded));
+  }
+  for (const codexSpinAction of [null, true, 1, [], {}, "", "cancel", "interrupt ", "FLAG"]) {
+    const loaded = configFromFile({ codexSpinAction } as unknown as Parameters<typeof configFromFile>[0], {});
+    assert.throws(() => validateConfig(loaded), /codexSpinAction/);
+  }
 });
 
 test("Codex dispatch sandbox defaults are optional and strictly validated", () => {

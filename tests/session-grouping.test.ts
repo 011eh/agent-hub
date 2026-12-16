@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { bucketKey, directoryKey, directoryLabel, groupSessions, isGroupCollapsed, isTemporaryOrToolDirectory, matchesGlob, normalizeGroupPreferences, normalizePath, sortSessions, visibleDirectorySessions } from "../web/src/sessionGrouping.ts";
+import { bucketKey, directoryKey, directoryLabel, groupSessions, isGroupCollapsed, isTemporaryOrToolDirectory, matchesGlob, normalizeGroupPreferences, normalizePath, retainFinished, sortSessions, visibleDirectorySessions } from "../web/src/sessionGrouping.ts";
 import type { DirectoryGroup } from "../web/src/sessionGrouping.ts";
 import type { SessionMeta } from "../src/model/index.ts";
 
@@ -10,6 +10,15 @@ const session = (id: string, cwd?: string, status: SessionMeta["status"] = "idle
   cwd, status, updatedAt, capabilities: { liveDelta: false, status: true, control: false },
 });
 const flatten = (groups: DirectoryGroup[]) => groups.flatMap(group => group.directories ?? [group]);
+
+test("a rewound session is listed once, through its fork, unless open or the fork is still empty", () => {
+  const origin = session("origin", "D:/one");
+  const fork = { ...session("fork", "D:/one"), rewoundFrom: origin.sessionId };
+  const ids = (sessions: SessionMeta[], options = {}) => flatten(groupSessions(sessions, "desktop", undefined, { now: NOW, ...options })).flatMap(group => group.sessions.map(item => item.nativeId));
+  assert.deepEqual(ids([origin, fork]), ["fork"]);
+  assert.deepEqual(ids([origin, fork], { selected: origin.sessionId }).sort(), ["fork", "origin"]);
+  assert.deepEqual(ids([origin, { ...fork, empty: true }]), ["origin"]);
+});
 
 test("directory grouping sorts sessions, scopes keys by machine and freezes directory and row order on hover", () => {
   const a = session("a", "D:/one");
@@ -22,9 +31,25 @@ test("directory grouping sorts sessions, scopes keys by machine and freezes dire
   const changed = [{ ...a, status: "waiting_approval" as const }, b, { ...c, status: "running" as const, updatedAt: new Date(NOW + 1).toISOString() }];
   assert.deepEqual(groupSessions(changed, "desktop", frozen).flatMap(group => group.sessions.map(item => item.nativeId)), ["a", "b", "c"]);
   assert.deepEqual(groupSessions(changed, "desktop").flatMap(group => group.sessions.map(item => item.nativeId)), ["c", "a", "b"]);
-  assert.notEqual(directoryKey("desktop", a.cwd), directoryKey("laptop", a.cwd));
+  assert.notEqual(directoryKey("desktop", a.cwd), directoryKey("remote-node", a.cwd));
   assert.notEqual(directoryKey("desktop"), directoryKey("desktop", "__no_directory__"));
-  assert.deepEqual(groupSessions([a, { ...a, machine: "laptop" }], "laptop")[0]?.sessions.map(item => item.machine), ["laptop"]);
+  assert.deepEqual(groupSessions([a, { ...a, machine: "remote-node" }], "remote-node")[0]?.sessions.map(item => item.machine), ["remote-node"]);
+});
+
+test("the running view holds a finished session until it has been opened and left", () => {
+  const parent = session("parent", "D:/one", "running");
+  const child = { ...session("child", "D:/one", "running"), parentSessionId: parent.sessionId };
+  const tracked = new Map<string, boolean>();
+  const done = [{ ...parent, status: "idle" as const }, { ...child, status: "idle" as const }];
+  const shown = (retain: Set<string>, statuses?: SessionMeta["status"][]) => flatten(groupSessions(done, "desktop", undefined, { now: NOW, filter: "in_progress", statuses, retain }))
+    .flatMap(group => group.sessions.map(item => item.nativeId));
+  assert.equal(retainFinished(tracked, [parent, child]).size, 0);
+  // Unopened: the top-level session waits, the finished subsession leaves.
+  assert.deepEqual(shown(retainFinished(tracked, done)), ["parent"]);
+  assert.deepEqual(shown(retainFinished(tracked, done), ["error"]), []);
+  assert.deepEqual(shown(retainFinished(tracked, done, parent.sessionId)), ["parent"]);
+  assert.deepEqual(shown(retainFinished(tracked, done, parent.sessionId)), ["parent"]);
+  assert.deepEqual(shown(retainFinished(tracked, done)), []);
 });
 
 test("directory groups sort by prompt time and keep no directory last", () => {
@@ -53,19 +78,19 @@ test("nearest session-bearing ancestor owns nested rows with a relative sub-path
     session("root", "D:\\other_projects\\agent-config"),
     session("scripts", "D:\\other_projects\\agent-config\\skills\\aistudio\\scripts"),
     session("other", "D:\\other_projects\\agent-config-2"),
-  ], "desktop");
+  ], "desktop", undefined, { now: NOW });
   assert.equal(groups.length, 2);
   const root = groups.find(group => group.cwd?.endsWith("agent-config"))!;
   assert.equal(root.relativePaths["desktop:codex:scripts"], "skills\\aistudio\\scripts");
-  const nearest = groupSessions([session("a", "/work/project"), session("b", "/work/project/sub"), session("c", "/work/project/sub/deep")], "desktop");
+  const nearest = groupSessions([session("a", "/work/project"), session("b", "/work/project/sub"), session("c", "/work/project/sub/deep")], "desktop", undefined, { now: NOW });
   assert.equal(nearest.find(group => group.cwd === "/work/project/sub")!.relativePaths["desktop:codex:c"], "deep");
-  const peer = groupSessions([session("a", "/work"), { ...session("b", "/work/sub"), machine: "laptop" }], "laptop");
+  const peer = groupSessions([session("a", "/work"), { ...session("b", "/work/sub"), machine: "remote-node" }], "remote-node", undefined, { now: NOW });
   assert.equal(peer[0]!.cwd, "/work/sub");
 });
 
 test("drive and POSIX roots own descendants with correct relative paths", () => {
   for (const [root, child, relative] of [["D:\\", "D:\\code\\project", "code\\project"], ["/", "/work/project", "work/project"]]) {
-    const group = groupSessions([session("root", root), session("child", child)], "desktop")[0]!;
+    const group = groupSessions([session("root", root), session("child", child)], "desktop", undefined, { now: NOW })[0]!;
     assert.equal(group.relativePaths["desktop:codex:child"], relative);
   }
 });
@@ -191,6 +216,19 @@ test("in-progress excludes recent unknown, stale, idle and errors and combines w
   assert.deepEqual(groups.flatMap(group => group.sessions.map(item => item.nativeId)).sort(), ["approval", "running"]);
   assert.ok(groups.every(group => group.bucket === "normal"));
   assert.deepEqual(groupSessions(items, "desktop", undefined, { ...options, query: "running" }).flatMap(group => group.sessions.map(item => item.nativeId)), ["running"]);
+});
+
+test("an explicit error filter includes empty sessions with an error status", () => {
+  const emptyError = { ...session("errored-child", "D:/work", "error"), empty: true, parentSessionId: "desktop:codex:missing-parent" };
+  const hiddenEmpty = { ...session("empty-idle", "D:/other"), empty: true };
+  const catalog = [emptyError, hiddenEmpty];
+  const filter = { now: NOW, filter: "in_progress" as const, statuses: ["error"] as SessionMeta["status"][] };
+
+  const filtered = groupSessions(catalog, "desktop", undefined, filter);
+  assert.deepEqual(flatten(filtered).flatMap(group => group.sessions.map(item => item.nativeId)), ["errored-child"]);
+
+  const active = groupSessions(catalog, "desktop", undefined, { now: NOW, filter: "in_progress" });
+  assert.deepEqual(active.flatMap(group => group.sessions.map(item => item.nativeId)), []);
 });
 
 test("agent updates and status never reorder prompt-based rows or directories, new prompts do", () => {

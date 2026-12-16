@@ -77,9 +77,23 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`turn markers, err
     const errorDot = row(errorId).locator(".status-dot.status-error");
     assert.equal(await errorDot.getAttribute("aria-label"), "出错");
     assert.equal(await errorDot.getAttribute("title"), `出错：${readable}`);
+    assert.equal(await row(errorId).evaluate(row => getComputedStyle(row).animationName), "none");
     assert.match(await row(errorId).getAttribute("title"), /出错：This conversation has reached 105 model turns/);
     assert.match(await row(errorId).getAttribute("aria-label"), /出错/);
-    assert.equal(await page.locator(".session-header .status-dot.status-error").count(), 1);
+    assert.equal(await page.locator(".session-header .session-tab.selected .status-dot.status-error").count(), 1);
+    const directory = page.locator('.directory-heading[title="D:/work/project"]');
+    await directory.locator(".chevron.status-tone-error").waitFor();
+    await directory.click();
+    await directory.locator(".chevron.status-tone-error").waitFor();
+    assert.match(await directory.getAttribute("aria-label"), /出错/);
+    await directory.click();
+    append(runningId, { type: "status_changed", status: "waiting_approval" });
+    await directory.locator(".chevron.status-tone-waiting_approval").waitFor();
+    append(runningId, { type: "status_changed", status: "running" });
+    await directory.locator(".chevron.status-tone-error").waitFor();
+
+    await page.locator(".top-spacer .clear-error").click();
+    await directory.locator(".chevron.status-tone-running").waitFor();
     await page.locator(".counter-running .counter-filter").click();
     await row(runningId).waitFor();
     assert.equal(await row(errorId).count(), 0);
@@ -91,6 +105,32 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`turn markers, err
     append(errorId, { type: "status_changed", status: "running" });
     await row(errorId).locator(".status-dot.status-running").waitFor();
     assert.doesNotMatch(await row(errorId).getAttribute("title"), /出错/);
+    // Finished while the user is elsewhere: the green dot stays until the conversation is opened.
+    await row(runningId).click();
+    await page.locator(`.session-row.selected[data-session="${runningId}"]`).waitFor();
+    append(errorId, { type: "status_changed", status: "idle", marker: "completed" });
+    const completedDot = row(errorId).locator(".status-dot.status-completed");
+    // Once idle and unselected, the directory folds its oldest session away.
+    await page.getByRole("button", { name: /查看更多/ }).click();
+    await completedDot.waitFor({ state: "attached" });
+    assert.equal(await completedDot.getAttribute("aria-label"), "已完成");
+    const wave = page.locator(".session-entry.completion-wave").filter({ has: row(errorId) });
+    await wave.waitFor();
+    if (reducedMotion === "no-preference") {
+      assert.equal(await wave.evaluate(element => getComputedStyle(element, "::after").animationName), "completion-wave");
+    }
+    await page.waitForFunction(id => {
+      const button = document.querySelector(`[data-session="${CSS.escape(id)}"]`);
+      return !button?.parentElement?.classList.contains("completion-wave");
+    }, errorId);
+    // Opening it confirms the completion, also across a reload.
+    await row(errorId).click();
+    await completedDot.waitFor({ state: "detached" });
+    await page.reload();
+    await row(errorId).locator(".status-dot.status-idle").waitFor({ state: "attached" });
+    assert.equal(await completedDot.count(), 0);
+    append(errorId, { type: "status_changed", status: "running" });
+    await row(errorId).locator(".status-dot.status-running").waitFor();
 
     // Every sidebar row is one 32px line, with or without title, path or context ring; the relative path moves to the tooltip.
     const heights = async () => [...new Set(await page.locator(".session-row").evaluateAll(rows => rows.map(row => Math.round(row.getBoundingClientRect().height))))];
@@ -102,7 +142,7 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`turn markers, err
 
     // Context popover opens from the header ring and closes with Escape, returning focus.
     await row(runningId).click();
-    const ring = page.locator(".session-header .context-indicator");
+    const ring = page.locator(".top-spacer .context-indicator");
     await ring.click();
     const popover = page.getByRole("dialog", { name: "上下文用量" });
     await popover.waitFor();
@@ -114,6 +154,20 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`turn markers, err
     await page.keyboard.press("Escape");
     await popover.waitFor({ state: "detached" });
     assert.equal(await ring.evaluate(element => element === document.activeElement), true);
+
+    // A live failure flashes once. Remounting its unhandled row must leave only the red error icon.
+    await row(errorId).evaluate(element => {
+      element.addEventListener("animationend", event => {
+        if (event.animationName === "row-error") element.dataset.errorHighlightFinished = "true";
+      });
+    });
+    append(errorId, { type: "status_changed", status: "error", marker: "error", error: rawError });
+    await page.locator(`[data-session="${errorId}"][data-error-highlight-finished]`).waitFor();
+    await directory.click();
+    await row(errorId).waitFor({ state: "detached" });
+    await directory.click();
+    await errorDot.waitFor();
+    assert.equal(await row(errorId).evaluate(row => getComputedStyle(row).animationName), "none");
 
     await page.setViewportSize({ width: 420, height: 860 });
     await page.getByRole("button", { name: "返回会话列表", exact: true }).click();

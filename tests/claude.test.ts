@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { ClaudeSource, createSource } from "../src/sources/claude/index.ts";
 import { boundedRaw, realPrompt, toolTitle } from "../src/sources/claude/mapping.ts";
 import type { HubEvent } from "../src/model/index.ts";
@@ -62,6 +63,33 @@ async function all(source: ClaudeSource, id = "main") {
   return events;
 }
 
+test("Claude restores cached sessions under the current machine without losing history or error times", async () => {
+  const f = await setup();
+  const at = "2026-12-02T01:02:03.456Z";
+  const restarted = new ClaudeSource("renamed-host", f.options);
+  try {
+    await append(f.path, [
+      { type: "user", uuid: "u-rename", sessionId: "main", timestamp: at, cwd: "D:/synthetic", message: { content: "Synthetic prompt" } },
+      { type: "assistant", uuid: "e-rename", sessionId: "main", timestamp: at, isApiErrorMessage: true, message: { role: "assistant", content: [{ type: "text", text: "Synthetic API error" }] } },
+    ]);
+    await f.source.start(() => {});
+    const before = await all(f.source);
+    const error = (await f.source.listSessions())[0]!.lastError;
+    await f.source.stop();
+    await restarted.start(() => {});
+    const sessions = await restarted.listSessions();
+    assert.ok(sessions.length > 0);
+    assert.ok(sessions.every(meta => meta.machine === "renamed-host" && meta.sessionId.startsWith("renamed-host:claude:")));
+    assert.equal(sessions[0]!.previousSessionId, "test:claude:main");
+    assert.deepEqual(sessions[0]!.lastError, error);
+    const after = await all(restarted);
+    assert.deepEqual(after.map(event => ({ ...event, sessionId: "same-session" })), before.map(event => ({ ...event, sessionId: "same-session" })));
+    assert.ok(after.every(event => event.sessionId === "renamed-host:claude:main"));
+    const page = await restarted.readBefore("main", after.at(-1)!.seq + 1, 500);
+    assert.ok(page.items.every(event => event.sessionId === "renamed-host:claude:main"));
+  } finally { await restarted.stop(); await f.close(); }
+});
+
 test("Claude maps synthetic conversation blocks, deduplicates UUIDs, routes sidechains and uses native titles", async () => {
   const f = await setup();
   try {
@@ -88,10 +116,10 @@ test("Claude maps synthetic conversation blocks, deduplicates UUIDs, routes side
     const call = events.find(e => e.type === "tool_call");
     assert.equal(call?.type === "tool_call" && call.title, "echo synthetic");
     const results = events.filter(e => e.type === "tool_call_update");
-    assert.equal(results.length, 1);
+    assert.equal(results.length, 2);
     assert.equal(results[0]!.status, "failed");
     assert.equal(events.filter(e => e.type === "other" && e.label === "Subagent activity").length, 0);
-    assert.equal(events.filter(e => e.type === "other").length, 1);
+    assert.equal(events.filter(e => e.type === "other").length, 0);
     assert.deepEqual((await all(f.source, "main:agent:synthetic")).filter(event => event.type === "message").map(event => event.text), ["Synthetic task", "Synthetic result"]);
     const firstPage = await f.source.readEvents("main", 0, 2);
     assert.equal(firstPage.items.length, 2);
@@ -397,4 +425,47 @@ test("Claude discovery stays lazy and polling keeps real timestamps without time
     assert.equal((await f.source.listSessions())[0]!.updatedAt, ts);
     assert.equal(events.filter(event => event.type === "status_changed").length, 0);
   } finally { t.mock.timers.reset(); await f.close(); }
+});
+
+test("Claude question transcripts retain structured answers and notes through rescans, paging and restart", async () => {
+  const f = await setup();
+  const questions = [
+    { question: "Choose formats", multiSelect: true, options: [{ label: "JSON" }, { label: "CSV" }] },
+    { question: "Choose destination", options: [{ label: "Disk" }] },
+  ];
+  const answers = { "Choose formats": "JSON, CSV", "Choose destination": "Other: a synthetic bucket" };
+  const notes = { "Choose formats": "Preserve the header\nand Unicode 字段" + " synthetic note".repeat(1000) };
+  try {
+    await append(f.path, [
+      { type: "assistant", uuid: "ask-call", sessionId: "main", message: { content: [{ type: "tool_use", id: "ask-tool", name: "AskUserQuestion", input: { questions } }] } },
+      { type: "user", uuid: "ask-answer", sessionId: "main", toolUseResult: { questions, answers, annotations: { "Choose formats": { notes: notes["Choose formats"] } } },
+        message: { content: [{ type: "tool_result", tool_use_id: "ask-tool", content: "An abbreviated result" }] } },
+    ]);
+    await f.source.start(() => {});
+    await f.source.refresh();
+    const events = await all(f.source);
+    const call = events.find(event => event.type === "tool_call");
+    const result = events.find(event => event.type === "tool_call_update");
+    assert.ok(call?.type === "tool_call" && result?.type === "tool_call_update");
+    assert.deepEqual(call.questions, questions);
+    assert.deepEqual(result.questionResponse, { decision: "accept", answers, notes });
+    await f.source.stop();
+    // Emulate rows written before question metadata was indexed. The bounded raw record cannot contain the complete note.
+    const cache = new DatabaseSync(join(f.options.dataDir, "claude.sqlite"));
+    try {
+      for (const row of cache.prepare("SELECT seq, body FROM events WHERE session='main'").all()) {
+        const previous = JSON.parse(row.body as string);
+        delete previous.questions;
+        delete previous.questionResponse;
+        cache.prepare("UPDATE events SET body=? WHERE session='main' AND seq=?").run(JSON.stringify(previous), row.seq!);
+      }
+    } finally { cache.close(); }
+    const restarted = new ClaudeSource("test", f.options);
+    try {
+      await restarted.start(() => {});
+      assert.deepEqual(await all(restarted), events);
+      const page = await restarted.readBefore("main", events.at(-1)!.seq + 1, 500);
+      assert.deepEqual(page.items, events);
+    } finally { await restarted.stop(); }
+  } finally { await f.close(); }
 });

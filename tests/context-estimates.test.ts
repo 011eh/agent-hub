@@ -1,3 +1,4 @@
+import "./codex-env.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -5,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClaudeSource } from "../src/sources/claude/index.ts";
 import { CodexSource } from "../src/sources/codex/index.ts";
-import { contextUsageRows } from "../web/src/contextUsage.ts";
+import { claudeCacheExpiresAt, contextUsageRows } from "../web/src/contextUsage.ts";
 
 const lines = (...records: unknown[]) => records.map(value => JSON.stringify(value)).join("\n") + "\n";
 const at = (offset: number) => new Date(Date.now() - 10000 + offset * 1000).toISOString();
@@ -67,6 +68,18 @@ test("Codex estimates initialize before hydration, survive restart and reset onl
   assert.equal((await context())?.systemToolTokens, 980);
   await source.stop(); await source.start(() => {});
   await waitForMessages(20);
+});
+
+test("cache expiry supports legacy context, request timestamps and invalid or absent usage", () => {
+  const updatedAt = "2026-01-01T00:00:00Z";
+  const context = { used: 99000, updatedAt, source: "claude_transcript" as const, usage: { cachedInput: 98000, input: 1000 } };
+  assert.equal(claudeCacheExpiresAt(context), Date.parse(updatedAt) + 300000);
+  assert.equal(claudeCacheExpiresAt({ ...context, updatedAt: "2026-01-01T01:00:00Z", cache: { updatedAt, ttlMs: 3600000 } }), Date.parse(updatedAt) + 3600000);
+  assert.equal(claudeCacheExpiresAt({ ...context, source: "codex_rollout" }), undefined);
+  assert.equal(claudeCacheExpiresAt({ ...context, usage: { input: 99000 } }), undefined);
+  assert.equal(claudeCacheExpiresAt({ ...context, usage: undefined }), undefined);
+  assert.equal(claudeCacheExpiresAt({ ...context, updatedAt: "bad" }), undefined);
+  assert.equal(claudeCacheExpiresAt(undefined), undefined);
 });
 
 test("request bar partitions Codex subsets and excludes Claude output from input context", () => {

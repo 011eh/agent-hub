@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { ClaudeSource } from "../src/sources/claude/index.ts";
 import { HubStore } from "../src/core/store.ts";
 import { HubHttpServer } from "../src/http/server.ts";
+import { claudeCacheExpiresAt } from "../web/src/contextUsage.ts";
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "hub-context-claude-"));
@@ -17,6 +18,90 @@ async function fixture() {
 const assistant = (at: string, used: number, extra = {}) => ({ type: "assistant", timestamp: at, uuid: `${at}-${used}`, message: { model: "claude-test-exact", usage: { input_tokens: used, cache_creation_input_tokens: 10, cache_read_input_tokens: 20, output_tokens: 999 }, content: [{ type: "text", text: "answer" }], stop_reason: "end_turn" }, ...extra });
 const lines = (values: unknown[]) => values.map(value => JSON.stringify(value)).join("\n") + "\n";
 
+test("Claude transcript corrects a statusline fallback to the request's explicit hour TTL", async t => {
+  const f = await fixture();
+  const source = new ClaudeSource("test", f.options);
+  t.after(async () => { await source.stop(); await rm(f.root, { recursive: true, force: true }); });
+  await writeFile(f.file, lines([assistant(new Date(Date.now() - 10000).toISOString(), 100)]));
+  await source.start(() => {});
+  const at = new Date(Date.now() - 1000).toISOString();
+  const response = assistant(at, 1000);
+  await source.reportContext({ session_id: "session", context_window: { context_window_size: 200000, current_usage: response.message.usage } });
+  await appendFile(f.file, lines([{ ...response, requestId: "hour-request", message: { ...response.message,
+    usage: { ...response.message.usage, cache_creation: { ephemeral_1h_input_tokens: 10, ephemeral_5m_input_tokens: 0 } } } }]));
+  await source.refresh();
+  const cache = async () => (await source.listSessions())[0]!.context!.cache!;
+  assert.equal((await cache()).ttlMs, 3600000);
+  assert.equal((await cache()).updatedAt, at);
+  await source.stop(); await source.start(() => {});
+  assert.equal((await cache()).ttlMs, 3600000);
+  assert.equal((await cache()).updatedAt, at);
+  await source.reportContext({ session_id: "session", context_window: { context_window_size: 200000,
+    current_usage: { ...response.message.usage, output_tokens: 0 } } });
+  assert.equal((await cache()).ttlMs, 3600000);
+  assert.equal((await cache()).updatedAt, at);
+  const nextAt = new Date(Date.now() - 500).toISOString();
+  const next = assistant(nextAt, 2000);
+  await source.reportContext({ session_id: "session", context_window: { context_window_size: 200000, current_usage: next.message.usage } });
+  await source.stop();
+  await appendFile(f.file, lines([{ ...next, requestId: "next-hour-request", message: { ...next.message,
+    usage: { ...next.message.usage, cache_creation: { ephemeral_1h_input_tokens: 10, ephemeral_5m_input_tokens: 0 } } } }]));
+  await source.start(() => {});
+  assert.equal((await cache()).ttlMs, 3600000);
+  assert.equal((await cache()).updatedAt, nextAt);
+});
+
+test("Claude synthetic responses preserve the last real request and its cache expiry", async t => {
+  const f = await fixture();
+  const at = new Date(Date.now() - 600000).toISOString();
+  const source = new ClaudeSource("test", f.options);
+  t.after(async () => { await source.stop(); await rm(f.root, { recursive: true, force: true }); });
+  await writeFile(f.file, lines([assistant(at, 99000)]));
+  await source.start(() => {});
+  const expected = (await source.listSessions())[0]!.context!;
+  for (const [index, text] of ["No response requested.", "API Error: unavailable"].entries()) {
+    await appendFile(f.file, lines([{ type: "assistant", uuid: `synthetic-${index}`, timestamp: new Date(Date.now() + index).toISOString(),
+      isApiErrorMessage: index === 1, message: { model: "<synthetic>", content: [{ type: "text", text }], stop_reason: "stop_sequence",
+        usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } } }]));
+    await source.refresh();
+    const context = (await source.listSessions())[0]!.context!;
+    assert.equal(context.used, expected.used);
+    assert.deepEqual(context.usage, expected.usage);
+    assert.deepEqual(context.cache, expected.cache);
+    assert.equal(claudeCacheExpiresAt(context), Date.parse(at) + 300000);
+  }
+  await source.stop(); await source.start(() => {});
+  assert.equal((await source.listSessions())[0]!.context!.used, expected.used);
+  assert.deepEqual((await source.listSessions())[0]!.context!.cache, expected.cache);
+  await source.readEvents("session");
+  assert.deepEqual((await source.listSessions())[0]!.context!.cache, expected.cache);
+});
+
+test("Claude streaming records share one cache timestamp across append, restart and replay", async t => {
+  const f = await fixture();
+  const first = new Date(Date.now() - 100000).toISOString();
+  const last = new Date(Date.now() - 23000).toISOString();
+  const response = (at: string, uuid: string, id: string) => ({ ...assistant(at, 99000), uuid, requestId: id,
+    message: { ...assistant(at, 99000).message, id: `${id}-message` } });
+  await writeFile(f.file, lines([response(first, "first-block", "request-one")]));
+  const source = new ClaudeSource("test", f.options);
+  t.after(async () => { await source.stop(); await rm(f.root, { recursive: true, force: true }); });
+  await source.start(() => {});
+  await appendFile(f.file, lines([response(last, "last-block", "request-one")]));
+  await source.refresh();
+  const context = async () => (await source.listSessions())[0]!.context!;
+  assert.equal((await context()).updatedAt, last);
+  assert.equal((await context()).cache!.updatedAt, first);
+  await source.stop(); await source.start(() => {});
+  assert.equal((await context()).cache!.updatedAt, first);
+  await source.readEvents("session");
+  assert.equal((await context()).cache!.updatedAt, first);
+  const next = new Date(Date.now() + 1000).toISOString();
+  await appendFile(f.file, lines([response(next, "next-request", "request-two")]));
+  await source.refresh();
+  assert.equal((await context()).cache!.updatedAt, next);
+});
+
 test("Claude lists latest main-chain context, excludes sidechains, and refreshes after compaction", async t => {
   const f = await fixture();
   const at = new Date(Date.now() - 5000).toISOString();
@@ -24,7 +109,7 @@ test("Claude lists latest main-chain context, excludes sidechains, and refreshes
   const source = new ClaudeSource("test", f.options);
   t.after(async () => { await source.stop(); await rm(f.root, { recursive: true, force: true }); });
   await source.start(() => {});
-  assert.deepEqual((await source.listSessions())[0]?.context, { used: 1030, usage: { input: 1000, cachedInput: 20, cacheWriteInput: 10, output: 999 }, messageTokens: 2, systemToolTokens: 1028, window: 200000, updatedAt: at, source: "claude_transcript" });
+  assert.deepEqual((await source.listSessions())[0]?.context, { used: 1030, usage: { input: 1000, cachedInput: 20, cacheWriteInput: 10, output: 999 }, cache: { updatedAt: at, ttlMs: 300000 }, messageTokens: 2, systemToolTokens: 1028, window: 200000, updatedAt: at, source: "claude_transcript" });
   await mkdir(join(f.options.projectsRoot, "session", "subagents"), { recursive: true });
   await writeFile(join(f.options.projectsRoot, "session", "subagents", "agent-test.jsonl"), lines([assistant(new Date().toISOString(), 88888, { sessionId: "session", isSidechain: true })]));
   await source.refresh();
@@ -39,6 +124,30 @@ test("Claude lists latest main-chain context, excludes sidechains, and refreshes
   await source.stop();
   await source.start(() => {});
   assert.equal((await source.listSessions())[0]?.context?.used, 130);
+});
+
+test("Claude cache age survives repeated statusline reports, replay and restart", async t => {
+  const f = await fixture();
+  const at = new Date(Date.now() - 600000).toISOString();
+  const usage = { input_tokens: 1000, cache_creation_input_tokens: 10, cache_read_input_tokens: 20, output_tokens: 999 };
+  await writeFile(f.file, lines([assistant(at, 1000)]));
+  const source = new ClaudeSource("test", f.options);
+  t.after(async () => { await source.stop(); await rm(f.root, { recursive: true, force: true }); });
+  await source.start(() => {});
+  const cache = async () => (await source.listSessions())[0]?.context?.cache;
+  const expected = { updatedAt: at, ttlMs: 300000 };
+  const report = () => source.reportContext({ session_id: "session", context_window: { context_window_size: 200000, current_usage: usage } });
+  await report();
+  await report();
+  assert.deepEqual(await cache(), expected);
+  await source.readEvents("session");
+  assert.deepEqual(await cache(), expected);
+  await source.stop(); await source.start(() => {});
+  assert.deepEqual(await cache(), expected);
+  const next = new Date(Date.now() + 2000).toISOString();
+  await appendFile(f.file, lines([assistant(next, 1000)]));
+  await source.refresh();
+  assert.deepEqual(await cache(), { updatedAt: next, ttlMs: 300000 });
 });
 
 test("Claude discovers post-compaction usage on a fresh store and retains it during history replay", async t => {
@@ -95,7 +204,7 @@ test("Claude statusline window and latest usage win, survive restart, and work w
   assert.equal(await source.reportContext({ session_id: "session", context_window: { context_window_size: -1, current_usage: {} } }), undefined);
 });
 
-test("Claude unconfigured model shows tokens only and endpoint validates local JSON and emits metadata SSE", async t => {
+test("Claude unconfigured model shows tokens only and the authenticated endpoint validates JSON and emits metadata SSE", async t => {
   const f = await fixture();
   await writeFile(f.file, lines([assistant(new Date().toISOString(), 200, { message: { model: "unconfigured", usage: { input_tokens: 200 }, content: [] } })]));
   const source = new ClaudeSource("test", f.options);
@@ -115,12 +224,14 @@ test("Claude unconfigured model shows tokens only and endpoint validates local J
   assert.equal((await post("{}", { "content-type": "application/json", origin: "http://example.com" })).status, 403);
   assert.equal((await post("{}", { "content-type": "text/plain" })).status, 415);
   assert.equal((await post(JSON.stringify({ session_id: "s", context_window: { context_window_size: 1, current_usage: { input_tokens: "bad" } } }))).status, 400);
-  assert.equal((await fetch(`http://127.0.0.1:${lanPort}/api/claude/statusline`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status, 404);
+  const lanStatusline = `http://127.0.0.1:${lanPort}/api/claude/statusline`;
+  assert.equal((await fetch(lanStatusline, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status, 401);
   const controller = new AbortController();
   const response = await fetch(url + "/api/sessions/stream", { signal: controller.signal });
   const reader = response.body!.getReader();
   await reader.read();
-  assert.equal((await post(JSON.stringify({ session_id: "session", context_window: { context_window_size: 200000, current_usage: { input_tokens: 1000 } } }))).status, 204);
+  const report = { session_id: "session", context_window: { context_window_size: 200000, current_usage: { input_tokens: 1000 } } };
+  assert.equal((await fetch(lanStatusline, { method: "POST", headers: { authorization: "Bearer token", "content-type": "application/json" }, body: JSON.stringify(report) })).status, 204);
   const frame = await reader.read();
   assert.match(new TextDecoder().decode(frame.value), /"used":1000/);
   controller.abort(); await reader.cancel().catch(() => {});

@@ -1,0 +1,39 @@
+[
+  {
+    "timestamp": "2026-11-22T02:43:38.413Z",
+    "type": "compacted",
+    "payload": {
+      "message": "The implementation is complete. Verify the remaining checks and report the result.",
+      "replacement_history": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "PRIVATE_REPLACEMENT_HISTORY" }] }],
+      "replacement_history_metadata": [{ "history_sequence": 257, "sampled_through_sequence": 247, "client_authored": false }],
+      "retained_context": { "verified_answers": [], "incomplete": false, "user_messages": [], "user_messages_incomplete": false, "assistant_messages": [], "assistant_messages_incomplete": false, "next_order": 1 },
+      "window_number": 1,
+      "first_window_id": "window-0",
+      "previous_window_id": "window-0",
+      "window_id": "window-1",
+      "compaction_response_id": "response-compact-1",
+      "latest_token_usage_record": {
+        "thread_id": "compaction-session", "turn_id": "turn-1", "session_id": "compaction-session", "root_turn_id": "turn-1", "response_id": "response-1",
+        "usage": { "input_tokens": 246914, "cached_input_tokens": 244428, "cache_write_input_tokens": 2483, "output_tokens": 663, "reasoning_output_tokens": 516, "total_tokens": 247577 },
+        "turn_token_usage": { "input_tokens": 12662019, "cached_input_tokens": 12242646, "cache_write_input_tokens": 419142, "output_tokens": 74996, "reasoning_output_tokens": 26293, "total_tokens": 12737015 },
+        "thread_token_usage": { "input_tokens": 12662019, "cached_input_tokens": 12242646, "cache_write_input_tokens": 419142, "output_tokens": 74996, "reasoning_output_tokens": 26293, "total_tokens": 12737015 }
+      },
+      "resume_metadata": null
+    }
+  },
+  {
+    "timestamp": "2026-11-22T02:43:38.424Z",
+    "type": "event_msg",
+    "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 0, "output_tokens": 0, "total_tokens": 0 }, "model_context_window": 272000 }, "rate_limits": null }
+  },
+  {
+    "timestamp": "2026-11-22T02:43:38.434Z",
+    "type": "event_msg",
+    "payload": {
+      "type": "item_completed", "thread_id": "compaction-session", "turn_id": "turn-1",
+      "item": { "type": "ContextCompaction", "id": "compaction-item-1" },
+      "started_at_ms": 1795315398413,
+      "completed_at_ms": 1795315418434
+    }
+  }
+]

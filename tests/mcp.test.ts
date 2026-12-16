@@ -6,16 +6,17 @@ import { hostname } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { fixture, meta, message } from "./helpers.ts";
-import { HubTools, truncate, MAX_TEXT } from "../src/mcp/tools.ts";
+import { HubTools, truncate, localizeTimestamps, MAX_TEXT } from "../src/mcp/tools.ts";
 import { HubAggregator } from "../src/core/aggregator.ts";
 import { HubStore } from "../src/core/store.ts";
 import { HubHttpServer } from "../src/http/server.ts";
 import { FakeSource } from "../src/sources/fake/index.ts";
 import { config } from "./helpers.ts";
+import { McpCallLog, RingLogger } from "../src/core/observability.ts";
 
-async function connect(t: TestContext, url: string) {
+async function connect(t: TestContext, url: string, headers?: Record<string, string>) {
   const client = new Client({ name: "hub-http-test", version: "1.0.0" });
-  const transport = new StreamableHTTPClientTransport(new URL("/mcp", url));
+  const transport = new StreamableHTTPClientTransport(new URL("/mcp", url), { requestInit: { headers } });
   t.after(() => client.close());
   await client.connect(transport);
   assert.equal(transport.sessionId, undefined);
@@ -38,12 +39,23 @@ async function until(condition: () => boolean) {
   assert.fail("Condition did not become true");
 }
 
+test("MCP labels Claude server/discover HTTP 400 probes as unsupported information", () => {
+  const logger = new RingLogger();
+  const calls = new McpCallLog(10, logger);
+  calls.start({ method: "server/discover", client: "claude-code/2.1.335 (sdk-cli)" })( { ok: false, error: "HTTP 400", responseBytes: 671 });
+  const entry = calls.list()[0]!;
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, "HTTP 400");
+  assert.equal(logger.list()[0]!.level, "info");
+  assert.match(logger.list()[0]!.message, /server\/discover · unsupported/);
+});
+
 test("MCP HTTP initializes, lists and executes all tools with paging and bounded escaped text", async t => {
   const hub = await fixture({ machineLabel: "Local workstation" });
   t.after(() => hub.close());
   const client = await connect(t, hub.url);
   const tools = (await client.listTools()).tools;
-  assert.deepEqual(tools.map(tool => tool.name).sort(), ["cancel_job", "close_session", "dispatch", "get_job", "get_session", "list_sessions", "tail_output", "wait_for"]);
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ["cancel_job", "close_session", "dispatch", "get_job", "get_resume_context", "get_session", "get_session_tree", "list_sessions", "tail_output", "wait_for"]);
   assert.match(tools.find(tool => tool.name === "wait_for")!.description!, /Call again to keep waiting/);
   const instructions = client.getInstructions() ?? "";
   for (const usage of ["hub-dispatch.mjs run", "wait <jobId>", "wait-session <sessionId>", "get_job", "approvalPolicy", "close_session"]) assert.ok(instructions.includes(usage), `instructions mention ${usage}`);
@@ -93,14 +105,71 @@ test("MCP large pages remain bounded and advance cursors", async t => {
   const next = await call(client, "list_sessions", { limit: 100, offset: list.nextOffset });
   assert.notEqual(next.sessions[0].id, list.sessions[0].id);
   for (let seq = 1; seq <= 100; seq++) hub.store.append(message(hub.id, seq, "\u0001".repeat(50000)));
-  const detail = await call(client, "get_session", { id: hub.id, limit: 100 });
+  const detail = await call(client, "get_session", { id: hub.id, since: 0, limit: 100 });
   assert.ok(detail.hasMore && detail.nextCursor > 0 && detail.nextCursor < 100);
   const more = await call(client, "get_session", { id: hub.id, since: detail.nextCursor, limit: 100 });
   assert.equal(more.events[0].seq, detail.nextCursor + 1);
 });
 
+test("MCP resolves a bare native id and kind:nativeId to the full session id", async t => {
+  const hub = await fixture();
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  hub.store.upsertSession(meta("local", "native-abc"));
+  hub.store.append(message("local:fake:native-abc", 1, "hello"));
+  for (const id of ["native-abc", "fake:native-abc", "local:fake:native-abc"]) {
+    const detail = await call(client, "get_session", { id });
+    assert.equal(detail.session.id, "local:fake:native-abc", id);
+    assert.equal(detail.events[0].text, "hello");
+  }
+  assert.equal((await call(client, "tail_output", { id: "native-abc", lines: 1 })).output, "hello");
+  assert.equal((await call(client, "wait_for", { id: "native-abc", status: "unknown", timeoutSec: 0 })).matched, true);
+  const missing = await client.callTool({ name: "get_session", arguments: { id: "does-not-exist" } });
+  assert.equal(missing.isError, true);
+});
+
+test("MCP get_resume_context returns a compact continuation handoff", async t => {
+  const hub = await fixture();
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  hub.store.upsertSession({ ...hub.store.sessions.get(hub.id)!, status: "idle", title: "Continue this task" });
+  hub.store.append({ sessionId: hub.id, seq: 1, ts: "2026-12-09T10:00:00.000Z", type: "message", role: "user", text: "Inspect the failing test" });
+  hub.store.append({ sessionId: hub.id, seq: 2, ts: "2026-12-09T10:00:01.000Z", type: "tool_call", callId: "call-1", name: "command", input: { command: "npm test", cwd: "D:/repo" } });
+  hub.store.append({ sessionId: hub.id, seq: 3, ts: "2026-12-09T10:00:02.000Z", type: "tool_call_update", callId: "call-1", status: "completed", output: "1 failed" });
+  hub.store.append({ sessionId: hub.id, seq: 4, ts: "2026-12-09T10:00:03.000Z", type: "message", role: "assistant", text: "The test fails in the parser." });
+  const context = await call(client, "get_resume_context", { id: hub.id });
+  assert.equal(context.session.id, hub.id);
+  assert.equal(context.lastUserMessage.text, "Inspect the failing test");
+  assert.equal(context.lastAssistantMessage.text, "The test fails in the parser.");
+  assert.deepEqual(context.recentEvents.map((event: { type: string }) => event.type), ["message", "tool_call", "tool_call_update", "message"]);
+  assert.equal(context.recentEvents[1].input, undefined);
+  assert.match(context.note, /dispatch/);
+  assert.match((await call(client, "get_session", { id: hub.id })).note, /get_resume_context/);
+  assert.doesNotMatch((await call(client, "get_session", { id: hub.id, since: 0 })).note, /get_resume_context/);
+});
+
+test("MCP compact context keeps newest events within the escaped text budget", async t => {
+  const hub = await fixture();
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  hub.store.append({ sessionId: hub.id, seq: 1, ts: "2026-12-09T10:00:00.000Z", type: "message", role: "user", text: "\u0001".repeat(50000) });
+  for (let seq = 2; seq <= 22; seq++) hub.store.append(message(hub.id, seq, "\u0002".repeat(50000)));
+  hub.store.append({ sessionId: hub.id, seq: 23, ts: "2026-12-09T10:00:00.000Z", type: "status_changed", status: "idle" });
+  const context = await call(client, "get_resume_context", { id: hub.id, limit: 20 });
+  assert.equal(context.lastUserMessage.seq, 1);
+  assert.equal(context.lastAssistantMessage.seq, 22);
+  assert.equal(context.recentEvents.at(-1).seq, 23);
+  assert.equal(context.recentEvents.at(-1).status, "idle");
+  assert.equal(context.nextCursor, 23);
+  assert.equal(context.olderEventsOmitted, true);
+  assert.ok(context.recentEvents.length > 0 && context.recentEvents.length < 20);
+  const limited = await call(client, "get_resume_context", { id: hub.id, limit: 1 });
+  assert.deepEqual(limited.recentEvents.map((event: { seq: number }) => event.seq), [23]);
+  assert.equal(limited.olderEventsOmitted, true);
+});
+
 test("MCP includes peer sessions and offline machine state", async t => {
-  const peer = await fixture({ machine: "peer", machineLabel: "Build laptop" });
+  const peer = await fixture({ machine: "peer", machineLabel: "Remote workstation" });
   t.after(() => peer.close());
   peer.store.append(message(peer.id, 1, "peer output"));
   const hub = await fixture({ peers: [
@@ -111,8 +180,8 @@ test("MCP includes peer sessions and offline machine state", async t => {
   const client = await connect(t, hub.url);
   const listed = await call(client, "list_sessions", {});
   const http = await fetch(`${hub.url}/api/sessions`).then(response => response.json());
-  assert.deepEqual(listed.sessions.map((session: { id: string }) => session.id), http.map((session: { sessionId: string }) => session.sessionId));
-  assert.ok(listed.machines.find((machine: { name: string; label: string; online: boolean }) => machine.name === "peer" && machine.label === "Build laptop" && machine.online));
+  assert.deepEqual(listed.sessions.map((session: { id: string }) => session.id).sort(), http.map((session: { sessionId: string }) => session.sessionId).sort());
+  assert.ok(listed.machines.find((machine: { name: string; label: string; online: boolean }) => machine.name === "peer" && machine.label === "Remote workstation" && machine.online));
   assert.ok(listed.machines.find((machine: { name: string; online: boolean; lastError?: string }) => machine.name === "offline" && !machine.online && machine.lastError));
   assert.equal((await call(client, "get_session", { id: peer.id })).events[0].text, "peer output");
   assert.equal((await call(client, "tail_output", { id: peer.id, lines: 1 })).output, "peer output");
@@ -182,24 +251,36 @@ test("aborting an SDK HTTP wait releases polling and signal listeners", async t 
   assert.equal((await call(reconnected, "list_sessions", {})).sessions[0].id, hub.id);
 });
 
-test("MCP GET/DELETE return 405 and LAN MCP is 404", async t => {
+test("MCP requires POST and authenticates LAN clients before dispatch", async t => {
   const hub = await fixture({ lan: { listen: "0.0.0.0:0", token: "secret" } });
   t.after(() => hub.close());
+  const lan = `http://127.0.0.1:${hub.lanPort}`;
+  const headers = { authorization: "Bearer secret" };
   for (const method of ["GET", "DELETE"]) {
-    const response = await fetch(`${hub.url}/mcp`, { method });
-    assert.equal(response.status, 405);
-    assert.equal(response.headers.get("allow"), "POST");
+    for (const url of [hub.url, lan]) {
+      const response = await fetch(`${url}/mcp`, { method, headers });
+      assert.equal(response.status, 405);
+      assert.equal(response.headers.get("allow"), "POST");
+    }
   }
   for (const token of ["", "?token=secret"]) {
     for (const method of ["GET", "POST", "DELETE"]) {
-      const response = await fetch(`http://127.0.0.1:${hub.lanPort}/mcp${token}`, { method });
-      assert.equal(response.status, 404);
+      const response = await fetch(`${lan}/mcp${token}`, { method });
+      assert.equal(response.status, 401);
     }
   }
+  assert.equal((await fetch(`${lan}/mcp`, { method: "POST", headers: { authorization: "Bearer wrong" } })).status, 401);
+  const client = await connect(t, lan, headers);
+  assert.equal((await call(client, "list_sessions", {})).sessions[0].id, hub.id);
 });
 
 test("MCP dispatch, get_job and cancel_job use the shared job runner", async t => {
   const source = new FakeSource("local", 10, false, "codex");
+  const actions: unknown[] = [];
+  Object.assign(source.control, { action: async (nativeId: string, action: string, args: unknown) => {
+    actions.push({ nativeId, action, args });
+    return {};
+  } });
   const store = new HubStore(":memory:", [source]);
   for (const meta of await source.listSessions()) store.upsertSession(meta);
   await source.start(event => store.append(event), meta => store.upsertSession(meta));
@@ -235,7 +316,13 @@ test("MCP dispatch, get_job and cancel_job use the shared job runner", async t =
   assert.equal(cancelled.state, "cancelled");
   assert.equal(cancelled.exitCode, 130);
   const http = await (await fetch(`${url}/api/jobs/${job.id}`)).json();
-  assert.deepEqual(await call(client, "get_job", { id: job.id }), http);
+  const viaMcp = await call(client, "get_job", { id: job.id });
+  assert.match(viaMcp.createdAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d$/);
+  assert.equal(Date.parse(viaMcp.createdAt), Date.parse(http.createdAt));
+  assert.deepEqual(viaMcp, JSON.parse(localizeTimestamps(JSON.stringify(http))));
+  const rename = await call(client, "dispatch", { sessionId: found.sessionId, prompt: "/rename MCP title" });
+  await until(() => server.jobs.get(rename.id).state === "completed");
+  assert.deepEqual(actions, [{ nativeId: found.sessionId.slice("local:codex:".length), action: "rename", args: "MCP title" }]);
   const missing = await client.callTool({ name: "get_job", arguments: { id: "missing" } });
   assert.equal(missing.isError, true);
   store.saveJob({ ...server.jobs.get(job.id), finalText: "\u0001".repeat(50000) });
@@ -288,4 +375,32 @@ test("MCP Claude follow-ups accept permission modes, model, effort and structure
   assert.equal(next.effort, "high");
   assert.equal(next.confirmTerminal, true);
   assert.deepEqual(next.items, [{ type: "command", name: "inspect" }]);
+});
+
+test("MCP orders and searches sessions, omits finished tasks and reads the newest events first", async t => {
+  const hub = await fixture();
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  const at = "2026-01-01T00:00:00.000Z";
+  const task = (id: string, status: "running" | "completed") => ({ id, kind: "shell" as const, status, label: id, background: true, startedAt: at });
+  hub.store.upsertSession({ ...meta("local", "older"), title: "Invoice export", updatedAt: "2090-01-01T00:00:00.000Z" });
+  hub.store.upsertSession({ ...meta("local", "newer"), updatedAt: "2091-01-01T00:00:00.000Z", tasks: [task("done", "completed"), task("busy", "running")] });
+  const listed = await call(client, "list_sessions", { limit: 500 });
+  assert.deepEqual(listed.sessions.slice(0, 2).map((session: { id: string }) => session.id), ["local:fake:newer", "local:fake:older"]);
+  assert.equal(listed.sessions[0].runningTasks, 1);
+  assert.equal(listed.sessions[0].tasks, undefined);
+  assert.deepEqual((await call(client, "list_sessions", { query: "INVOICE" })).sessions.map((session: { id: string }) => session.id), ["local:fake:older"]);
+
+  for (let seq = 1; seq <= 5; seq++) hub.store.append(message("local:fake:newer", seq, `${seq} ${"x".repeat(2000)}`));
+  const latest = await call(client, "get_session", { id: "newer", limit: 2 });
+  assert.deepEqual(latest.events.map((event: { seq: number }) => event.seq), [4, 5]);
+  assert.deepEqual([latest.hasOlder, latest.olderBefore, latest.nextCursor], [true, 4, 5]);
+  assert.deepEqual(latest.session.tasks.map((value: { id: string }) => value.id), ["busy"]);
+  assert.equal(latest.limits, undefined);
+  const older = await call(client, "get_session", { id: "newer", before: latest.olderBefore, limit: 100 });
+  assert.deepEqual(older.events.map((event: { seq: number }) => event.seq), [1, 2, 3]);
+  assert.equal(older.hasOlder, false);
+  const full = await call(client, "get_session", { id: "newer", since: 4, limit: 1, maxFieldChars: 8000, includeDetails: true });
+  assert.equal(full.events[0].text.length, 2002);
+  assert.equal(full.session.tasks.length, 2);
 });

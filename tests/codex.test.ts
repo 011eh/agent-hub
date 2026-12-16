@@ -25,6 +25,8 @@ test("codex discovery reads recent rollouts, maps records, deduplicates and page
   const { root, sessions, statePath } = await workspace();
   const file = join(sessions, "rollout-basic.jsonl");
   await copyFile(fixture, file);
+  const recent = new Date();
+  await utimes(file, recent, recent);
   await writeFile(join(sessions, "rollout-old.jsonl"), metadata("old-session"));
   const old = new Date(Date.now() - 8 * 86_400_000);
   await utimes(join(sessions, "rollout-old.jsonl"), old, old);
@@ -84,6 +86,8 @@ test("codex byte tail buffers partial JSON and UTF-8 bytes until newline", async
   await tail.drain(file, (await stat(file)).size, value => seen.push(String(value.record.type)));
   assert.equal(seen.length, 1);
   await appendFile(file, "\n");
+  await assert.rejects(tail.drainBatches(file, (await stat(file)).size, () => { throw new Error("Index write failed"); }), /Index write failed/);
+  assert.equal(tail.completeOffset, first.length);
   await tail.drain(file, (await stat(file)).size, value => {
     const body = mapRecord(value.record)[0]?.body;
     assert.equal(body?.type === "message" ? body.text : "", "合成测试 🧪"); seen.push(String(value.record.type));
@@ -265,14 +269,17 @@ test("Codex detects a ten-minute silent open turn as possibly stalled", async t 
 
 test("Codex real open rollout reports record activity and latest context using shared read access", async t => {
   const file = "C:/Users/13956/.codex/sessions/2026/11/28/rollout-2026-11-28T07-48-09-01a21f68-c5b6-7632-929b-575182dde8c7.jsonl";
-  if (!await stat(file).catch(() => undefined)) { t.skip("Real rollout is absent on this machine"); return; }
+  const info = await stat(file).catch(() => undefined);
+  if (!info) { t.skip("Real rollout is absent on this machine"); return; }
   const summary = await summarize(file);
   assert.ok(summary);
   assert.ok(summary.activityMs > Date.parse("2026-11-27T23:48:09.916Z"));
   assert.equal(summary.updatedAt, new Date(summary.activityMs).toISOString());
   assert.ok(summary.marker === "task_started" || summary.marker === "task_complete" || summary.marker === "turn_aborted");
   assert.ok(summary.context && summary.context.used > 0);
-  const source = new CodexSource("test", { sessionsDir: dirname(file), statePath: ":memory:", appServerUrls: [] });
+  // This fixed-date fixture ages past the production discovery window.
+  const discoveryWindowDays = Math.max(7, Math.ceil((Date.now() - info.mtimeMs) / 86_400_000) + 1);
+  const source = new CodexSource("test", { sessionsDir: dirname(file), statePath: ":memory:", appServerUrls: [], discoveryWindowDays });
   t.after(() => source.stop());
   await source.start(() => {});
   const meta = (await source.listSessions()).find(value => value.nativeId === summary.nativeId);
@@ -320,6 +327,51 @@ test("codex correlates user IDs within a turn and preserves repeated prompts in 
   assert.ok(messages.every(event => event.type === "message" && event.role === "user"));
 });
 
+test("Codex error snapshots keep original timestamps after restart and later failures stay distinct", async t => {
+  const { root, sessions, statePath } = await workspace();
+  const at = new Date(Date.now() - 120_000).toISOString();
+  const error = "Synthetic persistent failure";
+  const record = (type: string, payload: unknown) => JSON.stringify({ timestamp: at, type, payload }) + "\n";
+  await writeFile(join(sessions, "rollout-error-snapshot.jsonl"), record("session_meta", { id: "error-snapshot", cwd: "C:/synthetic" }) +
+    record("event_msg", { type: "task_complete", error: { message: error } }));
+  const updatedAt = Math.floor(Date.parse(at) / 1000);
+  const server = new FakeAppServer((message, peer) => {
+    if (message.method === "thread/list") peer.send({ id: message.id, result: { data: [
+      { id: "error-snapshot", updatedAt, status: { type: "systemError", error } },
+      { id: "snapshot-only", updatedAt, status: { type: "systemError", error } },
+    ], nextCursor: null } });
+    else if (message.method === "thread/loaded/list") peer.send({ id: message.id, result: { data: [] } });
+    else if (message.id !== undefined) peer.send({ id: message.id, result: {} });
+  });
+  await server.start();
+  let source = new CodexSource("test", { sessionsDir: sessions, statePath, appServerUrls: [server.url], appServer: { autoStart: false }, pollMs: 60_000 });
+  t.after(async () => { await source.stop(); await server.stop(); await rm(root, { recursive: true, force: true }); });
+  const errorTimes: string[][] = [];
+  for (let cycle = 0; cycle < 2; cycle++) {
+    await source.start(() => {});
+    await waitFor(() => server.peers[cycle]?.received.some(message => message.method === "thread/list"));
+    await waitFor(async () => (await source.listSessions()).find(meta => meta.nativeId === "snapshot-only")?.lastError);
+    const metas = await source.listSessions();
+    errorTimes.push([metas.find(meta => meta.nativeId === "error-snapshot")!.lastError!.at, metas.find(meta => meta.nativeId === "snapshot-only")!.lastError!.at]);
+    if (cycle === 0) {
+      await source.stop();
+      source = new CodexSource("test", { sessionsDir: sessions, statePath, appServerUrls: [server.url], appServer: { autoStart: false }, pollMs: 60_000 });
+    }
+  }
+  assert.deepEqual(errorTimes[0], [at, new Date(updatedAt * 1000).toISOString()]);
+  assert.deepEqual(errorTimes[1], errorTimes[0]);
+  const peer = server.peers.at(-1)!;
+  peer.send({ method: "thread/status/changed", params: { threadId: "error-snapshot", status: { type: "notLoaded" } } });
+  peer.send({ method: "thread/status/changed", params: { threadId: "error-snapshot", status: { type: "systemError", error: JSON.stringify({ error: { message: error } }) } } });
+  await waitFor(async () => (await source.readEvents("error-snapshot", 0, 500)).items.some(event => event.type === "status_changed" && event.status === "error" && event.seq > 1));
+  const repeated = (await source.readEvents("error-snapshot", 0, 500)).items.filter(event => event.type === "status_changed" && event.status === "error");
+  assert.ok(repeated.every(event => event.ts === at), "rediscovery must not create a newly timed error notice");
+  peer.send({ method: "turn/started", params: { threadId: "error-snapshot", turn: { id: "new-turn" } } });
+  await waitFor(async () => (await source.listSessions()).find(meta => meta.nativeId === "error-snapshot")?.status === "running");
+  peer.send({ method: "turn/completed", params: { threadId: "error-snapshot", turn: { id: "new-turn", status: "failed", error: { message: error } } } });
+  await waitFor(async () => Date.parse((await source.listSessions()).find(meta => meta.nativeId === "error-snapshot")?.lastError?.at ?? "") > Date.parse(at));
+});
+
 test("codex passive observer resumes active threads, maps deltas, ignores approval requests, deduplicates and reconnects", async t => {
   const { root, sessions, statePath } = await workspace();
   const file = join(sessions, "rollout-live.jsonl");
@@ -342,7 +394,7 @@ test("codex passive observer resumes active threads, maps deltas, ignores approv
   });
   await server.start();
   const events: HubEvent[] = [];
-  let source = new CodexSource("test", { sessionsDir: sessions, appServerUrls: [server.url], statePath, pollMs: 20, reconnectMs: 20 });
+  let source = new CodexSource("test", { sessionsDir: sessions, appServerUrls: [server.url], appServer: { autoStart: false }, statePath, pollMs: 20, reconnectMs: 20 });
   t.after(async () => { await source.stop(); await server.stop(); await rm(root, { recursive: true, force: true }); });
   await source.start(event => events.push(event));
   await waitFor(async () => (await source.listSessions()).find(meta => meta.nativeId === "active-thread")?.capabilities.liveDelta);
@@ -418,7 +470,7 @@ test("codex merges shared threads from multiple observers and changes stream own
   }));
   for (const server of servers) await server.start();
   const events: HubEvent[] = [];
-  const source = new CodexSource("test", { sessionsDir: sessions, statePath, appServerUrls: servers.map(server => server.url), reconnectMs: 1_000 });
+  const source = new CodexSource("test", { sessionsDir: sessions, statePath, appServerUrls: servers.map(server => server.url), appServer: { autoStart: false }, reconnectMs: 1_000 });
   t.after(async () => { await source.stop(); for (const server of servers) await server.stop(); await rm(root, { recursive: true, force: true }); });
   await source.start(event => events.push(event));
   await waitFor(() => servers.every(server => server.peers[0]?.received.some(message => message.method === "thread/resume")));
@@ -471,7 +523,7 @@ test("codex lists all pages and unsubscribes if an active resume races an idle n
     }
   });
   await server.start();
-  const source = new CodexSource("test", { sessionsDir: sessions, statePath, appServerUrls: [server.url] });
+  const source = new CodexSource("test", { sessionsDir: sessions, statePath, appServerUrls: [server.url], appServer: { autoStart: false } });
   t.after(async () => { await source.stop(); await server.stop(); await rm(root, { recursive: true, force: true }); });
   await source.start(() => {});
   await waitFor(() => server.peers[0]?.received.some(message => message.method === "thread/unsubscribe"));
@@ -489,7 +541,7 @@ test("codex treats a missing app-server as normal and logs once while retrying",
   const url = server.url;
   await server.stop();
   const logs: string[] = [];
-  const source = new CodexSource("test", { sessionsDir: sessions, statePath, appServerUrls: [url], reconnectMs: 10, debug: message => logs.push(message) });
+  const source = new CodexSource("test", { sessionsDir: sessions, statePath, appServerUrls: [url], appServer: { autoStart: false }, reconnectMs: 10, debug: message => logs.push(message) });
   t.after(async () => { await source.stop(); await rm(root, { recursive: true, force: true }); });
   await source.start(() => {});
   await waitFor(() => logs.length > 0);
@@ -534,4 +586,72 @@ test("codex titles skip injected wrappers and keep the first real prompt through
   assert.equal(events.length, 0);
   assert.equal(title('<image name="attachment"></image> Explain this image'), "Explain this image");
   assert.equal(title('<component name="config">'), 'component name="config">');
+});
+
+test("observer backfill preserves all backward cursors and terminal turn identity across restart", async t => {
+  const { root, sessions, statePath } = await workspace();
+  const id = "backfill";
+  const file = join(sessions, "rollout-backfill.jsonl");
+  const at = new Date().toISOString();
+  const record = (type: string, payload: unknown) => JSON.stringify({ timestamp: at, type, payload }) + "\n";
+  await writeFile(file, metadata(id) + record("event_msg", { type: "task_started", turn_id: "first" }) +
+    Array.from({ length: 750 }, (_, index) => record("response_item", { type: "reasoning", id: `reason-${index}`, summary: [{ text: "Hidden reasoning" }] })).join(""));
+  const server = new FakeAppServer((message, peer) => {
+    if (message.method === "initialize") peer.send({ id: message.id, result: {} });
+    if (message.method === "thread/list") peer.send({ id: message.id, result: { data: [{ id, status: { type: "active", activeFlags: [] } }], nextCursor: null } });
+    if (message.method === "thread/resume") peer.send({ id: message.id, result: { thread: { id, status: { type: "active", activeFlags: [] } } } });
+    if (message.method === "thread/unsubscribe") peer.send({ id: message.id, result: {} });
+  });
+  await server.start();
+  const emitted: HubEvent[] = [];
+  let source = new CodexSource("test", { sessionsDir: sessions, statePath, appServerUrls: [server.url], appServer: { autoStart: false }, pollMs: 60_000 });
+  t.after(async () => { await source.stop(); await server.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(event => emitted.push(event));
+  await waitFor(async () => (await source.listSessions()).find(meta => meta.nativeId === id)?.capabilities.liveDelta);
+  const peer = server.peers[0]!;
+  peer.send({ method: "item/agentMessage/delta", params: { threadId: id, turnId: "first", itemId: "reply", delta: "Live reply" } });
+  await waitFor(() => emitted.some(event => event.type === "message_delta"));
+  assert.equal(emitted.some(event => event.type === "reasoning"), false);
+  await appendFile(file, record("event_msg", { type: "task_complete", turn_id: "first", error: { message: "Failure detail" } }));
+  peer.send({ method: "turn/completed", params: { threadId: id, turn: { id: "first", status: "failed", error: { message: "Failure detail" } } } });
+  await waitFor(() => emitted.some(event => event.type === "status_changed" && event.status === "error"));
+  const all: HubEvent[] = [];
+  let before = Number.MAX_SAFE_INTEGER;
+  for (;;) {
+    const page = await source.readBefore(id, before, 137);
+    assert.ok(page.items.every(event => event.seq < before));
+    all.unshift(...page.items);
+    if (!page.hasMore) break;
+    assert.ok(page.nextCursor < before);
+    before = page.nextCursor;
+  }
+  assert.equal(all.filter(event => event.type === "reasoning").length, 750);
+  assert.equal(new Set(all.map(event => event.seq)).size, all.length);
+  const failures = all.filter(event => event.type === "status_changed" && event.status === "error");
+  assert.ok(failures.length > 0);
+  assert.ok(failures.every(event => event.type === "status_changed" && event.turnId === "first"));
+  await source.stop();
+  source = new CodexSource("test", { sessionsDir: sessions, statePath, appServerUrls: [], pollMs: 60_000 });
+  await source.start(() => {});
+  const tail = await source.readBefore(id, Number.MAX_SAFE_INTEGER, 137);
+  assert.deepEqual(tail.items, all.slice(-137));
+});
+
+test("Codex cached history remaps a renamed machine and records the previous acknowledgment identity", async t => {
+  const { root, sessions, statePath } = await workspace();
+  await writeFile(join(sessions, "rollout-rename.jsonl"), metadata("renamed") + line({ type: "message", role: "user", content: [{ text: "Synthetic prompt" }] }) + line({ type: "task_complete", error: { message: "Synthetic failure" } }, "event_msg"));
+  let source = new CodexSource("old-host", { sessionsDir: sessions, statePath, appServerUrls: [] });
+  t.after(async () => { await source.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(() => {});
+  const before = (await source.readEvents("renamed", 0, 500)).items;
+  const failure = (await source.listSessions()).find(meta => meta.nativeId === "renamed")!.lastError;
+  await source.stop();
+  source = new CodexSource("new-host", { sessionsDir: sessions, statePath, appServerUrls: [] });
+  await source.start(() => {});
+  const meta = (await source.listSessions()).find(meta => meta.nativeId === "renamed")!;
+  assert.equal(meta.previousSessionId, "old-host:codex:renamed");
+  assert.deepEqual(meta.lastError, failure);
+  const after = (await source.readEvents("renamed", 0, 500)).items;
+  assert.deepEqual(after, before.map(event => ({ ...event, sessionId: "new-host:codex:renamed" })));
+  assert.deepEqual((await source.readBefore("renamed", after.at(-1)!.seq + 1, 500)).items, after);
 });

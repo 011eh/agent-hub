@@ -81,7 +81,7 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
       assert.equal(await resume.getAttribute("title"), "复制恢复命令\n" + command);
       await resume.click();
       assert.equal(await page.evaluate(() => window.copies.at(-1)), command);
-      assert.equal(await page.locator(".avatar, .block-label, .session-header .kind-icon, .machine-name, .live-chip").count(), 0);
+      assert.equal(await page.locator(".avatar, .block-label, .machine-name, .live-chip").count(), 0);
       const failed = page.locator(".tool-failed").first();
       const running = page.locator(".tool-running");
       assert.equal(await page.locator(".tool-body").count(), 0);
@@ -92,7 +92,16 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
       await failed.waitFor();
       assert.equal(await running.locator(".tool-icon svg").count(), 1);
       assert.equal(await failed.locator(".exit-chip").innerText(), "exit 2");
-      assert.match(await page.locator(".tool-group > summary").innerText(), /读取了 1 个文件、运行了 2 个命令.*1 失败/s);
+      const processSummary = page.locator(".tool-group > summary");
+      assert.equal(await processSummary.locator(".process-step-icon, .process-running-icon").count(), 0);
+      assert.equal(await processSummary.locator(".process-status .spinner").count(), 1);
+      assert.equal(await processSummary.locator(".process-counts").innerText(), "执行中");
+      assert.equal(await processSummary.locator(".group-failed").count(), 0);
+      assert.match(await processSummary.locator(".group-current").innerText(), /^正在运行 /);
+      assert.equal(await processSummary.locator(".group-duration").count(), 1);
+      const counts = await processSummary.locator(".process-counts").innerText();
+      append({ type: "tool_call_update", callId: "read", status: "completed", outputDelta: "\nlate repeated completion" });
+      assert.equal(await processSummary.locator(".process-counts").innerText(), counts);
       await failed.locator(".block-toggle").click();
       const output = failed.locator(".tool-section").last();
       const input = failed.locator(".tool-section").first();
@@ -164,7 +173,8 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
       await page.evaluate(() => {
         Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
         document.execCommand = command => { window.copies.push(document.activeElement.value); return command === "copy"; };
-        const text = document.querySelector(".session-header h1").firstChild;
+        // Draggable tabs are not selectable, and timeline rows can be off screen.
+        const text = document.body.appendChild(Object.assign(document.createElement("p"), { textContent: "Selection fixture" }));
         const range = document.createRange(); range.selectNodeContents(text);
         window.getSelection().removeAllRanges(); window.getSelection().addRange(range);
       });
@@ -172,7 +182,7 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
       await page.keyboard.press("Enter");
       assert.equal(await page.evaluate(() => window.copies.at(-1)), command);
       assert.equal(await resume.evaluate(element => document.activeElement === element), true);
-      assert.equal(await page.evaluate(() => window.getSelection().toString()), "Message fixture");
+      assert.equal(await page.evaluate(() => window.getSelection().toString()), "Selection fixture");
       await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async () => { throw new Error("denied"); } } }));
       await resume.click();
       await resume.locator("..").getByText("已复制", { exact: true }).waitFor();

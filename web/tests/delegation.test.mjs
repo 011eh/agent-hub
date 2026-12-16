@@ -50,7 +50,8 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`delegation disclo
     assert.match(await disclosure.getAttribute("title"), /待审批/);
     assert.equal(await disclosure.locator(".status-waiting_approval").count(), 1);
     store.upsertSession({ ...child, status: "idle" });
-    await disclosure.locator(".status-running").waitFor();
+    // The running parent's own dot already shows this status.
+    await disclosure.locator(".status-dot").waitFor({ state: "detached" });
     assert.match(await disclosure.getAttribute("title"), /执行中/);
     store.upsertSession(child);
     await disclosure.locator(".status-waiting_approval").waitFor();
@@ -74,7 +75,7 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`delegation disclo
     // A group holding the selected subsession can be folded; the selection and timeline stay.
     await disclosure.click();
     await row(child).waitFor({ state: "detached" });
-    assert.equal(await page.locator(".session-header h1").count(), 1);
+    assert.equal(await page.locator(".session-header .session-tab.selected .tab-title").count(), 1);
     assert.equal(await row(parent).evaluate(element => element.classList.contains("holds-selection")), true);
     assert.equal(await disclosure.evaluate(element => element.classList.contains("holds-selection")), true);
     await disclosure.click();
@@ -83,29 +84,63 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`delegation disclo
     await parentLink.waitFor();
     await row(child).waitFor();
     await parentLink.click();
-    await page.waitForFunction(title => document.querySelector(".session-header h1")?.textContent === title, parentTitle);
+    await page.waitForFunction(title => document.querySelector(".session-header .session-tab.selected .tab-title")?.textContent === title, parentTitle);
     await disclosure.click();
     await row(child).waitFor({ state: "detached" });
     await page.reload();
     await disclosure.waitFor();
     assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
-    { await page.locator(".counter-running .counter-filter").click(); await page.locator(".counter-waiting_approval .counter-filter").click(); }
+    await page.locator(".counter-running .counter-filter").click();
+    await page.locator(".counter-waiting_approval .counter-filter").click();
+    assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
+    assert.equal(await page.locator(".delegated-child").count(), 0);
+    await disclosure.click();
     await row(child).waitFor();
     assert.equal(await page.locator(".delegated-child").count(), 2);
+    assert.equal(await page.evaluate(id => JSON.parse(localStorage.getItem("hub.foldedActiveDelegations"))[id], parent.sessionId), false);
+    await page.reload();
+    await row(child).waitFor();
     assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
+
+    const grandchild = meta("codex", "grandchild", "实时创建的子会话", 0, { status: "running", parentSessionId: child.sessionId });
+    const nestedDisclosure = row(child).locator("..").locator(".delegation-toggle");
+    assert.equal(await nestedDisclosure.count(), 0);
+    await page.locator(".connection.connected").waitFor();
+    store.upsertSession(grandchild);
+    await nestedDisclosure.waitFor();
+    assert.equal(await nestedDisclosure.getAttribute("aria-expanded"), "false");
+    assert.equal(await row(grandchild).count(), 0);
+    assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
+    store.upsertSession({ ...grandchild, status: "idle" });
+    await nestedDisclosure.waitFor({ state: "detached" });
+
     await disclosure.click();
     assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
+    assert.equal(await page.evaluate(id => JSON.parse(localStorage.getItem("hub.foldedActiveDelegations"))[id], parent.sessionId), true);
+    assert.equal(await page.evaluate(id => JSON.parse(localStorage.getItem("hub.expandedDelegations"))[id], parent.sessionId), false);
+    await page.reload();
+    await disclosure.waitFor();
+    assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
+    assert.equal(await row(child).count(), 0);
+    // Selecting a child opens its saved active fold once, then permits another manual fold.
+    await page.locator(`[data-tab-session="${child.sessionId}"] .session-tab`).click();
+    await row(child).waitFor();
+    assert.equal(await page.evaluate(id => JSON.parse(localStorage.getItem("hub.foldedActiveDelegations"))[id], parent.sessionId), false);
+    await disclosure.click();
+    await row(child).waitFor({ state: "detached" });
+    assert.equal(await row(parent).evaluate(element => element.classList.contains("holds-selection")), true);
     await disclosure.click();
     await row(child).waitFor();
+    await parentLink.click();
     store.upsertSession({ ...parent, status: "idle" });
-    await row(parent).locator(".row-title").waitFor();
-    await page.waitForFunction(id => document.querySelector(`[data-session="${id}"]`)?.classList.contains("context-parent"), parent.sessionId);
-    assert.equal(await row(parent).locator(":scope > .status-dot.status-idle").count(), 1);
+    // The finished parent was seen running, so the view holds it as a regular row.
+    await row(parent).locator(":scope > .status-dot.status-idle").waitFor({ state: "attached" });
+    assert.equal(await row(parent).evaluate(element => element.classList.contains("context-parent")), false);
     store.upsertSession({ ...older, status: "idle" });
     await row(older).waitFor({ state: "detached" });
     await page.getByRole("button", { name: "1 个子会话", exact: true }).waitFor();
     await row(parent).click();
-    assert.equal(await page.locator(".session-header h1").innerText(), parentTitle);
+    assert.equal(await page.locator(".session-header .session-tab.selected .tab-title").innerText(), parentTitle);
     store.upsertSession(parent);
     store.upsertSession(older);
     await page.getByRole("button", { name: "近期", exact: true }).click();
@@ -158,7 +193,20 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`delegation disclo
     await longLink.waitFor();
     assert.equal(await longLink.getAttribute("title"), `父会话：${longTitle}`);
     assert.equal(await overflow(), false);
-    assert.ok(await longLink.evaluate(element => element.scrollWidth > element.clientWidth));
+    const parentLabel = longLink.locator("span");
+    assert.equal(await parentLabel.isVisible(), false);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await longLink.locator("span").waitFor();
+    // Resizing remounts header actions into the desktop portal. Resolve the live label
+    // each frame because an element handle can retain the detached mobile label.
+    await page.waitForFunction(title => {
+      const label = document.querySelector(".top-spacer .parent-link > span");
+      return label?.textContent === title && label.clientWidth > 0 && label.scrollWidth > label.clientWidth;
+    }, `父会话：${longTitle}`);
+    assert.deepEqual(await parentLabel.evaluate(element => {
+      const style = getComputedStyle(element);
+      return { overflow: style.overflow, textOverflow: style.textOverflow };
+    }), { overflow: "hidden", textOverflow: "ellipsis" });
     assert.deepEqual(errors, []);
   } finally {
     await context.close();

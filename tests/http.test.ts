@@ -21,14 +21,41 @@ test("read-only routes filter sessions, validate paging, and serve placeholder",
   } finally { await hub.close(); }
 });
 
-test("local health exposes only the sidebar filter config and LAN health omits it", async () => {
+test("session snapshots return local rows during a pending peer refresh", async t => {
+  const hub = await fixture();
+  const gate = Promise.withResolvers<void>();
+  const refresh = t.mock.method(hub.server.peers, "refresh", () => gate.promise);
+  try {
+    void hub.server.peers.refresh();
+    const response = await fetch(`${hub.url}/api/sessions`, { signal: AbortSignal.timeout(2000) });
+    assert.deepEqual((await response.json()).map((row: { sessionId: string }) => row.sessionId), [hub.id]);
+    assert.equal(refresh.mock.callCount(), 1);
+  } finally { gate.resolve(); await hub.close(); }
+});
+
+test("authenticated LAN health and system diagnostics match the local listener", async () => {
   const directoryFilters = { collapse: ["**/tools"], hide: ["**/private"] };
   const hub = await fixture({ directoryFilters, lan: { listen: "127.0.0.1:0", token: "test" } });
   try {
-    const health = await fetch(`${hub.url}/api/health`).then(response => response.json()) as { directoryFilters: unknown };
+    const lanUrl = `http://127.0.0.1:${hub.lanPort}`;
+    const headers = { authorization: "Bearer test" };
+    const health = await fetch(`${hub.url}/api/health`).then(response => response.json());
     assert.deepEqual(health.directoryFilters, directoryFilters);
-    const lan = await fetch(`http://127.0.0.1:${hub.lanPort}/api/health`).then(response => response.json()) as { directoryFilters?: unknown };
-    assert.equal(lan.directoryFilters, undefined);
+    const lan = await fetch(`${lanUrl}/api/health`, { headers }).then(response => response.json());
+    for (const field of ["directoryFilters", "peers", "codexAppServer", "codex", "claude", "controlAllowed"]) assert.deepEqual(lan[field], health[field], field);
+    for (const path of ["/api/system/mcp", "/api/system/mcp/calls", "/api/system/mcp/sessions", "/api/system/logs"]) {
+      assert.equal((await fetch(lanUrl + path)).status, 401, path);
+      assert.equal((await fetch(lanUrl + path, { headers: { authorization: "Bearer wrong" } })).status, 401, path);
+      const result = await fetch(lanUrl + path, { headers });
+      assert.equal(result.status, 200, path);
+      const data = await result.json();
+      const local = await fetch(hub.url + path).then(response => response.json());
+      if (path === "/api/system/mcp") {
+        assert.deepEqual(data.tools, local.tools);
+        assert.equal(data.url, lanUrl + "/mcp");
+        assert.equal(data.requiresToken, true);
+      } else assert.deepEqual(data, local, path);
+    }
   } finally { await hub.close(); }
 });
 
@@ -78,7 +105,7 @@ test("LAN supplied Origin must match the listener's own origin even with credent
   const hub = await fixture({ lan: { listen: "0.0.0.0:0", token: "secret" }, allowedOrigins: ["http://localhost:5173"] });
   try {
     const lan = `http://${address}:${hub.lanPort}`;
-    for (const path of ["/", "/api/health", "/api/sessions/stream"]) {
+    for (const path of ["/", "/api/health", "/api/sessions/stream", "/mcp"]) {
       assert.equal((await probe(lan + path, { Authorization: "Bearer secret", Origin: lan })).status, 200);
       assert.equal((await probe(lan + path, { Authorization: "Bearer secret" })).status, 200);
       for (const Origin of ["http://evil.example", "http://localhost:5173", hub.url]) {
@@ -86,7 +113,7 @@ test("LAN supplied Origin must match the listener's own origin even with credent
       }
       assert.equal((await probe(lan + path, { Host: "evil.example", Origin: "http://evil.example", Authorization: "Bearer secret" })).status, 403);
     }
-    for (const headers of [{}, { Authorization: "Bearer secret" }] as Record<string, string>[]) assert.equal((await probe(lan + "/mcp", headers)).status, 404);
+    assert.equal((await probe(lan + "/mcp")).status, 401);
   } finally { await hub.close(); }
 });
 
@@ -120,8 +147,9 @@ test("LAN listener requires config token and enforces credentials for non-loopba
     assert.equal((await fetch(`${lan}/api/health`)).status, 401);
     assert.equal((await fetch(`${lan}/api/health?token=wrong`)).status, 401);
     assert.equal((await fetch(`${lan}/api/health?token=test-secret`)).status, 200);
+    assert.equal((await fetch(`${lan}/api/health?token=test-secret`, { headers: { authorization: "Bearer wrong" } })).status, 401);
     assert.equal((await fetch(`${lan}/api/health`, { headers: { Authorization: "Bearer test-secret" } })).status, 200);
-    assert.equal((await fetch(`http://127.0.0.1:${hub.lanPort}/api/health`)).status, 200);
+    assert.equal((await fetch(`http://127.0.0.1:${hub.lanPort}/api/health`)).status, 401);
   } finally { await hub.close(); }
 });
 
@@ -139,6 +167,7 @@ test("peer sessions and event pages are aggregated while an unavailable peer sta
   const peerEvent = message(peerSession.sessionId, 4, "from peer");
   const peerServer = createServer((req, res) => {
     const path = new URL(req.url!, "http://localhost").pathname;
+    assert.ok(!req.url!.includes("viewer-token"));
     assert.equal(req.headers.authorization, "Bearer peer-token");
     if (path === "/api/stream") {
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -152,11 +181,11 @@ test("peer sessions and event pages are aggregated while an unavailable peer sta
   });
   await new Promise<void>(resolve => peerServer.listen(0, "127.0.0.1", () => resolve()));
   const peerPort = (peerServer.address() as { port: number }).port;
-  const hub = await fixture({ peers: [{ name: "peer-one", url: `http://127.0.0.1:${peerPort}`, token: "peer-token" }, { name: "offline", url: "http://127.0.0.1:1", token: "offline-token" }] });
+  const hub = await fixture({ lan: { listen: "127.0.0.1:0", token: "viewer-token" }, peers: [{ name: "peer-one", url: `http://127.0.0.1:${peerPort}`, token: "peer-token" }, { name: "offline", url: "http://127.0.0.1:1", token: "offline-token" }] });
   try {
     const sessions = await fetch(`${hub.url}/api/sessions`).then(response => response.json()) as { sessionId: string }[];
     assert.ok(sessions.some(item => item.sessionId === peerSession.sessionId));
-    const events = await fetch(`${hub.url}/api/sessions/${encodeURIComponent(peerSession.sessionId)}/events`).then(response => response.json()) as { items: { seq: number }[] };
+    const events = await fetch(`http://127.0.0.1:${hub.lanPort}/api/sessions/${encodeURIComponent(peerSession.sessionId)}/events?token=viewer-token`).then(response => response.json()) as { items: { seq: number }[] };
     assert.equal(events.items[0]?.seq, 4);
     const stream = await readFrames(`${hub.url}/api/stream?session=${encodeURIComponent(peerSession.sessionId)}`, 1);
     assert.equal(stream[0]?.event.sessionId, peerSession.sessionId);

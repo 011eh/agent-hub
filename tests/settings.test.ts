@@ -1,3 +1,4 @@
+import "./codex-env.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -68,10 +69,10 @@ function assertNoSecrets(text: string) {
 }
 
 /** Reads metadata frames until predicate matches every wanted type. */
-async function metadataFrames(url: string, types: string[], action: () => Promise<unknown>) {
+async function metadataFrames(url: string, types: string[], action: () => Promise<unknown>, headers?: Record<string, string>) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5000);
-  const response = await fetch(`${url}/api/sessions/stream`, { signal: controller.signal });
+  const response = await fetch(`${url}/api/sessions/stream`, { headers, signal: controller.signal });
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
   const frames: { type: string; data: any }[] = [];
@@ -106,12 +107,12 @@ test("GET /api/system/settings returns editable, read-only and environment field
   assert.equal(view.path, path);
   assert.equal(view.writable, true);
   assert.deepEqual(view.editable, {
-    machineLabel: "", machineColor: "", machineIcon: "", peers: [{ name: "peer-a", label: "", color: "", icon: "server", enabled: true }], contextWindows: {},
-    codexStalledMinutes: 10, recentWindowHours: 24, directoryFilters: { collapse: [], hide: ["**/private/**"] },
+    machineLabel: "", machineColor: "", machineIcon: "", peers: [{ name: "peer-a", label: "", color: "", icon: "", enabled: true }], contextWindows: {},
+    codexStalledMinutes: 10, codexSpinAction: "flag", recentWindowHours: 24, directoryFilters: { collapse: [], hide: ["**/private/**"] },
     olderAfterDays: 7, directorySessionLimit: 3, collapseInactiveDirectories: true,
-    dispatch: { maxConcurrent: 0, retry: 3, claudeIdleMinutes: 30, codex: {} }, control: { lan: false },
+    dispatch: { maxConcurrent: 0, retry: 3, claudeIdleMinutes: 30, directReportMinutes: 30, codexResultCommand: 'node "$HOME/.claude/skills/cli-agents/scripts/codex-run.mjs" --wait', codex: {} },
   });
-  assert.ok(["desktop", "laptop", "server"].includes(view.readOnly.device));
+  assert.ok(["desktop", "portable", "server"].includes(view.readOnly.device));
   assert.equal(view.readOnly.lan?.tokenSet, true);
   assert.equal(view.readOnly.lan?.listen, "127.0.0.1:0");
   assert.equal(view.readOnly.port, 0);
@@ -138,12 +139,12 @@ test("encoded credential query keys are redacted in settings responses and machi
 
   let response!: Response;
   const frames = await metadataFrames(url, ["machine", "settings"], async () => {
-    response = await put({ peers: [{ name: "peer-a", label: "Laptop" }] });
+    response = await put({ peers: [{ name: "peer-a", label: "Remote workstation" }] });
   });
   assert.equal(response.status, 200);
   assertNoSecrets(await response.text());
   assertNoSecrets(JSON.stringify(frames));
-  assert.ok(frames.some(frame => frame.type === "machine" && frame.data.name === "peer-a" && frame.data.label === "Laptop"));
+  assert.ok(frames.some(frame => frame.type === "machine" && frame.data.name === "peer-a" && frame.data.label === "Remote workstation"));
   assertNoSecrets(await (await fetch(`${url}/api/machines`)).text());
   assert.equal(JSON.parse(await readFile(path, "utf8")).peers[0].url, peerUrl);
 });
@@ -208,12 +209,67 @@ test("peers clear a removed machine label after refreshing LAN health", async t 
   assert.deepEqual(labels, [undefined]);
 });
 
-test("settings are refused on the LAN listener", async t => {
-  const { lanUrl } = await hub(t);
+test("LAN settings require a Bearer token, persist edits and broadcast them to the browser", async t => {
+  const { lanUrl, url, path } = await hub(t);
+  const settings = `${lanUrl}/api/system/settings`;
   const headers = { authorization: `Bearer ${LAN_TOKEN}` };
-  assert.equal((await fetch(`${lanUrl}/api/system/settings`, { headers })).status, 403);
-  const put = await fetch(`${lanUrl}/api/system/settings`, { method: "PUT", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ machineLabel: "x" }) });
-  assert.equal(put.status, 403);
+  const localSettings = await (await fetch(`${url}/api/system/settings`)).json();
+  const get = await fetch(settings, { headers });
+  const raw = await get.text();
+  assertNoSecrets(raw);
+  assert.deepEqual(JSON.parse(raw), localSettings);
+  const put = (authorization: string) => fetch(settings, { method: "PUT", headers: { authorization, "content-type": "application/json" }, body: JSON.stringify({ machineLabel: "Team hub", recentWindowHours: 48 }) });
+  assert.equal((await fetch(settings)).status, 401);
+  assert.equal((await put("Bearer wrong")).status, 401);
+  assert.equal(await readFile(path, "utf8"), originalText);
+  const frames = await metadataFrames(lanUrl, ["settings", "machine"], async () => {
+    const saved = await put(headers.authorization);
+    assert.equal(saved.status, 200);
+    assertNoSecrets(await saved.text());
+  }, headers);
+  assertNoSecrets(JSON.stringify(frames));
+  assert.equal(frames.find(frame => frame.type === "settings")?.data.recentWindowHours, 48);
+  assert.ok(frames.some(frame => frame.type === "machine" && frame.data.label === "Team hub"));
+  assert.equal(JSON.parse(await readFile(path, "utf8")).machineLabel, "Team hub");
+});
+
+test("peer settings use the configured token and modify the target hub only", async t => {
+  const target = await hub(t, [], JSON.stringify({
+    ...original, machine: "remote-host", machineLabel: "Remote label", lan: { ...original.lan, token: PEER_TOKEN }, control: { lan: false },
+  }));
+  const local = await hub(t, [], JSON.stringify({
+    ...original, machineLabel: "Local label",
+    peers: [{ name: "remote-alias", url: target.lanUrl, token: PEER_TOKEN }],
+  }));
+  const remote = `${local.lanUrl}/api/machines/remote-alias/settings`;
+  const settings = "/api/system/settings";
+  const headers = { authorization: `Bearer ${LAN_TOKEN}` };
+  assert.equal((await fetch(`${target.lanUrl}${settings}?token=${PEER_TOKEN}`)).status, 401);
+  assert.equal((await fetch(`${target.lanUrl}${settings}`, { headers })).status, 401);
+  assert.equal((await fetch(`${remote}?token=${LAN_TOKEN}`)).status, 401);
+  const before = await readFile(local.path, "utf8");
+  const read = await fetch(remote, { headers });
+  assert.equal(read.status, 200);
+  const raw = await read.text();
+  assertNoSecrets(raw);
+  assert.equal((JSON.parse(raw) as SettingsView).readOnly.machine, "remote-host");
+  const put = (body: unknown) => fetch(remote, { method: "PUT", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
+  const invalid = await put({ port: 1234 });
+  assert.equal(invalid.status, 400);
+  assert.ok((await invalid.json()).fields.port);
+  const saved = await put({ machineLabel: "Changed remotely", machineColor: "teal", machineIcon: "portable", dispatch: { maxConcurrent: 2 } });
+  assert.equal(saved.status, 200);
+  assert.equal((await saved.json() as SettingsView).editable.dispatch.maxConcurrent, 2);
+  const persisted = JSON.parse(await readFile(target.path, "utf8"));
+  assert.equal(persisted.machineLabel, "Changed remotely");
+  assert.equal(await readFile(local.path, "utf8"), before);
+  const machine = (await machinesOf(local.url)).find(item => item.name === "remote-alias");
+  assert.equal(machine?.label, "Changed remotely");
+  assert.equal(machine?.color, "teal");
+  assert.equal(machine?.icon, "portable");
+  const probe = await fetch(`${remote}/peers/test`, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ url: local.lanUrl, token: LAN_TOKEN }) });
+  assert.deepEqual(await probe.json(), { ok: true, category: "ok", machine: "local" });
+  assert.equal((await fetch(`${local.url}/api/machines/remote-alias/settings`)).status, 200);
 });
 
 test("invalid settings return field errors and leave the file untouched", async t => {
@@ -237,6 +293,30 @@ test("invalid settings return field errors and leave the file untouched", async 
   await assert.rejects(stat(`${path}.bak`), { code: "ENOENT" });
 });
 
+test("Codex spin action validates, persists and applies live", async t => {
+  const spy = new SpySource();
+  const { put, path } = await hub(t, [spy]);
+  assert.equal(spy.settings.at(-1)?.codexSpinAction, "flag");
+  for (const codexSpinAction of [null, true, 1, [], {}, "", "cancel", "interrupt ", "FLAG"]) {
+    const response = await put({ codexSpinAction });
+    assert.equal(response.status, 400);
+    assert.ok((await response.json()).fields.codexSpinAction);
+    assert.equal(await readFile(path, "utf8"), originalText);
+    assert.equal(spy.settings.at(-1)?.codexSpinAction, "flag");
+  }
+  for (const codexSpinAction of ["interrupt", "flag"] as const) {
+    const response = await put({ codexSpinAction });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json() as SettingsView).editable.codexSpinAction, codexSpinAction);
+    assert.equal(JSON.parse(await readFile(path, "utf8")).codexSpinAction, codexSpinAction);
+    assert.equal((await loadConfig({ AGENTHUB_CONFIG: path })).codexSpinAction, codexSpinAction);
+    assert.equal(spy.settings.at(-1)?.codexSpinAction, codexSpinAction);
+    assert.equal((await put({ machineLabel: "Updated" })).status, 200);
+    assert.equal(JSON.parse(await readFile(path, "utf8")).codexSpinAction, codexSpinAction);
+    assert.equal(spy.settings.at(-1)?.codexSpinAction, codexSpinAction);
+  }
+});
+
 test("machine appearance validates, persists, and reaches health, machines, and settings frames", async t => {
   const { put, url, path } = await hub(t);
   const invalid = await put({ machineColor: "not-a-color", machineIcon: "router", peers: [{ name: "peer-a", color: "#12345", icon: "router" }] });
@@ -244,22 +324,22 @@ test("machine appearance validates, persists, and reaches health, machines, and 
   const fields = (await invalid.json() as { fields: Record<string, string> }).fields;
   for (const field of ["machineColor", "machineIcon", "peers.peer-a.color", "peers.peer-a.icon"]) assert.ok(fields[field], field);
   const frames = await metadataFrames(url, ["machine", "settings"], async () => {
-    const response = await put({ machineColor: "blue", machineIcon: "laptop", peers: [{ name: "peer-a", color: "#123456", icon: "cloud" }] });
+    const response = await put({ machineColor: "blue", machineIcon: "portable", peers: [{ name: "peer-a", color: "#123456", icon: "cloud" }] });
     assert.equal(response.status, 200);
   });
   const saved = JSON.parse(await readFile(path, "utf8"));
   assert.equal(saved.machineColor, "blue");
-  assert.equal(saved.machineIcon, "laptop");
+  assert.equal(saved.machineIcon, "portable");
   assert.equal(saved.peers[0].color, "#123456");
   assert.equal(saved.peers[0].icon, "cloud");
   const health = await (await fetch(`${url}/api/health`)).json() as { machineColor?: string; machineIcon?: string };
-  assert.deepEqual({ color: health.machineColor, icon: health.machineIcon }, { color: "blue", icon: "laptop" });
+  assert.deepEqual({ color: health.machineColor, icon: health.machineIcon }, { color: "blue", icon: "portable" });
   const machines = await (await fetch(`${url}/api/machines`)).json() as MachineMeta[];
   assert.equal(machines.find(machine => machine.name === "local")?.color, "blue");
-  assert.equal(machines.find(machine => machine.name === "local")?.icon, "laptop");
+  assert.equal(machines.find(machine => machine.name === "local")?.icon, "portable");
   assert.equal(machines.find(machine => machine.name === "peer-a")?.color, "#123456");
   assert.equal(machines.find(machine => machine.name === "peer-a")?.icon, "cloud");
-  assert.equal(frames.find(frame => frame.type === "machine" && frame.data.name === "local")?.data.color, "blue");
+  assert.equal(frames.findLast(frame => frame.type === "machine" && frame.data.name === "local")?.data.color, "blue");
 });
 
 test("custom machine icons trim and persist through settings", async t => {
@@ -274,7 +354,7 @@ test("PUT merges editable fields, keeps other keys and tokens, backs up and appl
   const { put, path, url } = await hub(t, [spy]);
   const sidebar = { olderAfterDays: 365, directorySessionLimit: 1, collapseInactiveDirectories: false };
   const body = {
-    machineLabel: " Desk ", peers: [{ name: "peer-a", label: "Laptop" }],
+    machineLabel: " Desk ", peers: [{ name: "peer-a", label: "Remote workstation" }],
     directoryFilters: { collapse: ["**/tmp/**", " ", "**/tmp/**"], hide: [] },
     contextWindows: { "claude-test": 200000 }, codexStalledMinutes: 5, recentWindowHours: 48,
     ...sidebar,
@@ -292,7 +372,7 @@ test("PUT merges editable fields, keeps other keys and tokens, backs up and appl
   const saved = JSON.parse(await readFile(path, "utf8"));
   assert.deepEqual(saved, {
     ...original, machineLabel: "Desk",
-    peers: [{ ...original.peers[0], label: "Laptop" }],
+    peers: [{ ...original.peers[0], label: "Remote workstation" }],
     directoryFilters: { collapse: ["**/tmp/**"], hide: [], note: "kept" },
     contextWindows: { "claude-test": 200000 }, codexStalledMinutes: 5, recentWindowHours: 48,
     ...sidebar,
@@ -301,13 +381,13 @@ test("PUT merges editable fields, keeps other keys and tokens, backs up and appl
 
   const machines = await (await fetch(`${url}/api/machines`)).json() as { name: string; label?: string }[];
   assert.equal(machines.find(machine => machine.name === "local")?.label, "Desk");
-  assert.equal(machines.find(machine => machine.name === "peer-a")?.label, "Laptop");
+  assert.equal(machines.find(machine => machine.name === "peer-a")?.label, "Remote workstation");
   const health = await (await fetch(`${url}/api/health`)).json() as ClientSettings & { machineLabel?: string };
   assert.equal(health.machineLabel, "Desk");
   assert.equal(health.recentWindowHours, 48);
   assert.deepEqual(health.directoryFilters, { collapse: ["**/tmp/**"], hide: [] });
   for (const [field, value] of Object.entries(sidebar)) assert.equal(health[field as keyof typeof sidebar], value);
-  assert.deepEqual(spy.settings.at(-1), { contextWindows: { "claude-test": 200000 }, codexStalledMinutes: 5, claudeIdleMinutes: 30 });
+  assert.deepEqual(spy.settings.at(-1), { contextWindows: { "claude-test": 200000 }, codexStalledMinutes: 5, codexSpinAction: "flag", recentWindowHours: 48, claudeIdleMinutes: 30 });
   assert.equal(frames.find(frame => frame.type === "machine" && frame.data.name === "local")?.data.label, "Desk");
   assert.deepEqual(frames.find(frame => frame.type === "settings")?.data, { directoryFilters: { collapse: ["**/tmp/**"], hide: [] }, recentWindowHours: 48, ...sidebar });
 
@@ -411,7 +491,7 @@ test("numeric and sidebar settings are validated when the configuration loads", 
   assert.equal(config.collapseInactiveDirectories, true);
 });
 
-test("dispatch and control settings merge partially, persist and apply to sources and the queue", async t => {
+test("dispatch settings apply to sources and the queue while legacy control updates round-trip", async t => {
   const spy = new SpySource();
   const idleSettings: number[] = [];
   spy.control = {
@@ -420,21 +500,23 @@ test("dispatch and control settings merge partially, persist and apply to source
     configure: settings => { idleSettings.push(settings.idleMinutes); },
   };
   const { put, path, server } = await hub(t, [spy], JSON.stringify({ ...original,
-    dispatch: { maxConcurrent: 1, retry: 2, claudeIdleMinutes: 15, note: "kept" }, control: { lan: false, note: "kept" } }));
-  const response = await put({ dispatch: { maxConcurrent: 2, claudeIdleMinutes: 5 }, control: { lan: true } });
+    dispatch: { maxConcurrent: 1, retry: 2, claudeIdleMinutes: 15, directReportMinutes: 45, codexResultCommand: "node old-wrapper.mjs --wait", note: "kept" }, control: { lan: false, note: "kept" } }));
+  const response = await put({ dispatch: { maxConcurrent: 2, claudeIdleMinutes: 5, directReportMinutes: 60, codexResultCommand: "node custom-wrapper.mjs --wait" }, control: { lan: true } });
   assert.equal(response.status, 200);
   const view = await response.json() as SettingsView;
   assert.equal(view.editable.dispatch.maxConcurrent, 2);
   assert.equal(view.editable.dispatch.retry, 2);
   assert.equal(view.editable.dispatch.claudeIdleMinutes, 5);
-  assert.equal(view.editable.control.lan, true);
+  assert.equal(view.editable.dispatch.directReportMinutes, 60);
+  assert.equal(view.editable.dispatch.codexResultCommand, "node custom-wrapper.mjs --wait");
+  assert.equal(Object.hasOwn(view.editable, "control"), false);
   assert.equal(spy.settings.at(-1)?.claudeIdleMinutes, 5);
   assert.deepEqual(idleSettings, [15, 5]);
   const saved = JSON.parse(await readFile(path, "utf8"));
-  assert.deepEqual(saved.dispatch, { maxConcurrent: 2, retry: 2, claudeIdleMinutes: 5, note: "kept" });
+  assert.deepEqual(saved.dispatch, { maxConcurrent: 2, retry: 2, claudeIdleMinutes: 5, directReportMinutes: 60, codexResultCommand: "node custom-wrapper.mjs --wait", note: "kept" });
   assert.deepEqual(saved.control, { lan: true, note: "kept" });
   const prior = await readFile(path, "utf8");
-  for (const body of [{ dispatch: { maxConcurrent: -1 } }, { dispatch: { retry: 0.5 } }, { dispatch: { claudeIdleMinutes: 0 } }, { control: { lan: "yes" } }, { dispatch: { extra: 1 } }, { control: { extra: true } }]) {
+  for (const body of [{ dispatch: { maxConcurrent: -1 } }, { dispatch: { retry: 0.5 } }, { dispatch: { claudeIdleMinutes: 0 } }, { dispatch: { directReportMinutes: 0 } }, { dispatch: { directReportMinutes: 1.5 } }, { dispatch: { codexResultCommand: "line one\nline two" } }, { control: { lan: "yes" } }, { dispatch: { extra: 1 } }, { control: { extra: true } }]) {
     const invalid = await put(body);
     assert.equal(invalid.status, 400);
     assert.equal(await readFile(path, "utf8"), prior);
@@ -506,7 +588,7 @@ async function stubPeer(t: import("node:test").TestContext, token: string) {
     requests.push({ path: req.url ?? "", token: seen });
     if (seen !== state.token) { res.writeHead(401, { "content-type": "application/json" }); res.end('{"error":"unauthorized"}'); return; }
     const path = new URL(req.url ?? "/", "http://x").pathname;
-    if (path === "/api/health") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, machine: "stub", hostname: "stub-host", os: "linux", device: "laptop" })); return; }
+    if (path === "/api/health") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, machine: "stub", hostname: "stub-host", os: "linux", device: "portable" })); return; }
     if (path === "/api/sessions") { res.writeHead(200, { "content-type": "application/json" }); res.end("[]"); return; }
     if (path === "/api/sessions/stream") {
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -540,7 +622,7 @@ test("peers can be added, edited, disabled and deleted without returning tokens"
   assertNoSecrets(addText);
   assert.ok(!addText.includes(NEW_TOKEN));
   const view = JSON.parse(addText) as SettingsView;
-  assert.deepEqual(view.peers.find(peer => peer.name === "peer-b"), { name: "peer-b", label: "Build box", color: "", icon: "server", url: "http://127.0.0.1:9/", tokenSet: true, enabled: true, envOverridden: false });
+  assert.deepEqual(view.peers.find(peer => peer.name === "peer-b"), { name: "peer-b", label: "Build box", color: "", icon: "", url: "http://127.0.0.1:9/", tokenSet: true, enabled: true, envOverridden: false });
   assert.equal((await machinesOf(url)).find(machine => machine.name === "peer-b")?.color, "purple");
   let saved = JSON.parse(await readFile(path, "utf8"));
   assert.deepEqual(saved.peers[1], { name: "peer-b", url: "http://127.0.0.1:9/", token: NEW_TOKEN, label: "Build box" });
@@ -614,7 +696,7 @@ test("peer polling starts, follows token changes and stops live", async t => {
   await until(async () => (await machinesOf(url)).find(machine => machine.name === "stub")?.online === true, "added peer is polled");
   await until(() => stub.streams.size === 1, "open streams follow the added peer");
   const stubMachine = (await machinesOf(url)).find(machine => machine.name === "stub");
-  assert.deepEqual({ hostname: stubMachine?.hostname, os: stubMachine?.os, device: stubMachine?.device, icon: stubMachine?.icon }, { hostname: "stub-host", os: "linux", device: "laptop", icon: "laptop" });
+  assert.deepEqual({ hostname: stubMachine?.hostname, os: stubMachine?.os, device: stubMachine?.device, icon: stubMachine?.icon }, { hostname: "stub-host", os: "linux", device: "portable", icon: "portable" });
 
   stub.state.token = ROTATED_TOKEN;
   assert.equal((await put({ peers: [{ name: "stub", token: ROTATED_TOKEN }] })).status, 200);
@@ -658,7 +740,7 @@ test("peer errors carry a category for localized display", async t => {
   assert.equal(categorizeError(new Error("Unexpected token < in JSON")), "bad_response");
 });
 
-test("test-connection endpoint is local-only, uses the stored token and never returns it", async t => {
+test("test-connection endpoint authenticates LAN clients, uses the stored token and never returns it", async t => {
   const stub = await stubPeer(t, PEER_TOKEN);
   const { url, lanUrl } = await hub(t, [], JSON.stringify({ ...original, peers: [{ name: "peer-a", url: stub.url, token: PEER_TOKEN }] }));
   const probe = async (base: string, body: unknown, headers: Record<string, string> = {}) => {
@@ -681,7 +763,10 @@ test("test-connection endpoint is local-only, uses the stored token and never re
   assert.ok(["refused", "timeout"].includes(closed.body.category));
   assert.equal((await probe(url, { url: `http://u:${NEW_TOKEN}@127.0.0.1:9/`, token: "x" })).status, 400);
   const before = stub.requests.length;
+  assert.equal((await probe(lanUrl, { url: stub.url, token: "", name: "peer-a" })).status, 401);
+  assert.equal(stub.requests.length, before);
   const lan = await probe(lanUrl, { url: stub.url, token: "", name: "peer-a" }, { authorization: `Bearer ${LAN_TOKEN}` });
-  assert.equal(lan.status, 404);
-  assert.equal(stub.requests.length, before, "the LAN listener must not probe peers");
+  assert.equal(lan.status, 200);
+  assert.equal(lan.body.ok, true);
+  assert.equal(stub.requests.at(-1)?.token, PEER_TOKEN);
 });

@@ -1,0 +1,33 @@
+[
+  {
+    "type": "system",
+    "subtype": "compact_boundary",
+    "uuid": "boundary-synthetic",
+    "sessionId": "main",
+    "timestamp": "2026-12-05T01:02:38.333Z",
+    "content": "Conversation compacted",
+    "isMeta": false,
+    "compactMetadata": {
+      "trigger": "manual",
+      "preTokens": 141764,
+      "postTokens": 10228,
+      "durationMs": 31642,
+      "cumulativeDroppedTokens": 131536,
+      "preCompactOrganizations": ["organization-synthetic"],
+      "preservedSegment": {
+        "headUuid": "head-synthetic",
+        "anchorUuid": "anchor-synthetic",
+        "tailUuid": "tail-synthetic"
+      }
+    }
+  },
+  {
+    "type": "user",
+    "uuid": "summary-synthetic",
+    "sessionId": "main",
+    "parentUuid": "boundary-synthetic",
+    "isCompactSummary": true,
+    "timestamp": "2026-12-05T01:02:38.330Z",
+    "message": { "role": "user", "content": "The synthetic task has inspected the input. Continue by validating the output." }
+  }
+]

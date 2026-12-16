@@ -8,7 +8,7 @@ import { ClaudeSource } from "../src/sources/claude/index.ts";
 import { parseTaskNotification, taskLaunch, transcriptEvents, userPrompt } from "../src/sources/claude/mapping.ts";
 import { readTaskOutput } from "../src/sources/claude/taskOutput.ts";
 import { CodexSource } from "../src/sources/codex/index.ts";
-import { mapItem } from "../src/sources/codex/mapping.ts";
+import { mapItem, mapRecord } from "../src/sources/codex/mapping.ts";
 import { HubStore } from "../src/core/store.ts";
 import { HubAggregator } from "../src/core/aggregator.ts";
 import { HubHttpServer } from "../src/http/server.ts";
@@ -263,6 +263,67 @@ test("Codex protocol task statuses, collab receivers, activity and unifiedExec s
   for (const [kind, expected] of [["started", "running"], ["completed", "completed"], ["interrupted", "killed"]]) assert.equal(mapItem({ type: "subAgentActivity", id: kind, kind, agentThreadId: "child", agentPath: "worker" }, true)[0]?.taskUpdates?.[0]?.status, expected);
 });
 
+test("Codex rollout shell completions accept native field names and envelope timestamps", () => {
+  for (const [source, toolUseId] of [["unified_exec_startup", "shell-call"], ["unified_exec_interaction", undefined]]) {
+    for (const [status, exitCode, expected] of [["completed", 0, "completed"], ["failed", -1, "failed"], ["interrupted", null, "killed"]]) {
+      const mapped = mapRecord({ type: "event_msg", payload: {
+        type: "item_completed", started_at_ms: Date.parse(at(0)), completed_at_ms: Date.parse(at(2)),
+        item: { type: "CommandExecution", id: "shell-call", process_id: "process", source, status, exit_code: exitCode, command: ["pwsh", "-Command", "<command>"], aggregated_output: "<output>" },
+      } });
+      assert.deepEqual(mapped[0]?.taskUpdates, [{ id: "process", kind: "shell", toolUseId, label: "pwsh\n-Command\n<command>", background: true, status: expected, ...(typeof exitCode === "number" ? { exitCode } : {}), startedAt: at(0), endedAt: at(2) }]);
+      assert.equal(mapped[1]?.body.type, "tool_call_update");
+      assert.equal((mapped[1]?.body as { status: string }).status, expected);
+    }
+  }
+});
+
+test("Codex native rollout completion settles a live shell task and survives restart", async t => {
+  const fake = new FakeAppServer((message, peer) => {
+    if (message.method === "initialize") peer.send({ id: message.id, result: {} });
+    if (message.method === "thread/list") peer.send({ id: message.id, result: { data: [{ id: "parent", status: { type: "active", activeFlags: [] } }], nextCursor: null } });
+    if (message.method === "thread/resume") peer.send({ id: message.id, result: { thread: { id: "parent", status: { type: "active", activeFlags: [] } } } });
+  });
+  await fake.start();
+  const root = await mkdtemp(join(tmpdir(), "agenthub-task-completion-"));
+  const sessionsDir = join(root, "sessions");
+  const file = join(sessionsDir, "rollout-shell.jsonl");
+  await append(file, [{ type: "session_meta", timestamp: at(0), payload: { id: "parent" } }]);
+  const options = { sessionsDir, statePath: join(root, "state.sqlite"), appServerUrls: [fake.url], appServer: { autoStart: false }, pollMs: 60_000, debug: () => {} };
+  const source = new CodexSource("test", options);
+  t.after(async () => { await source.stop(); await fake.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(() => {});
+  await waitFor(async () => (await source.listSessions()).find(meta => meta.capabilities.liveDelta));
+  const startedAtMs = Date.now();
+  fake.peers[0]!.send({ method: "item/completed", params: { threadId: "parent", turnId: "turn", item: {
+    type: "commandExecution", id: "shell-call", processId: "process", source: "unifiedExecStartup", status: "inProgress", command: "<command>", startedAtMs,
+  } } });
+  await waitFor(async () => (await source.listSessions()).find(meta => meta.nativeId === "parent")?.tasks?.[0]?.status === "running");
+  const completedAtMs = Date.now() + 1000;
+  await append(file, [{ type: "event_msg", timestamp: new Date(completedAtMs).toISOString(), payload: {
+    type: "item_completed", started_at_ms: startedAtMs, completed_at_ms: completedAtMs,
+    item: { type: "CommandExecution", id: "shell-call", process_id: "process", source: "unified_exec_startup", status: "failed", exit_code: -1, command: ["pwsh", "-Command", "<command>"], aggregated_output: "<output>" },
+  } }]);
+  const events = (await source.readEvents("parent", 0, 500)).items;
+  const checkTask = async (current: CodexSource) => {
+    const tasks = (await current.listSessions()).find(meta => meta.nativeId === "parent")?.tasks;
+    assert.equal(tasks?.length, 1);
+    assert.equal(tasks?.[0]?.status, "failed");
+    assert.equal(tasks?.[0]?.exitCode, -1);
+    assert.equal(tasks?.[0]?.toolUseId, "shell-call");
+    assert.equal(tasks?.[0]?.startedAt, new Date(startedAtMs).toISOString());
+    assert.equal(tasks?.[0]?.endedAt, new Date(completedAtMs).toISOString());
+  };
+  await checkTask(source);
+  assert.ok(events.some(event => event.type === "tool_call_update" && event.taskId === "process" && event.callId === "shell-call" && event.status === "failed"));
+  await source.stop();
+  const restarted = new CodexSource("test", { ...options, appServerUrls: [] });
+  try {
+    await restarted.start(() => {});
+    await checkTask(restarted);
+    assert.deepEqual((await restarted.readEvents("parent", 0, 500)).items, events);
+  } finally { await restarted.stop(); }
+});
+
 test("Codex observer continues unifiedExec output after startup completion and updates collab agent state", async t => {
   const fake = new FakeAppServer((message, peer) => {
     if (message.method === "initialize") peer.send({ id: message.id, result: {} });
@@ -270,7 +331,7 @@ test("Codex observer continues unifiedExec output after startup completion and u
     if (message.method === "thread/resume") peer.send({ id: message.id, result: { thread: { id: "parent", status: { type: "active", activeFlags: [] } } } });
   }); await fake.start();
   const root = await mkdtemp(join(tmpdir(), "agenthub-task-observer-"));
-  const source = new CodexSource("test", { sessionsDir: join(root, "sessions"), statePath: ":memory:", appServerUrls: [fake.url], pollMs: 60_000, debug: () => {} });
+  const source = new CodexSource("test", { sessionsDir: join(root, "sessions"), statePath: ":memory:", appServerUrls: [fake.url], appServer: { autoStart: false }, pollMs: 60_000, debug: () => {} });
   const events: HubEvent[] = [];
   t.after(async () => { await source.stop(); await fake.stop(); await rm(root, { recursive: true, force: true }); }); await source.start(event => events.push(event));
   await waitFor(async () => (await source.listSessions()).find(meta => meta.capabilities.liveDelta));
@@ -283,4 +344,8 @@ test("Codex observer continues unifiedExec output after startup completion and u
   send("item/completed", { item: { ...shell, status: "completed", exitCode: 0 } });
   await waitFor(async () => (await source.listSessions()).find(meta => meta.nativeId === "parent")?.tasks?.filter(task => task.status === "completed").length === 2);
   assert.ok(events.some(event => event.type === "tool_call_update" && event.callId === "spawn" && event.status === "completed" && event.taskId === "child"));
+  send("item/commandExecution/outputDelta", { itemId: "shell", delta: "after result" });
+  send("item/completed", { item: { type: "agentMessage", id: "marker", text: "<marker>" } });
+  await waitFor(() => events.some(event => event.type === "message" && event.itemId === "marker"));
+  assert.equal(events.some(event => event.type === "tool_call_update" && event.outputDelta === "after result"), false);
 });

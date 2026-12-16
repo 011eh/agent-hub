@@ -50,8 +50,8 @@ test("empty session visibility, direct links, metadata SSE and status count in b
     await page.keyboard.press("Escape");
     assert.equal(await page.locator('.directory-heading[title*="hidden-empty"]').count(), 0);
     await page.goto(`${base}/#/s/${encodeURIComponent("test:claude:hook-only")}`);
-    await page.locator(".session-header h1").waitFor();
-    assert.equal(await page.locator(".session-header h1").innerText(), "hook-only");
+    await page.locator(".session-header .session-tab.selected .tab-title").waitFor();
+    assert.equal(await page.locator(".session-header .session-tab.selected .tab-title").innerText(), "hook-only");
     await page.goto(`${base}/#/system/status`);
     await page.getByText("已隐藏 2 个空会话", { exact: true }).waitFor();
     await writeFile(join(projectsRoot, "hook-only.jsonl"), JSON.stringify({ type: "user", uuid: "new-prompt", timestamp: new Date().toISOString(), cwd: "D:/work/empty-only", message: { content: "Review incoming metadata" } }) + "\n");

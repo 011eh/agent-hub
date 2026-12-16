@@ -1,6 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { createServer, type Server } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -111,16 +112,34 @@ test("a second hub exits 0 with health machine and pid and preserves the first r
   const f = await workspace(t);
   const first = launch(t, f.path, f.home);
   const info = await first.ready();
+  const dashboard = `http://localhost:${info.port}`;
+  assert.ok(first.stdout.includes(`AgentHub listening at ${dashboard}`), first.stdout);
   const second = launch(t, f.path, f.home, { AGENTHUB_PORT: String(info.port) });
   assert.equal(await within(second.exited), 0, second.stderr);
-  assert.equal(second.stdout.trim(), `AgentHub is already running at http://127.0.0.1:${info.port} (machine startup-test, pid ${first.child.pid})`);
+  assert.equal(second.stdout.trim(), `AgentHub is already running at ${dashboard} (machine startup-test, pid ${first.child.pid})`);
   assert.equal(second.stderr, "");
   assert.equal((await readRuntimeFile(f.env))?.pid, first.child.pid);
-  const health = await fetch(`http://127.0.0.1:${info.port}/api/health`).then(response => response.json());
+  const health = await fetch(`${dashboard}/api/health`).then(response => response.json());
   assert.equal(health.pid, first.child.pid);
   assert.equal(await first.stop(), 0);
 });
 
+test("a second hub on the same database leaves running jobs alone", { timeout: 20000 }, async t => {
+  const f = await workspace(t);
+  await writeFile(f.path, JSON.stringify(config({ fake: false, machine: "startup-test", database: join(f.root, "hub.sqlite") })));
+  const first = launch(t, f.path, f.home);
+  const info = await first.ready();
+  const db = new DatabaseSync(join(f.root, "hub.sqlite"));
+  const body = { id: "probe-job", kind: "codex", state: "running", prompt: "p", attempts: 1, createdAt: new Date().toISOString(), startedAt: new Date().toISOString() };
+  db.prepare("insert into jobs (id, state, body) values (?, ?, ?)").run(body.id, body.state, JSON.stringify(body));
+  const second = launch(t, f.path, f.home, { AGENTHUB_PORT: String(info.port) });
+  assert.equal(await within(second.exited), 0, second.stderr);
+  const row = db.prepare("select state, body from jobs where id = ?").get(body.id) as { state: string; body: string };
+  db.close();
+  assert.equal(row.state, "running");
+  assert.equal(JSON.parse(row.body).error, undefined);
+  assert.equal(await first.stop(), 0);
+});
 test("a foreign HTTP health shape is rejected", { timeout: 20000 }, async t => {
   const f = await workspace(t);
   const port = await listen(t, createHttpServer((_req, res) => res.end(JSON.stringify({ ok: true, machine: "foreign", sources: {} }))));

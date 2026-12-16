@@ -138,27 +138,26 @@ test("queued jobs can be edited or pulled back, and both operations conflict aft
   assert.equal(server.jobs.get(first.id).prompt, "[approval] edited follow-up");
 });
 
-test("LAN control requires control.lan plus the token even on a loopback connection", async t => {
+test("LAN control requires the token even on a loopback connection with legacy settings", async t => {
   const hub = await fixture(t);
   const body = JSON.stringify({ kind: "codex", cwd: process.cwd(), prompt: "task" });
   const post = (token?: string) => fetch(`${hub.lanUrl}/api/jobs`, { method: "POST", headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body });
-  assert.equal((await post()).status, 403);
-  assert.equal((await post("control-secret")).status, 403);
-  hub.server.applySettings({ ...hub.options, control: { lan: true } });
-  assert.equal((await post()).status, 403);
-  assert.equal((await post("wrong")).status, 403);
+  assert.equal((await post()).status, 401);
+  assert.equal((await post("wrong")).status, 401);
   assert.equal((await post("control-secret")).status, 201);
+  const legacy = await fetch(`${hub.lanUrl}/api/jobs?token=control-secret`, { method: "POST", headers: { "content-type": "application/json" }, body });
+  assert.equal(legacy.status, 201);
   assert.equal((await hub.post("/api/jobs", { kind: "codex", cwd: process.cwd(), prompt: "local" })).status, 201);
   hub.server.applySettings({ ...hub.options, control: { lan: false } });
-  assert.equal((await post("control-secret")).status, 403);
+  assert.equal((await post("control-secret")).status, 201);
 });
 
 test("health reports controlAllowed with the same rule as the write routes", async t => {
   const hub = await fixture(t);
   const health = async (base: string) => (await (await fetch(`${base}/api/health`, { headers: { authorization: "Bearer control-secret" } })).json() as { controlAllowed: boolean }).controlAllowed;
   assert.equal(await health(hub.url), true);
-  assert.equal(await health(hub.lanUrl), false);
-  hub.server.applySettings({ ...hub.options, control: { lan: true } });
+  assert.equal(await health(hub.lanUrl), true);
+  hub.server.applySettings({ ...hub.options, control: { lan: false } });
   assert.equal(await health(hub.lanUrl), true);
 });
 
@@ -180,16 +179,14 @@ test("approval responses route to SourceControl.respond and session interrupts r
 });
 
 test("HTTP close releases the native session, rejects terminal holders and applies control authorization", async t => {
-  const { source, store, server, post, url, lanUrl } = await fixture(t);
+  const { source, store, post, lanUrl } = await fixture(t);
   const handle = await source.control.start({ cwd: process.cwd(), prompt: "[approval] close" });
   const id = `local:codex:${handle.nativeId}`;
   const path = `/api/sessions/${encodeURIComponent(id)}/close`;
   const closed: string[] = [];
   Object.assign(source.control, { close: async (nativeId: string) => { closed.push(nativeId); await source.control.interrupt(nativeId); } });
-  const denied = await fetch(`${lanUrl}${path}`, { method: "POST", headers: { authorization: "Bearer control-secret" } });
-  assert.equal(denied.status, 403);
-  const route = server as unknown as { jobsRoute(req: { method: string; socket: { remoteAddress: string } }, res: unknown, url: URL, lan: boolean): Promise<boolean> };
-  await assert.rejects(route.jobsRoute({ method: "POST", socket: { remoteAddress: "192.0.2.1" } }, {}, new URL(path, url), false), { status: 403 });
+  const denied = await fetch(`${lanUrl}${path}`, { method: "POST", headers: { "x-forwarded-for": "127.0.0.1" } });
+  assert.equal(denied.status, 401);
   const meta = store.sessions.get(id)!;
   store.upsertSession({ ...meta, terminal: { state: "open", holder: "terminal" } });
   const terminal = await post(path);
@@ -197,11 +194,37 @@ test("HTTP close releases the native session, rejects terminal holders and appli
   assert.equal((await terminal.json()).code, "terminal_open");
   assert.deepEqual(closed, []);
   store.upsertSession({ ...meta, terminal: { state: "closed" } });
-  assert.equal((await fetch(`${url}${path}`, { method: "POST", headers: { "content-type": "application/json" } })).status, 204);
+  assert.equal((await fetch(`${lanUrl}${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer control-secret" } })).status, 204);
   assert.deepEqual(closed, [handle.nativeId]);
   assert.equal((await handle.done).outcome, "interrupted");
   assert.equal(store.sessions.has(id), true);
   assert.equal((await post("/api/sessions/missing/close")).status, 404);
+});
+
+test("HTTP steers an active Codex turn without creating a job", async t => {
+  const { source, store, server, url, post } = await fixture(t);
+  const handle = await source.control.start({ cwd: process.cwd(), prompt: "[approval] steer" });
+  const id = `local:codex:${handle.nativeId}`;
+  const calls: unknown[] = [];
+  Object.assign(source.control, {
+    steer: async (...args: unknown[]) => { calls.push(args); },
+  });
+  store.upsertSession({ ...store.sessions.get(id)!, status: "running", stale: false, pendingApprovals: [] });
+  const response = await post(`/api/sessions/${encodeURIComponent(id)}/steer`, { prompt: "check the failing test", expectedTurnId: "turn-1" });
+  assert.equal(response.status, 204);
+  assert.deepEqual(calls, [[handle.nativeId, "check the failing test", undefined, "turn-1"]]);
+  assert.equal(server.jobs.list(undefined, Number.MAX_SAFE_INTEGER).length, 0);
+  assert.equal((await fetch(`${url}/api/jobs`)).status, 200);
+});
+
+test("HTTP steer validates JSON input and source capability", async t => {
+  const { source, store, post } = await fixture(t);
+  const handle = await source.control.start({ cwd: process.cwd(), prompt: "[approval] steer validation" });
+  const id = `local:codex:${handle.nativeId}`;
+  store.upsertSession({ ...store.sessions.get(id)!, status: "running", stale: false, pendingApprovals: [] });
+  assert.equal((await post(`/api/sessions/${encodeURIComponent(id)}/steer`, { prompt: "" })).status, 400);
+  assert.equal((await post(`/api/sessions/${encodeURIComponent(id)}/steer`, { prompt: "x", model: "unsafe" })).status, 400);
+  assert.equal((await post(`/api/sessions/${encodeURIComponent(id)}/steer`, { prompt: "x" })).status, 409);
 });
 
 test("ControlError codes map to the specified HTTP statuses", async t => {

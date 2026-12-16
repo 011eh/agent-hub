@@ -153,3 +153,31 @@ test("MCP usage accepts the new and legacy server names and tool prefixes", () =
   }
   assert.equal(usage.get("test:claude:compat")?.count, 6);
 });
+
+test("MCP dispatch calls identify their caller by prompt, including truncated inputs", () => {
+  const usage = new McpSessionUsage();
+  const ts = new Date().toISOString();
+  usage.observe({ type: "tool_call", sessionId: "test:claude:a", seq: 1, ts, callId: "1", name: "mcp__agent-hub__dispatch", input: { prompt: "do \"A\"\nnow", kind: "codex" } });
+  usage.observe({ type: "tool_call", sessionId: "test:codex:b", seq: 1, ts, callId: "2", name: "dispatch", server: "agent-hub", input: { truncated: true, json: `{"prompt":"long task ` + "x".repeat(50) + `\\` } });
+  usage.observe({ type: "tool_call", sessionId: "test:claude:c", seq: 1, ts, callId: "3", name: "mcp__agent-hub__list_sessions", input: { prompt: "do \"A\"\nnow" } });
+  assert.deepEqual(usage.findDispatchers("do \"A\"\nnow"), ["test:claude:a"]);
+  assert.deepEqual(usage.findDispatchers("long task " + "x".repeat(50) + " and more"), ["test:codex:b"]);
+  assert.deepEqual(usage.findDispatchers("unrelated"), []);
+  assert.deepEqual(usage.findDispatchers("do \"A\"\nnow", Date.now() + 10 * 60_000), []);
+});
+
+test("dispatchParent resolves a unique caller and skips ambiguous matches and already-parented targets", async () => {
+  const { HubAggregator } = await import("../src/core/aggregator.ts");
+  const usage = new McpSessionUsage();
+  const ts = new Date().toISOString();
+  const call = (sessionId: string, prompt: string, callId: string) => usage.observe({ type: "tool_call", sessionId, seq: 1, ts, callId, name: "mcp__agent-hub__dispatch", input: { prompt } });
+  call("m:claude:a", "unique task", "1");
+  call("m:claude:a", "shared task", "2");
+  call("m:codex:b", "shared task", "3");
+  const store = { mcpUsage: usage, sessions: new Map([["m:claude:a", {}], ["m:codex:b", {}], ["m:codex:child", { parentSessionId: "m:claude:x" }]]) };
+  const hub = Object.assign(Object.create(HubAggregator.prototype), { store }) as InstanceType<typeof HubAggregator>;
+  assert.equal(await hub.dispatchParent("unique task"), "m:claude:a");
+  assert.equal(await hub.dispatchParent("unique task", "m:claude:a"), undefined);
+  assert.equal(await hub.dispatchParent("shared task"), undefined);
+  assert.equal(await hub.dispatchParent("unique task", "m:codex:child"), undefined);
+});

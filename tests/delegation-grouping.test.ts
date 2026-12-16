@@ -74,6 +74,23 @@ test("in-progress retains idle ancestors and only active delegated children", ()
   assert.deepEqual(nested[0]!.children?.get(quiet.sessionId)?.map(item => item.nativeId), ["grandchild"]);
 });
 
+test("error filtering keeps empty failed children reachable under their parent and through search", () => {
+  const parent = session("parent", { status: "running" });
+  const children = ["runtime", "world", "checks"].map(id => session(id, {
+    parentSessionId: parent.sessionId, subagentOf: parent.sessionId, empty: true, status: "error",
+    lastError: { message: "stream disconnected before completion", at: new Date(now).toISOString() },
+  }));
+  const catalog = [parent, ...children];
+  const options: GroupingOptions = { now, filter: "in_progress", statuses: ["error"] };
+  const groups = groupSessions(catalog, "desktop", undefined, options);
+  assert.deepEqual(groups[0]!.sessions.map(item => item.nativeId), ["parent"]);
+  assert.deepEqual(groups[0]!.children?.get(parent.sessionId)?.map(item => item.nativeId), ["checks", "runtime", "world"]);
+
+  const searched = groupSessions(catalog, "desktop", undefined, { ...options, query: "world" });
+  assert.deepEqual(searched[0]!.sessions.map(item => item.nativeId), ["world"]);
+  assert.equal(searched[0]!.children, undefined);
+});
+
 test("in-progress leaves children flat when parents are absent, hidden, empty or on another machine", () => {
   const parent = session("parent", { cwd: "/private" });
   const child = session("child", { parentSessionId: parent.sessionId, status: "running" });

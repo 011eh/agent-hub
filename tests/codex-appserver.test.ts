@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { CodexSource } from "../src/sources/codex/index.ts";
 import { waitFor } from "./codex-support.ts";
 
@@ -65,7 +65,7 @@ test("Codex source auto-starts a detached app-server and reports its pid", async
   const f = await setup();
   const logs: string[] = [];
   const source = new CodexSource("test", { sessionsDir: f.sessions, statePath: join(f.root, "codex.sqlite"), appServerUrls: [f.url], appServer: { command: process.execPath, args: [f.script, f.url, f.marker] }, reconnectMs: 20, debug: message => logs.push(message) });
-  t.after(async () => { const pid = source.diagnostics()[0]?.pid; await source.stop(); if (pid) try { process.kill(pid); } catch {} await rm(f.root, { recursive: true, force: true }); });
+  t.after(async () => { await source.stop(); await rm(f.root, { recursive: true, force: true }); });
   await source.start(() => {});
   await waitFor(() => source.diagnostics()[0]?.connected === true);
   const health = source.diagnostics()[0]!;
@@ -74,6 +74,29 @@ test("Codex source auto-starts a detached app-server and reports its pid", async
   assert.equal((await readFile(f.marker, "utf8")).trim(), "spawn");
   assert.equal(logs.filter(line => line.includes("unavailable")).length, 1);
   assert.equal(logs.filter(line => line.includes("connected")).length, 1);
+});
+
+test("stopping the source closes the entire managed app-server tree", async t => {
+  const f = await setup();
+  const wrapper = join(f.root, "wrapper.mjs");
+  await writeFile(wrapper, `
+    import { spawn } from "node:child_process";
+    const child = spawn(process.execPath, process.argv.slice(2), { stdio: "ignore", windowsHide: true });
+    child.once("exit", code => process.exit(code ?? 1));
+  `);
+  const source = new CodexSource("test", { sessionsDir: f.sessions, statePath: join(f.root, "codex.sqlite"), appServerUrls: [f.url],
+    appServer: { command: process.execPath, args: [wrapper, f.script, f.url, f.marker] }, reconnectMs: 20, debug: () => {} });
+  t.after(async () => { await source.stop(); await rm(f.root, { recursive: true, force: true }); });
+  await source.start(() => {});
+  await waitFor(() => source.diagnostics()[0]?.connected);
+  await source.stop();
+  const url = new URL(f.url);
+  await waitFor(() => new Promise<boolean>(resolve => {
+    const socket = createConnection({ host: url.hostname, port: Number(url.port) });
+    socket.once("connect", () => { socket.destroy(); resolve(false); });
+    socket.once("error", () => resolve(true));
+  }));
+  assert.equal(source.diagnostics()[0]?.pid, undefined);
 });
 
 test("Codex source does not spawn when autoStart is disabled", async t => {

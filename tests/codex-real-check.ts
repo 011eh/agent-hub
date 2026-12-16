@@ -6,6 +6,7 @@ import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createServer } from "node:net";
+import { terminateAppServerTree } from "../src/sources/codex/appServer.ts";
 import { CodexSource } from "../src/sources/codex/index.ts";
 import type { HubEvent } from "../src/model/index.ts";
 import { waitFor, type RpcMessage } from "./codex-support.ts";
@@ -33,7 +34,7 @@ let output = "";
 server.stdout.on("data", chunk => { output += String(chunk); });
 server.stderr.on("data", chunk => { output += String(chunk); });
 const events: HubEvent[] = [];
-const source = new CodexSource("real-check", { sessionsDir, statePath: join(root, "cursors.sqlite"), appServerUrls: [url], reconnectMs: 100 });
+const source = new CodexSource("real-check", { sessionsDir, statePath: join(root, "cursors.sqlite"), appServerUrls: [url], appServer: { autoStart: false }, reconnectMs: 100 });
 let socket: WebSocket | undefined;
 const replies = new Map<number, RpcMessage>();
 const notifications: RpcMessage[] = [];
@@ -95,8 +96,7 @@ try {
   } finally {
     try {
       if (server.pid && !serverExited) {
-        const kill = spawn("taskkill.exe", ["/PID", String(server.pid), "/T", "/F"], { windowsHide: true });
-        await new Promise<void>(resolve => kill.once("exit", () => resolve()));
+        await terminateAppServerTree(server.pid);
         await waitFor(() => serverExited, 5_000);
       }
     } finally {

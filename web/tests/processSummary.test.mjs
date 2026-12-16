@@ -1,0 +1,102 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { chromium } from "@playwright/test";
+import { HubStore } from "../../src/core/store.ts";
+import { HubHttpServer } from "../../src/http/server.ts";
+
+test("process summaries retain completion order, recent text, inline running actions and failure affordances", { timeout: 60000 }, async () => {
+  const store = new HubStore(":memory:", []);
+  const server = new HubHttpServer(store, { machine: "test", port: 0, database: ":memory:", ringSize: 1000, fake: false, sources: {}, peers: [], webRoot: resolve("dist") });
+  const id = "test:codex:summary-order";
+  const epoch = Date.now() - 120000;
+  const at = seconds => new Date(epoch + seconds * 1000).toISOString();
+  store.upsertSession({ sessionId: id, machine: "test", kind: "codex", nativeId: "summary-order", title: "Process summary order", cwd: "D:/work", status: "running", updatedAt: at(60), empty: false, capabilities: { liveDelta: false, status: true, control: false } });
+  const append = (record, seconds) => store.append({ sessionId: id, seq: 0, ts: at(seconds), ...record });
+  const start = (callId, name, input, seconds) => append({ type: "tool_call", callId, name, input }, seconds);
+  const finish = (callId, seconds, changes = {}) => append({ type: "tool_call_update", callId, status: "completed", output: `${callId} finished`, ...changes }, seconds);
+  append({ type: "message", role: "user", text: "completion order" }, 0);
+  start("slow", "exec", { command: "slow command" }, 1);
+  start("fast", "Read", { file_path: "D:/work/fast.ts" }, 2);
+  start("tie", "Edit", { file_path: "D:/work/tie.ts" }, 3);
+  start("tie-2", "exec", { command: "failed command" }, 3.5);
+  append({ type: "reasoning", itemId: "order", text: "Review completion order" }, 4);
+  finish("tie", 5, { status: "failed", exitCode: 2 });
+  finish("tie-2", 5, { exitCode: 1 });
+  finish("fast", 5);
+  finish("slow", 9);
+  append({ type: "message", role: "assistant", text: "small mixed group" }, 10);
+  start("small-slow", "exec", { command: "older slow command" }, 11);
+  start("small-new", "Read", { file_path: "D:/work/newest.ts" }, 12);
+  finish("small-new", 15);
+  finish("small-slow", 19);
+  append({ type: "message", role: "assistant", text: "uniform group" }, 20);
+  for (const [index, name] of ["Read", "read_file", "View"].entries()) {
+    start(`uniform-${index}`, name, { file_path: `D:/work/uniform-${index}.ts` }, 21 + index);
+    finish(`uniform-${index}`, 26 - index);
+  }
+  append({ type: "message", role: "assistant", text: "running order" }, 30);
+  start("base", "exec", { command: "baseline" }, 31);
+  finish("base", 32);
+  start("running-new", "exec", { command: "newer command" }, 36);
+  start("running-old", "Edit", { file_path: "D:/work/older.ts" }, 34);
+  start("running-tie", "Grep", { query: "latest needle" }, 36);
+  start("last-complete", "Read", { file_path: "D:/work/latest-completed.ts" }, 37);
+  finish("last-complete", 38);
+  const { port } = await server.listen();
+  const browser = await chromium.launch({ channel: process.env.HUB_BROWSER_CHANNEL || "msedge", headless: true });
+  const context = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce" });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    await page.goto(`http://127.0.0.1:${port}/#/s/${encodeURIComponent(id)}`);
+    await page.getByLabel("显示思考").check();
+    const groups = page.locator(".tool-group");
+    await page.waitForFunction(() => document.querySelectorAll(".tool-group").length === 4);
+    const ordered = groups.nth(0);
+    const orderedSummary = ordered.locator(":scope > summary");
+    assert.equal(await orderedSummary.locator(".process-step-icon").count(), 0);
+    assert.equal(await orderedSummary.locator(".process-counts").innerText(), "已完成");
+    assert.equal(await orderedSummary.locator(".group-failed").count(), 0);
+    assert.equal(await orderedSummary.locator(".process-status path").getAttribute("d"), "M20 6 9 17l-5-5");
+    assert.equal(await orderedSummary.locator(".group-duration").innerText(), "用时 8 秒");
+    append({ type: "tool_call_update", callId: "fast", status: "completed", outputDelta: "\nlate output marker" }, 80);
+    await orderedSummary.click();
+    const flat = ordered.locator(".tool-list > .timeline-block");
+    assert.deepEqual(await flat.evaluateAll(elements => elements.map(element => element.querySelector(".tool-name, .reasoning-label")?.textContent)), ["exec", "Read", "Edit", "exec", "思考"]);
+    await flat.nth(1).locator(".block-toggle").click();
+    await flat.nth(1).getByText(/late output marker/).waitFor();
+    assert.equal(await orderedSummary.locator(".process-counts").innerText(), "已完成");
+    assert.equal(await orderedSummary.locator(".group-failed").count(), 0);
+    await orderedSummary.click();
+    await page.getByRole("combobox", { name: "活动详情" }).selectOption("compact");
+    assert.equal(await orderedSummary.locator(".process-counts").innerText(), "已完成");
+    assert.equal(await orderedSummary.locator(".group-failed").count(), 0);
+    assert.equal(await orderedSummary.locator(".process-status path").getAttribute("d"), "M20 6 9 17l-5-5");
+    await page.getByRole("combobox", { name: "活动详情" }).selectOption("standard");
+    const activeSummary = groups.nth(3).locator(":scope > summary");
+    assert.equal(await activeSummary.locator(".spinner").count(), 1);
+    assert.equal(await activeSummary.locator(".group-current").innerText(), "正在搜索 latest needle");
+    await page.getByRole("combobox", { name: "活动详情" }).selectOption("detailed");
+    assert.equal(await orderedSummary.locator(".group-failed").innerText(), "失败 2");
+    assert.equal(await orderedSummary.locator(".process-counts.group-failed").count(), 0);
+    assert.equal(await orderedSummary.locator(".process-status path").getAttribute("d"), "M20 6 9 17l-5-5");
+    assert.match(await groups.first().locator(".group-latest").innerText(), /fast.ts.*slow command/);
+    for (let index = 0; index < 60; index++) {
+      start(`overflow-${index}`, index % 2 ? "Edit" : "Read", { file_path: `D:/work/overflow-${index}.ts` }, 51);
+      finish(`overflow-${index}`, 60 + index / 100);
+    }
+    await page.waitForFunction(() => [...document.querySelectorAll(".tool-group")].at(-1)?.querySelector(".group-latest")?.textContent.includes("overflow-59.ts"));
+    assert.equal(await activeSummary.locator(".process-step-icon").count(), 0);
+    finish("running-tie", 90);
+    await page.waitForFunction(() => [...document.querySelectorAll(".tool-group")].at(-1)?.querySelector(".group-current")?.textContent.includes("newer command"));
+    assert.equal(await activeSummary.locator(".spinner").count(), 1);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+    await browser.close();
+    await server.close();
+    store.close();
+  }
+});

@@ -1,0 +1,48 @@
+{
+  "claude_code_version": "2.1.335",
+  "shell": {
+    "launch": [
+      { "type": "assistant", "parent_tool_use_id": null, "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": "shell-call", "name": "Bash", "input": { "command": "sleep 15", "run_in_background": true } }] } },
+      { "type": "system", "subtype": "background_tasks_changed", "tasks": [{ "task_id": "shell-task", "run_id": "shell-run", "task_type": "local_bash", "description": "Sleep in background" }] },
+      { "type": "system", "subtype": "task_started", "task_id": "shell-task", "run_id": "shell-run", "tool_use_id": "shell-call", "is_backgrounded": true, "task_type": "local_bash" },
+      { "type": "user", "parent_tool_use_id": null, "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "shell-call", "content": "Command running in background with ID: shell-task. Output is being written to: /tmp/claude/session/tasks/shell-task.output.", "is_error": false }] }, "tool_use_result": { "backgroundTaskId": "shell-task", "backgroundOutputPath": "/tmp/claude/session/tasks/shell-task.output" } },
+      { "type": "result", "subtype": "success", "is_error": false, "result": "launched", "result_index": 0 }
+    ],
+    "completion": [
+      { "type": "system", "subtype": "task_updated", "task_id": "shell-task", "run_id": "shell-run", "patch": { "status": "completed" } },
+      { "type": "system", "subtype": "task_notification", "task_id": "shell-task", "run_id": "shell-run", "tool_use_id": "shell-call", "status": "completed", "output_file": "/tmp/claude/session/tasks/shell-task.output", "summary": "Background command completed (exit code 0)" },
+      { "type": "system", "subtype": "background_tasks_changed", "tasks": [] }
+    ],
+    "turn": [
+      { "type": "system", "subtype": "init", "model": "claude-haiku-5-5", "permissionMode": "bypassPermissions" },
+      { "type": "assistant", "parent_tool_use_id": null, "message": { "role": "assistant", "content": [{ "type": "text", "text": "completed" }] } },
+      { "type": "result", "subtype": "success", "is_error": false, "result": "completed", "origin": { "kind": "task-notification", "producer": "session-task", "runId": "shell-run" }, "result_index": 1 }
+    ]
+  },
+  "agent": {
+    "launch": [
+      { "type": "assistant", "parent_tool_use_id": null, "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": "agent-call", "name": "Agent", "input": { "prompt": "Run sleep 10 and reply done", "run_in_background": true, "model": "haiku" } }] } },
+      { "type": "system", "subtype": "background_tasks_changed", "tasks": [{ "task_id": "agent-task", "run_id": "agent-run", "task_type": "local_agent", "subagent_type": "general-purpose", "description": "Run sleep 10 and reply" }] },
+      { "type": "system", "subtype": "task_started", "task_id": "agent-task", "run_id": "agent-run", "is_backgrounded": true, "task_type": "local_agent" },
+      { "type": "user", "parent_tool_use_id": null, "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "agent-call", "content": "Async agent launched successfully. agentId: agent-task. output_file: /tmp/claude/session/tasks/agent-task.output", "is_error": false }] }, "tool_use_result": { "isAsync": true, "status": "async_launched", "agentId": "agent-task", "outputFile": "/tmp/claude/session/tasks/agent-task.output" } },
+      { "type": "result", "subtype": "success", "is_error": false, "result": "launched", "result_index": 0 }
+    ],
+    "progress": [
+      { "type": "assistant", "parent_tool_use_id": "agent-call", "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": "nested-call", "name": "Bash", "input": { "command": "sleep 10" } }] } },
+      { "type": "system", "subtype": "task_progress", "task_id": "agent-task", "run_id": "agent-run" },
+      { "type": "system", "subtype": "task_started", "task_id": "nested-task", "run_id": "nested-run", "is_backgrounded": false, "task_type": "local_bash" },
+      { "type": "system", "subtype": "task_notification", "task_id": "nested-task", "run_id": "nested-run", "status": "completed" },
+      { "type": "user", "parent_tool_use_id": "agent-call", "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "nested-call", "content": "", "is_error": false }] }, "tool_use_result": { "stdout": "", "stderr": "", "interrupted": false } }
+    ],
+    "completion": [
+      { "type": "system", "subtype": "task_updated", "task_id": "agent-task", "run_id": "agent-run", "patch": { "status": "completed" } },
+      { "type": "system", "subtype": "task_notification", "task_id": "agent-task", "run_id": "agent-run", "status": "completed" },
+      { "type": "system", "subtype": "background_tasks_changed", "tasks": [] }
+    ],
+    "turn": [
+      { "type": "system", "subtype": "init", "model": "claude-haiku-5-5", "permissionMode": "bypassPermissions" },
+      { "type": "assistant", "parent_tool_use_id": null, "message": { "role": "assistant", "content": [{ "type": "text", "text": "completed" }] } },
+      { "type": "result", "subtype": "success", "is_error": false, "result": "completed", "origin": { "kind": "task-notification", "producer": "session-task", "runId": "agent-run" }, "result_index": 1 }
+    ]
+  }
+}

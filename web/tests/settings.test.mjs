@@ -2,26 +2,86 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { hostname } from "node:os";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { chromium } from "@playwright/test";
 import { HubStore } from "../../src/core/store.ts";
 import { HubHttpServer } from "../../src/http/server.ts";
 
-async function fixture(machineIcon) {
+async function fixture(machineIcon, overrides = {}) {
   const dir = await mkdtemp(join(tmpdir(), "agenthub-web-settings-"));
   const configPath = join(dir, "agenthub.config.json");
-  const initial = { machine: "test", sources: {}, peers: [], ...(machineIcon ? { machineIcon } : {}), extra: { keep: true } };
+  const initial = { machine: "test", sources: {}, peers: [], ...(machineIcon ? { machineIcon } : {}), extra: { keep: true }, ...overrides };
   await writeFile(configPath, JSON.stringify(initial));
   const store = new HubStore(":memory:", []);
   for (const [name, directory, hours] of [["alpha", "alpha", 0], ["alpha-extra", "alpha", 1], ["beta", "beta", 0], ["gamma", "gamma", 49], ["delta", "delta", 120]]) {
     const time = new Date(Date.now() - hours * 3600_000).toISOString();
     store.upsertSession({ sessionId: `test:codex:${name}`, machine: "test", kind: "codex", nativeId: name, title: `Session ${name}`, cwd: `D:/work/${directory}`, status: "idle", startedAt: time, updatedAt: time, capabilities: { liveDelta: true, status: true, control: false } });
   }
-  const server = new HubHttpServer(store, { machine: "test", port: 0, database: ":memory:", ringSize: 100, fake: false, sources: {}, peers: [], webRoot: resolve("dist"), configPath, envOverrides: {}, ...(machineIcon ? { machineIcon } : {}) });
-  const { port } = await server.listen();
-  return { url: `http://127.0.0.1:${port}`, configPath, async close() { await server.close(); store.close(); await rm(dir, { recursive: true, force: true }); } };
+  const server = new HubHttpServer(store, { port: 0, database: ":memory:", ringSize: 100, fake: false, webRoot: resolve("dist"), configPath, envOverrides: {}, ...initial });
+  const { port, lanPort } = await server.listen();
+  return { url: `http://127.0.0.1:${port}`, lanUrl: lanPort ? `http://127.0.0.1:${lanPort}` : undefined, configPath, async close() { await server.close(); store.close(); await rm(dir, { recursive: true, force: true }); } };
 }
+
+test("LAN system settings send the page token for reads and writes", { timeout: 60000 }, async t => {
+  const token = "mobile-settings-token";
+  const hub = await fixture(undefined, { lan: { listen: "127.0.0.1:0", token } });
+  t.after(() => hub.close());
+  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ locale: "en-US" });
+
+  await page.goto(`${hub.lanUrl}/?token=${token}#/system/settings`);
+  const label = page.getByLabel("Machine label", { exact: true });
+  await label.waitFor();
+  assert.equal(await page.getByLabel("LAN control", { exact: true }).count(), 0);
+  await label.fill("Mobile hub");
+  const saveResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/system/settings" && response.request().method() === "PUT");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  const response = await saveResponse;
+  assert.equal(response.status(), 200);
+  assert.equal(response.request().postDataJSON().control, undefined);
+  await page.getByText("Saved and applied", { exact: true }).waitFor();
+  assert.equal(JSON.parse(await readFile(hub.configPath, "utf8")).machineLabel, "Mobile hub");
+});
+
+test("settings machine selection loads and saves the selected hub", { timeout: 60000 }, async t => {
+  const token = "settings-test-peer";
+  const remote = await fixture(undefined, { machine: "remote", machineLabel: "Remote hub", control: { lan: true }, lan: { listen: "127.0.0.1:0", token } });
+  t.after(() => remote.close());
+  const local = await fixture(undefined, { machineLabel: "Local hub", peers: [{ name: "peer", url: remote.lanUrl, token }] });
+  t.after(() => local.close());
+  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ locale: "en-US" });
+  await page.goto(`${local.url}/#/system/settings`);
+  const machine = page.locator(".settings-machine-tabs");
+  const label = page.getByLabel("Machine label", { exact: true });
+  await label.waitFor();
+  await machine.waitFor();
+  const browserPreferences = page.getByRole("group", { name: "Preferences for this browser" });
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const browserPreferencesBounds = await browserPreferences.boundingBox();
+    const machineBounds = await machine.boundingBox();
+    assert.ok(browserPreferencesBounds && machineBounds);
+    const gap = machineBounds.y - (browserPreferencesBounds.y + browserPreferencesBounds.height);
+    assert.ok(gap >= 12, `Machine selector gap at ${width}px is ${gap}px`);
+  }
+  assert.equal(await label.inputValue(), "Local hub");
+  await machine.getByRole("tab").nth(1).click();
+  await label.waitFor();
+  assert.equal(await browserPreferences.locator("#settings-activity-detail").count(), 1);
+  assert.equal(await label.inputValue(), "Remote hub");
+  await label.fill("Updated remote hub");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.getByText("Saved and applied", { exact: true }).waitFor();
+  assert.equal(JSON.parse(await readFile(remote.configPath, "utf8")).machineLabel, "Updated remote hub");
+  await machine.getByRole("tab").first().click();
+  await label.waitFor();
+  assert.equal(await label.inputValue(), "Local hub");
+});
 
 test("custom machine icon renders in the badge and is editable as text", { timeout: 60000 }, async () => {
   const hub = await fixture("🚀");
@@ -30,15 +90,15 @@ test("custom machine icon renders in the badge and is editable as text", { timeo
   const page = await context.newPage();
   try {
     await page.goto(`${hub.url}/#/s/${encodeURIComponent("test:codex:beta")}`);
-    await page.locator(".session-header .machine-badge-text-icon").waitFor();
-    assert.equal(await page.locator(".session-header .machine-badge-text-icon").textContent(), "🚀");
+    await page.locator(".top-spacer .header-machine .machine-badge-text-icon").waitFor();
+    assert.equal(await page.locator(".top-spacer .header-machine .machine-badge-text-icon").textContent(), "🚀");
     await page.goto(`${hub.url}/#/system/settings`);
     const icon = page.getByLabel("Custom icon", { exact: true }).first();
     await icon.waitFor();
     assert.equal(await icon.inputValue(), "🚀");
     await icon.fill("界");
     assert.equal(await icon.inputValue(), "界");
-    const builtIn = page.getByRole("button", { name: "Laptop", exact: true }).first();
+    const builtIn = page.getByRole("button", { name: "Portable device", exact: true }).first();
     await builtIn.click();
     assert.equal(await builtIn.getAttribute("aria-pressed"), "true");
     assert.equal(await icon.inputValue(), "");
@@ -50,7 +110,7 @@ test("custom machine icon renders in the badge and is editable as text", { timeo
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await page.getByRole("status").filter({ hasText: "Saved and applied" }).waitFor();
     const saved = JSON.parse(await readFile(hub.configPath, "utf8"));
-    assert.deepEqual({ color: saved.machineColor, icon: saved.machineIcon }, { color: "teal", icon: "laptop" });
+    assert.deepEqual({ color: saved.machineColor, icon: saved.machineIcon }, { color: "teal", icon: "portable" });
     await colors.getByRole("radio", { name: "Default", exact: true }).click();
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await page.getByRole("status").filter({ hasText: "Saved and applied" }).waitFor();
@@ -74,11 +134,14 @@ test("settings tab saves a label and a collapse pattern and the sidebar updates 
     assert.equal(await gamma.getAttribute("aria-expanded"), "false");
     await page.locator('[data-session="test:codex:alpha-extra"]').waitFor();
     assert.equal(await page.getByRole("tab", { name: "设置", exact: true }).getAttribute("aria-selected"), "true");
-    const label = page.getByLabel("本机显示名称", { exact: true });
+    const label = page.getByLabel("机器显示名称", { exact: true });
     await label.waitFor();
-    assert.equal(await label.getAttribute("placeholder"), "test");
+    assert.equal(await label.inputValue(), "");
+    assert.equal(await label.getAttribute("placeholder"), null);
+    assert.equal(await page.locator(".settings-restart").evaluate(element => element.open), false);
+    await page.locator(".settings-restart > summary").click();
     const machineRow = page.locator(".settings-readonly-row").filter({ hasText: "机器名" });
-    assert.equal(await machineRow.locator("strong").textContent(), "test");
+    assert.equal(await machineRow.locator("strong").textContent(), hostname());
     const save = page.getByRole("button", { name: "保存", exact: true });
     assert.equal(await save.isDisabled(), true);
     await label.fill("工作站");
@@ -95,8 +158,8 @@ test("settings tab saves a label and a collapse pattern and the sidebar updates 
     assert.equal(await machineRow.locator("strong").textContent(), "工作站");
     await page.route("**/api/health", route => route.fulfill({ json: { ok: true, pid: 1, machine: "test", machineLabel: "过期名称", hostname: "old-host", version: "test", startedAt: new Date().toISOString(), sources: [], uptimeMs: 1000, rss: 1000000, peers: [], codexAppServer: [] } }));
     await page.getByRole("tab", { name: "状态", exact: true }).click();
-    await page.waitForFunction(() => document.querySelector(".system-process-meta strong")?.textContent === "工作站");
-    assert.ok((await page.locator(".system-process-meta code").innerText()).includes("test"));
+    await page.waitForFunction(() => document.querySelector(".system-process-line strong")?.textContent === "工作站");
+    assert.equal(await page.locator(".system-process-line code").count(), 2);
     await page.unroute("**/api/health");
     await page.getByRole("tab", { name: "设置", exact: true }).click();
     await page.locator(".bucket-heading", { hasText: "临时与工具目录" }).waitFor();
@@ -126,14 +189,86 @@ test("settings tab saves a label and a collapse pattern and the sidebar updates 
     assert.equal(await readFile(hub.configPath, "utf8"), before);
     await page.getByRole("button", { name: "还原", exact: true }).click();
     assert.equal(await stalled.inputValue(), "10");
+    await page.locator(".settings-restart > summary").click();
     await page.getByText("修改配置文件后重启生效", { exact: true }).waitFor();
 
-    await page.route("**/api/system/settings", route => route.fulfill({ status: 403, json: { error: "local only" } }));
+    await page.route("**/api/system/settings", route => route.fulfill({ status: 401, json: { error: "unauthorized" } }));
     await page.getByRole("tab", { name: "日志", exact: true }).click();
     await page.getByRole("tab", { name: "设置", exact: true }).click();
-    await page.getByText("设置只能在 Hub 所在机器上", { exact: false }).waitFor();
+    await page.getByText("无权访问此 Hub 的设置。请检查访问令牌。", { exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: "保存", exact: true }).count(), 0);
     assert.deepEqual(errors, []);
+  } finally { await context.close(); await browser.close(); await hub.close(); }
+});
+
+
+test("browser preferences stay separate from machine drafts and the dirty save bar stays visible", { timeout: 60000 }, async () => {
+  const hub = await fixture();
+  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  const context = await browser.newContext({ locale: "en-US", reducedMotion: "reduce", viewport: { width: 390, height: 640 } });
+  const page = await context.newPage();
+  try {
+    await page.goto(`${hub.url}/#/system/settings`);
+    const select = page.getByRole("combobox", { name: "Activity detail" });
+    await select.waitFor();
+    const local = page.getByRole("group", { name: "Preferences for this browser" });
+    await page.getByLabel("Machine label", { exact: true }).waitFor();
+    assert.equal(await local.locator("#settings-activity-detail").count(), 1);
+    assert.equal(await local.locator("#settings-machine-label").count(), 0);
+    for (const heading of ["Machine appearance", "Session list", "Security and nodes"]) assert.equal(await page.getByRole("heading", { name: heading, exact: true }).count(), 1);
+    const sectionNav = page.locator(".settings-sections-nav");
+    assert.deepEqual(await sectionNav.locator("button").allTextContents(), ["Machine appearance", "Session list", "Security and nodes", "Read-only information"]);
+    assert.equal(await sectionNav.getByRole("button", { name: "Machine appearance", exact: true }).getAttribute("aria-current"), "location");
+    assert.equal(await sectionNav.evaluate(element => element.scrollWidth > element.clientWidth), false);
+    assert.equal(await page.locator(".settings-local-preference-row").evaluateAll(elements => elements.some(element => element.scrollWidth > element.clientWidth)), false);
+    assert.equal(await page.locator(".settings-restart").evaluate(element => element.open), false);
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    const initial = await readFile(hub.configPath, "utf8");
+    await select.selectOption("detailed");
+    assert.equal(await save.isDisabled(), true);
+    assert.equal(await readFile(hub.configPath, "utf8"), initial);
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("hub.activityDetail"))), "detailed");
+    await page.getByLabel("Machine label", { exact: true }).fill("Draft hub");
+    const hash = await page.evaluate(() => location.hash);
+    await sectionNav.getByRole("button", { name: "Security and nodes", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector(".settings-scrollport").scrollTop > 0);
+    assert.equal(await page.evaluate(() => location.hash), hash);
+    await page.waitForFunction(() => [...document.querySelectorAll(".settings-sections-nav button")].find(button => button.textContent.trim() === "Security and nodes")?.getAttribute("aria-current") === "location");
+    await sectionNav.getByRole("button", { name: "Read-only information", exact: true }).press("Enter");
+    await page.waitForFunction(() => document.querySelector('.settings-sections-nav button[aria-current="location"]')?.textContent.trim() === "Read-only information");
+    const scrollport = page.locator(".settings-scrollport");
+    for (const position of [0, 400, 10000]) {
+      await scrollport.evaluate((element, top) => element.scrollTop = top, position);
+      const bar = page.locator(".settings-save-bar");
+      assert.equal(await bar.evaluate(element => element.closest(".settings-scrollport")), null);
+      const bounds = await bar.boundingBox();
+      assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 640, JSON.stringify(bounds));
+    }
+    await page.locator(".settings-restart > summary").click();
+    await page.getByRole("button", { name: "Reset", exact: true }).click();
+    assert.equal(await select.inputValue(), "detailed");
+    const limit = page.locator("#settings-directory-limit");
+    await limit.fill("12");
+    await limit.focus();
+    const focusedBounds = await limit.boundingBox();
+    const saveBounds = await page.locator(".settings-save-bar").boundingBox();
+    assert.ok(focusedBounds.y + focusedBounds.height <= saveBounds.y || focusedBounds.y >= saveBounds.y + saveBounds.height);
+    await save.click();
+    await page.getByRole("status").filter({ hasText: "Saved and applied" }).waitFor();
+    const saved = JSON.parse(await readFile(hub.configPath, "utf8"));
+    assert.equal(saved.directorySessionLimit, 12);
+    assert.equal("activityDetail" in saved, false);
+    await page.goto(`${hub.url}/#/s/${encodeURIComponent("test:codex:beta")}`);
+    await select.waitFor();
+    assert.equal(await select.inputValue(), "detailed");
+    await select.selectOption("compact");
+    await page.goto(`${hub.url}/#/system/settings`);
+    await select.waitFor();
+    assert.equal(await select.inputValue(), "compact");
+    await page.evaluate(() => localStorage.setItem("hub.activityDetail", "broken json"));
+    await page.reload();
+    await select.waitFor();
+    assert.equal(await select.inputValue(), "standard");
   } finally { await context.close(); await browser.close(); await hub.close(); }
 });
 
@@ -148,7 +283,8 @@ test("settings tab uses English strings and shows validation errors", { timeout:
     await page.goto(`${hub.url}/#/system/settings`);
     await page.getByLabel("Machine label", { exact: true }).waitFor();
     assert.equal(await page.getByRole("tab", { name: "Settings", exact: true }).getAttribute("aria-selected"), "true");
-    for (const text of ["Runtime settings", "Settings that need a restart", "Edit the config file and restart to apply", "Collapsed directories", "Hidden directories", "Context windows"]) await page.getByText(text, { exact: true }).first().waitFor();
+    await page.locator(".settings-restart > summary").click();
+    for (const text of ["Machine appearance", "Session list", "Security and nodes", "Settings that need a restart", "Edit the config file and restart to apply", "Collapsed directories", "Hidden directories", "Context windows"]) await page.getByText(text, { exact: true }).first().waitFor();
     await page.getByRole("button", { name: "Add model", exact: false }).click();
     await page.getByLabel("Model key 1", { exact: true }).fill("claude-test");
     await page.getByLabel("Tokens 1", { exact: true }).fill("-5");
@@ -213,7 +349,7 @@ test("peers are added, shown on the status tab live, disabled and deleted with c
     await row.getByText("Token · 已设置", { exact: true }).waitFor();
     assert.equal(await page.locator("body").evaluate(body => body.innerHTML.includes("peer-token-abc123")), false);
     let saved = JSON.parse(await readFile(hub.configPath, "utf8"));
-    assert.deepEqual(saved.peers, [{ name: "slow", url: peer.url, token: "peer-token-abc123", label: "慢节点", icon: "server" }]);
+    assert.deepEqual(saved.peers, [{ name: "slow", url: peer.url, token: "peer-token-abc123", label: "慢节点" }]);
 
     // The status tab shows the new peer without a reload, with a localized timeout and no raw exception text.
     await page.getByRole("tab", { name: "状态", exact: true }).click();

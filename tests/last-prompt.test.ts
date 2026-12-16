@@ -96,7 +96,7 @@ test("Codex app-server prompt time advances once per user turn and ignores injec
     if (message.method === "thread/resume") peer.send({ id: message.id, result: { thread: { id: "live", status: { type: "active", activeFlags: [] } } } });
   });
   await server.start();
-  const source = new CodexSource("test", { sessionsDir: join(root, "sessions"), statePath: join(root, "state.sqlite"), appServerUrls: [server.url], pollMs: 60_000 });
+  const source = new CodexSource("test", { sessionsDir: join(root, "sessions"), statePath: join(root, "state.sqlite"), appServerUrls: [server.url], appServer: { autoStart: false }, pollMs: 60_000 });
   t.after(async () => { await source.stop(); await server.stop(); await rm(root, { recursive: true, force: true }); });
   await source.start(() => {});
   await waitFor(async () => (await source.listSessions())[0]?.capabilities.liveDelta);

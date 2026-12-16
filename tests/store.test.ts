@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HubStore } from "../src/core/store.ts";
+import { JobRunner } from "../src/core/jobs.ts";
 import { FakeSource } from "../src/sources/fake/index.ts";
 import { SourceRuntime } from "../src/core/runtime.ts";
 import { meta, message } from "./helpers.ts";
@@ -27,6 +28,89 @@ test("store pages ring and sqlite with exclusive cursors and monotonic sequences
     await assert.rejects(store.readEvents(session.sessionId, -1), /since/);
     await assert.rejects(store.readEvents(session.sessionId, 0, 0), /limit/);
   } finally { store.close(); }
+});
+
+test("retains the latest turn marker through metadata refresh and restart", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hub-turn-marker-"));
+  const database = join(root, "events.sqlite");
+  const session = meta();
+  let store = new HubStore(database);
+  try {
+    store.upsertSession(session);
+    store.append({ sessionId: session.sessionId, seq: 1, ts: "2026-01-01T00:00:00.000Z", type: "status_changed", status: "idle", marker: "completed" });
+    assert.equal(store.sessions.get(session.sessionId)?.lastTurnMarker, "completed");
+
+    store.upsertSession({ ...session, status: "idle", updatedAt: "2026-01-01T00:00:01.000Z" });
+    assert.equal(store.sessions.get(session.sessionId)?.lastTurnMarker, "completed");
+    store.close();
+    store = new HubStore(database);
+    assert.equal(store.sessions.get(session.sessionId)?.lastTurnMarker, "completed");
+
+    store.append({ sessionId: session.sessionId, seq: 2, ts: "2026-01-01T00:00:02.000Z", type: "status_changed", status: "running" });
+    assert.equal(store.sessions.get(session.sessionId)?.lastTurnMarker, undefined);
+  } finally { store.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("restores durable source turn markers from hub metadata after restart", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hub-durable-turn-marker-"));
+  const database = join(root, "events.sqlite");
+  const session = { ...meta(), sessionId: "local:codex:scripted", kind: "codex", capabilities: { liveDelta: true, status: true, control: true } };
+  let available: typeof session[] = [session];
+  const source: AgentSource = {
+    kind: session.kind,
+    capabilities: session.capabilities,
+    durableHistory: true,
+    async start() {},
+    async stop() {},
+    async listSessions() { return available; },
+    async readEvents(_id, since = 0) { return { items: [], nextCursor: since, hasMore: false }; },
+  };
+  let store = new HubStore(database, [source]);
+  let runtime: SourceRuntime | undefined;
+  try {
+    store.upsertSession(session);
+    store.append({ sessionId: session.sessionId, seq: 1, ts: "2026-01-01T00:00:00.000Z", type: "status_changed", status: "idle", marker: "completed" });
+    store.close();
+
+    store = new HubStore(database, [source]);
+    const cached = store.sessions.get(session.sessionId)!;
+    assert.equal(cached.stale, true);
+    assert.equal(cached.capabilities.control, false);
+    assert.equal(cached.staleReason, "cached");
+    const jobs = new JobRunner(store, { machine: "local", fake: false });
+    await assert.rejects(jobs.dispatchChecked({ sessionId: session.sessionId, prompt: "must wait for confirmation" }), /has not confirmed/);
+    runtime = new SourceRuntime([source], store);
+    await runtime.start();
+    assert.equal(store.sessions.get(session.sessionId)?.staleReason, undefined);
+    assert.ok(!store.sessions.get(session.sessionId)?.stale);
+    assert.equal(store.sessions.get(session.sessionId)?.capabilities.control, true);
+    assert.equal(store.sessions.get(session.sessionId)?.lastTurnMarker, "completed");
+
+    store.append({ sessionId: session.sessionId, seq: 2, ts: "2026-01-01T00:00:02.000Z", type: "status_changed", status: "running" });
+    assert.equal(store.sessions.get(session.sessionId)?.lastTurnMarker, undefined);
+    assert.equal(store.sessions.get(session.sessionId)?.lastTurnMarkerAt, undefined);
+    await runtime.stop();
+    runtime = undefined;
+    store.close();
+
+    available = [];
+    store = new HubStore(database, [source]);
+    const removed: string[] = [];
+    store.subscribeSessionRemovals(id => removed.push(id));
+    runtime = new SourceRuntime([source], store);
+    await runtime.start();
+    assert.equal(store.sessions.has(session.sessionId), false);
+    assert.deepEqual(removed, [session.sessionId]);
+    await runtime.stop();
+    runtime = undefined;
+    store.close();
+    store = new HubStore(database, [source]);
+    assert.equal(store.sessions.size, 0);
+  } finally {
+    await runtime?.stop();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("compacts durable deltas, keeps live deltas, persists metadata and resumes after restart", async () => {

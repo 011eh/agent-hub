@@ -18,7 +18,7 @@ test("strip keeps running tasks and finished tasks for ten seconds unless motion
   assert.deepEqual(visibleTasks([], now, false), []);
 });
 
-test("task rows never merge, only finished background shells join activity groups, and notifications update the launching row", () => {
+test("task calls share process groups and notifications update the launching row", () => {
   const ts = "2026-11-01T00:00:00.000Z";
   let seq = 0;
   const event = body => ({ sessionId: "s", seq: ++seq, ts, ...body });
@@ -39,26 +39,28 @@ test("task rows never merge, only finished background shells join activity group
   assert.equal(mergeToolRows([shell("t:a", { background: true }), shell("t:b", { background: true })]).length, 2);
   assert.equal(mergeToolRows([shell("t:a", { taskId: "x" }), shell("t:b")]).length, 2);
   const rows = groupBlocks(timeline.blocks);
-  for (const key of ["t:bg", "t:agent", "t:late"]) assert.ok(rows.some(row => row.key === key && row.blocks.length === 1), key);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0].blocks.map(block => block.key), tools.map(block => block.key));
   assert.equal(tools.find(block => block.key === "t:late").status, "killed");
   assert.equal(timeline.blocks.some(block => block.k === "msg"), false);
   const finished = applyEvents(timeline, [event({ type: "tool_call_update", callId: "bg", status: "completed", taskId: "shell-1", background: true, outputDelta: "\nTask completed" })]);
   const done = finished.blocks.find(block => block.key === "t:bg");
   assert.equal(done.status, "completed"); assert.ok(done.output.endsWith("Task completed")); assert.ok(done.endTs);
-  assert.deepEqual(groupBlocks(finished.blocks)[0].blocks.map(block => block.key), ["t:read-1", "t:bg", "t:read-2"]);
+  assert.deepEqual(groupBlocks(finished.blocks)[0].blocks.map(block => block.key), tools.map(block => block.key));
   const grouped = groupBlocks([
     shell("t:1"), shell("t:2", { background: true, taskId: "x" }),
     ...["Task", "Agent", "spawn_agent"].map(name => shell(`t:${name}`, { name })),
   ]);
-  assert.deepEqual(grouped.map(row => row.key), ["group:t:1", "t:Task", "t:Agent", "t:spawn_agent"]);
-  assert.deepEqual(grouped[0].blocks.map(block => block.key), ["t:1", "t:2"]);
+  assert.deepEqual(grouped.map(row => row.key), ["group:t:1"]);
+  assert.deepEqual(grouped[0].blocks.map(block => block.key), ["t:1", "t:2", "t:Task", "t:Agent", "t:spawn_agent"]);
   for (const marker of [{ background: true }, { taskId: "x" }]) {
     const running = groupBlocks([shell("t:1"), shell("t:2", { ...marker, status: "running" }), shell("t:3")]);
-    assert.deepEqual(running.map(row => row.key), ["t:1", "t:2", "t:3"]);
+    assert.deepEqual(running.map(row => row.key), ["group:t:1"]);
+    assert.deepEqual(running[0].blocks.map(block => block.key), ["t:1", "t:2", "t:3"]);
   }
 });
 
-for (const reducedMotion of ["reduce", "no-preference"]) test(`task strip, standalone running rows and grouped finished shells (motion: ${reducedMotion})`, { timeout: 60000 }, async () => {
+for (const reducedMotion of ["reduce", "no-preference"]) test(`task strip and process groups retain running and finished task details (motion: ${reducedMotion})`, { timeout: 60000 }, async () => {
   const store = new HubStore(":memory:", []);
   const server = new HubHttpServer(store, { machine: "test", port: 0, database: ":memory:", ringSize: 1000, fake: false, sources: {}, peers: [], webRoot: resolve("dist") });
   const id = "test:claude:tasks";
@@ -66,7 +68,7 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`task strip, stand
   const now = new Date().toISOString();
   const tasks = [
     { id: "shell-1", kind: "shell", toolUseId: "bg", label: "npm run watch", background: true, status: "running", startedAt: started },
-    { id: "agent-1", kind: "subagent", toolUseId: "agent", label: "Explore the repository", agentType: "Explore", background: true, status: "running", startedAt: started },
+    { id: "agent-1", kind: "subagent", toolUseId: "agent", label: "Explore the repository", agentType: "Explore", childSessionId: "test:claude:child", background: true, status: "running", startedAt: started },
     { id: "shell-2", kind: "shell", toolUseId: "failed", label: "npm test", background: true, status: "failed", startedAt: started, endedAt: now, summary: "Exit code 1" },
     { id: "shell-3", kind: "shell", toolUseId: "killed", label: "npm run dev", background: true, status: "killed", startedAt: started, endedAt: now },
   ];
@@ -91,6 +93,13 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`task strip, stand
   context.setDefaultTimeout(10_000);
   const page = await context.newPage();
   const errors = [];
+  let outputReads = 0;
+  let childReads = 0;
+  await page.route("**/api/sessions/**/tasks/**/output?*", route => {
+    outputReads++;
+    return route.fulfill({ json: { text: "background output\n".repeat(40), offset: 720, done: true } });
+  });
+  page.on("request", request => { if (request.url().includes("test%3Aclaude%3Achild")) childReads++; });
   page.on("pageerror", error => errors.push(error.message));
   try {
     await page.clock.setFixedTime(new Date(now));
@@ -100,20 +109,27 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`task strip, stand
     const finishedSummary = finished.locator(":scope > summary");
     await finishedSummary.waitFor();
     assert.equal(await finishedSummary.getAttribute("aria-expanded"), "false");
-    assert.equal(await finishedSummary.locator(".group-failed").textContent(), "1 失败");
-    assert.deepEqual(await rows.evaluateAll(elements => elements.map(element => element.dataset.taskId)), ["shell-1", "agent-1"]);
-    assert.equal(await page.locator(".virtual-row > .task-row").count(), 2);
-    assert.deepEqual(await rows.locator(".block-toggle").evaluateAll(elements => elements.map(element => element.getAttribute("aria-expanded"))), ["false", "false"]);
-    assert.equal(await page.locator(".task-row .tool-body").count(), 0);
+    assert.equal(await finishedSummary.locator(".process-counts").innerText(), "执行中");
+    assert.equal(await finishedSummary.locator(".group-failed").count(), 0);
+    assert.equal(await finishedSummary.locator(".process-step-icon").count(), 0);
+    assert.equal(await finishedSummary.locator(".process-status .spinner").count(), 1);
+    assert.equal(await finishedSummary.locator(".group-current").count(), 1);
+    assert.match(await finishedSummary.locator(".group-current").innerText(), /Explore the repository/);
+    assert.equal(await finishedSummary.locator(".group-duration").count(), 1);
+    assert.equal(await rows.count(), 0);
+    assert.equal(outputReads, 0);
+    assert.equal(childReads, 0);
     assert.equal(await page.locator(".message-user").count(), 1);
+    await finishedSummary.click();
+    const finishedRows = finished.locator(".task-row");
+    assert.deepEqual(await finishedRows.evaluateAll(elements => elements.map(element => element.dataset.taskId)), ["shell-1", "agent-1", "shell-2", "shell-3"]);
+    assert.deepEqual(await finishedRows.locator(".block-toggle").evaluateAll(elements => elements.map(element => element.getAttribute("aria-expanded"))), ["false", "false", "false", "false"]);
+    assert.equal(await finishedRows.locator(".tool-body").count(), 0);
+    assert.equal(outputReads, 0);
+    assert.equal(childReads, 0);
     assert.equal(await page.locator('.task-row[data-task-id="shell-1"] .task-state').count(), 0);
     assert.equal((await page.locator('.task-row[data-task-id="agent-1"] .tool-name').textContent()).trim(), "Explore");
     assert.equal((await page.locator('.task-row[data-task-id="shell-1"] .tool-name').textContent()).trim(), "后台命令");
-    await finishedSummary.click();
-    const finishedRows = finished.locator(".task-row");
-    assert.deepEqual(await finishedRows.evaluateAll(elements => elements.map(element => element.dataset.taskId)), ["shell-2", "shell-3"]);
-    assert.deepEqual(await finishedRows.locator(".block-toggle").evaluateAll(elements => elements.map(element => element.getAttribute("aria-expanded"))), ["false", "false"]);
-    assert.equal(await finishedRows.locator(".tool-body").count(), 0);
     const failed = finished.locator('.task-row[data-task-id="shell-2"]');
     assert.equal((await failed.locator(".task-state").textContent()).trim(), "失败");
     assert.equal((await finished.locator('.task-row[data-task-id="shell-3"] .task-state').textContent()).trim(), "已终止");
@@ -142,11 +158,16 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`task strip, stand
     const stripStyle = await strip.evaluate(element => {
       const style = getComputedStyle(element);
       const card = getComputedStyle(element.querySelector(".task-strip-card"));
-      return { size: style.fontSize, height: element.getBoundingClientRect().height, topBorder: style.borderTopWidth, radius: card.borderTopLeftRadius, background: card.backgroundColor };
+      const palette = document.createElement("span");
+      palette.style.backgroundColor = "var(--surface-2)";
+      element.append(palette);
+      const surface = getComputedStyle(palette).backgroundColor;
+      palette.remove();
+      return { size: style.fontSize, small: style.getPropertyValue("--text-sm").trim(), height: element.getBoundingClientRect().height, topBorder: style.borderTopWidth, radius: card.borderTopLeftRadius, background: card.backgroundColor, surface };
     });
-    assert.equal(stripStyle.size, "12px"); assert.ok(stripStyle.height <= 32);
+    assert.equal(stripStyle.size, stripStyle.small); assert.ok(stripStyle.height <= 32);
     assert.equal(stripStyle.topBorder, "0px"); assert.equal(stripStyle.radius, "12px");
-    assert.equal(stripStyle.background, reducedMotion === "reduce" ? "rgb(26, 26, 31)" : "rgb(243, 243, 245)");
+    assert.equal(stripStyle.background, stripStyle.surface);
     await toggle.click();
     assert.equal(await toggle.getAttribute("aria-expanded"), "true");
     await page.evaluate(id => { location.hash = `/s/${encodeURIComponent(id)}`; }, otherId);
@@ -164,13 +185,38 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`task strip, stand
     await chips.first().click();
     await page.waitForFunction(() => document.querySelector('.task-row[data-task-id="shell-1"] .block-toggle')?.getAttribute("aria-expanded") === "true");
     assert.equal(await page.locator('.task-row[data-task-id="shell-1"] .tool-body').count(), 1);
-    await finishedSummary.click();
     await failed.locator(".block-toggle").click();
+    const arrow = failed.locator(".block-toggle > .chevron");
+    assert.equal(await arrow.evaluate(element => getComputedStyle(element).transitionDuration), "0s");
     const summary = failed.locator(".task-summary").last();
     await summary.waitFor();
     assert.equal((await summary.textContent()).trim(), "Exit code 1");
     await failed.locator(".block-toggle").click();
+    assert.equal(await arrow.evaluate(element => getComputedStyle(element).transitionDuration), "0s");
     assert.equal(await failed.locator(".tool-body").count(), 0);
+
+    await page.getByRole("combobox", { name: "活动详情" }).selectOption("detailed");
+    assert.equal(await failed.locator(".block-toggle").getAttribute("aria-expanded"), "false");
+    await page.waitForFunction(() => document.querySelector('.task-row[data-task-id="agent-1"] .block-toggle')?.getAttribute("aria-expanded") === "true");
+    assert.equal(await finishedRows.locator(".tool-body").count(), 3);
+    await page.waitForFunction(() => [...document.querySelectorAll('.task-row[data-task-id="shell-3"] pre')].at(-1)?.textContent.includes("background output"));
+    assert.ok(outputReads > 0);
+    assert.ok(childReads > 0);
+    await finishedSummary.click();
+    const readsBefore = outputReads;
+    await page.waitForTimeout(1200);
+    assert.equal(outputReads, readsBefore);
+    await finishedSummary.click();
+    assert.equal(await failed.locator(".block-toggle").getAttribute("aria-expanded"), "false");
+    await page.getByRole("combobox", { name: "活动详情" }).selectOption("standard");
+    assert.equal(await finishedRows.locator(".tool-body").count(), 1);
+    const focusedRow = finished.locator('.task-row[data-task-id="shell-1"] .block-toggle');
+    await focusedRow.click();
+    await finishedSummary.click();
+    await finishedSummary.click();
+    assert.equal(await focusedRow.getAttribute("aria-expanded"), "false");
+    await chips.first().click();
+    await page.waitForFunction(() => document.querySelector('.task-row[data-task-id="shell-1"] .block-toggle')?.getAttribute("aria-expanded") === "true");
 
     store.upsertSession({ ...store.sessions.get(id), status: "idle" });
     const unknown = strip.locator('.task-chip [aria-label="状态未知"]').first();

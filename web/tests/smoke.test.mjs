@@ -7,7 +7,7 @@ import { SourceRuntime } from "../../src/core/runtime.ts";
 import { buildSources } from "../../src/sources/index.ts";
 import { join, resolve } from "node:path";
 import { mkdir } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 
 async function hub(machine, peers = []) {
   const config = {
@@ -50,6 +50,70 @@ async function scrollAwayFromTail(page, distance = 1400) {
     return false;
   }, distance, { polling: 250, timeout: 10000 });
 }
+
+test("connection label fits at 390px in Chinese and English", { timeout: 60000 }, async () => {
+  const fixture = await hub("connection-fixture");
+  const browser = await chromium.launch({ channel: process.env.HUB_BROWSER_CHANNEL || "msedge", headless: true });
+  try {
+    for (const [locale, label] of [["zh-CN", "已连接"], ["en-US", "Connected"]]) {
+      const context = await browser.newContext({ locale, viewport: { width: 390, height: 844 } });
+      try {
+        const page = await context.newPage();
+        await page.goto(fixture.url);
+        const connection = page.locator(".connection.connected");
+        await connection.waitFor();
+        assert.equal(await connection.innerText(), label);
+        const bounds = await connection.evaluate(button => {
+          const range = document.createRange();
+          range.selectNodeContents(button);
+          const text = range.getBoundingClientRect();
+          const control = button.getBoundingClientRect();
+          const bar = button.closest(".top-bar").getBoundingClientRect();
+          return { left: text.left, right: text.right, controlLeft: control.left, controlRight: control.right, barRight: bar.right, width: innerWidth };
+        });
+        assert.ok(bounds.left >= bounds.controlLeft && bounds.right <= bounds.controlRight &&
+          bounds.controlRight <= Math.min(bounds.barRight, bounds.width), `${locale}: ${JSON.stringify(bounds)}`);
+      } finally { await context.close(); }
+    }
+  } finally { await browser.close(); await fixture.close(); }
+});
+
+test("handled errors stay handled after a hub restart and a local identity change", { timeout: 60000 }, async () => {
+  const oldId = "old-host:claude:restart-error";
+  const newId = "new-host:claude:restart-error";
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const error = "Synthetic failure before restart";
+  const configuration = (machine, port) => ({ machine, port, database: ":memory:", ringSize: 100, fake: false, sources: {}, peers: [], webRoot: resolve("dist") });
+  let store = new HubStore(":memory:", []);
+  let server = new HubHttpServer(store, configuration("old-host", 0));
+  store.upsertSession({ sessionId: oldId, machine: "old-host", kind: "claude", nativeId: "restart-error", title: "Restart failure", cwd: "D:/synthetic", empty: false, status: "error", updatedAt: at, lastError: { at, message: error }, capabilities: { liveDelta: false, status: true, control: false } });
+  const { port } = await server.listen();
+  const base = `http://127.0.0.1:${port}`;
+  const browser = await chromium.launch({ channel: process.env.HUB_BROWSER_CHANNEL || "msedge", headless: true });
+  try {
+    const context = await browser.newContext({ locale: "zh-CN" });
+    const page = await context.newPage();
+    await page.goto(`${base}/#/s/${encodeURIComponent(oldId)}`);
+    await page.locator(".top-spacer .clear-error").click();
+    await page.waitForFunction(() => document.querySelector(".counter-error b")?.textContent === "0");
+
+    await server.close(); store.close();
+    store = new HubStore(":memory:", []);
+    store.upsertSession({ sessionId: newId, previousSessionId: oldId, machine: "new-host", kind: "claude", nativeId: "restart-error", title: "Restart failure", cwd: "D:/synthetic", empty: false, status: "error", updatedAt: new Date().toISOString(), lastError: { at, message: error }, capabilities: { liveDelta: false, status: true, control: false } });
+    server = new HubHttpServer(store, configuration("new-host", port));
+    await server.listen();
+    await page.goto(`${base}/#/s/${encodeURIComponent(newId)}`);
+    await page.locator(".session-header .session-tab.selected .tab-title").waitFor();
+    await page.waitForFunction(() => document.querySelector(".counter-error b")?.textContent === "0");
+    assert.equal(await page.locator(".top-spacer .clear-error").count(), 0);
+    assert.equal(await page.evaluate(({ id, at }) => localStorage.getItem(`hub.dismissedErrors.${encodeURIComponent(id)}.${Date.parse(at)}`), { id: newId, at }), at);
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector(".counter-error b")?.textContent === "0");
+    store.append({ sessionId: newId, seq: 0, ts: new Date().toISOString(), type: "status_changed", status: "error", marker: "error", error });
+    await page.locator(".top-spacer .clear-error").waitFor();
+    await page.waitForFunction(() => document.querySelector(".counter-error b")?.textContent === "1");
+  } finally { await browser.close(); await server.close(); store.close(); }
+});
 
 test("language switch, compact Read/exec/Edit rows, error acknowledgment and newer errors", { timeout: 90000 }, async () => {
   const store = new HubStore(":memory:", []);
@@ -104,29 +168,29 @@ test("language switch, compact Read/exec/Edit rows, error acknowledgment and new
     assert.equal(await page.locator("html").getAttribute("lang"), "zh");
     assert.equal(await page.locator(".counter-error b").innerText(), "2");
     const groups = page.locator(".tool-group");
-    assert.match(await groups.nth(0).locator("summary").innerText(), /Read ×6/);
-    assert.match(await groups.nth(1).locator("summary").innerText(), /exec ×4/);
-    assert.match(await groups.nth(2).locator("summary").innerText(), /Edit ×4/);
-    const failureCounts = groups.locator("summary .group-failed");
-    assert.deepEqual(await failureCounts.allTextContents(), ["1 失败", "1 失败"]);
+    assert.equal(await groups.locator("summary .process-step-icon").count(), 0);
+    assert.equal(await groups.locator("summary .process-counts").count(), 3);
+    const failureMarkers = groups.locator("summary .group-failed");
+    assert.equal(await failureMarkers.count(), 0);
+    assert.deepEqual(await groups.locator("summary .process-counts").allTextContents(), ["已完成", "已完成", "已完成"]);
+    assert.equal(await groups.locator("summary .group-description").count(), 0);
     assert.equal(await page.locator(".tool-failed").count(), 0);
     await shot("light-timeline-zh");
     await groups.nth(0).locator("summary").click();
     await groups.nth(0).locator(".tool-failed").waitFor();
-    const entries = groups.nth(0).locator(".tool-entry");
-    assert.equal(await entries.count(), 3);
-    assert.equal(await entries.nth(0).locator(".tool-target-path").textContent(), "codex\\mapping.ts");
-    assert.equal(await entries.nth(1).locator(".tool-target-path").textContent(), "claude\\index.ts");
+    const entries = groups.nth(0).locator(".tool-block .block-toggle");
+    assert.equal(await entries.count(), 6);
+    assert.match(await entries.nth(0).locator(".tool-target-path").textContent(), /codex\\mapping\.ts$/);
+    assert.match(await entries.nth(1).locator(".tool-target-path").textContent(), /claude\\index\.ts$/);
     await entries.nth(0).focus();
     await page.keyboard.press("Enter");
-    await groups.nth(0).getByRole("region", { name: "Read 调用详情" }).waitFor();
+    await groups.nth(0).locator(".tool-body").waitFor();
     await page.keyboard.press("Escape");
     assert.equal(await entries.nth(0).evaluate(element => element === document.activeElement), true);
-    await groups.nth(0).getByRole("button", { name: "显示其余 2 个调用", exact: true }).click();
-    assert.equal(await entries.count(), 5);
+    assert.equal(await groups.nth(0).locator(".tool-rows-more, .tool-merged").count(), 0);
     await groups.nth(1).locator("summary").click();
-    assert.equal(await groups.nth(1).locator(".tool-entry").count(), 3);
-    assert.match(await groups.nth(1).locator(".tool-entry-target").first().innerText(), /stage=1 --verbose/);
+    assert.equal(await groups.nth(1).locator(".tool-block").count(), 4);
+    assert.match(await groups.nth(1).locator(".tool-summary").first().innerText(), /stage=1 --verbose/);
     await groups.nth(1).locator(".tool-failed").waitFor();
     await groups.nth(1).locator("summary").click();
     await groups.nth(0).locator("summary").click();
@@ -134,10 +198,11 @@ test("language switch, compact Read/exec/Edit rows, error acknowledgment and new
     await page.getByRole("radio", { name: "English", exact: true }).click();
     await page.getByRole("button", { name: "Mark all errors handled", exact: true }).waitFor();
     assert.equal(await page.locator("html").getAttribute("lang"), "en");
-    assert.deepEqual(await failureCounts.allTextContents(), ["1 failed", "1 failed"]);
+    assert.equal(await failureMarkers.count(), 0);
+    assert.deepEqual(await groups.locator("summary .process-counts").allTextContents(), ["Completed", "Completed", "Completed"]);
     assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("hub.language"))), "en");
     assert.equal(await page.getByRole("button", { name: "All", exact: true }).count(), 1);
-    assert.equal(await page.locator(".session-header").getByRole("button", { name: "Mark handled", exact: true }).count(), 1);
+    assert.equal(await page.locator(".top-spacer").getByRole("button", { name: "Mark handled", exact: true }).count(), 1);
     await shot("light-timeline-en");
     const marker = page.locator(".status-error-marker");
     await marker.getByRole("button", { name: "Mark handled", exact: true }).click();
@@ -145,7 +210,7 @@ test("language switch, compact Read/exec/Edit rows, error acknowledgment and new
     assert.equal(await page.locator(`[data-session="${id}"] .status-error`).count(), 0);
     assert.match(await page.locator(`[data-session="${id}"]`).getAttribute("aria-label"), /Completed/);
     assert.equal(await page.locator(".counter-error b").innerText(), "1");
-    assert.equal(await page.locator(".session-header .clear-error").count(), 0);
+    assert.equal(await page.locator(".top-spacer .clear-error").count(), 0);
     await marker.getByRole("button", { name: "Copy error details", exact: true }).click();
     assert.match(await page.evaluate(() => window.copies.at(-1)), /Build verification failed/);
     await shot("cleared-error");
@@ -157,15 +222,16 @@ test("language switch, compact Read/exec/Edit rows, error acknowledgment and new
     await page.waitForFunction(() => document.querySelectorAll(".status-error-marker").length === 2);
     assert.equal(await page.locator(".status-error-marker:not(.error-cleared)").count(), 1);
     assert.equal(await page.locator(".counter-error b").innerText(), "2");
-    await page.locator(".session-header").getByRole("button", { name: "Mark handled", exact: true }).click();
+    await page.locator(".top-spacer").getByRole("button", { name: "Mark handled", exact: true }).click();
     await page.waitForFunction(() => document.querySelector(".counter-error b")?.textContent === "1");
-    await page.getByRole("button", { name: "Mark all errors handled", exact: true }).click();
-    await page.waitForFunction(() => document.querySelector(".counter-error b")?.textContent === "0");
-    assert.equal(await page.getByRole("button", { name: "Mark all errors handled", exact: true }).count(), 0);
     await page.evaluate(() => {
       Object.defineProperty(document, "hidden", { configurable: true, value: true });
       document.dispatchEvent(new Event("visibilitychange"));
     });
+    assert.equal(await page.title(), "AgentHub");
+    await page.getByRole("button", { name: "Mark all errors handled", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector(".counter-error b")?.textContent === "0");
+    assert.equal(await page.getByRole("button", { name: "Mark all errors handled", exact: true }).count(), 0);
     assert.equal(await page.title(), "AgentHub");
     await page.locator(".counter-running .counter-filter").click();
     assert.equal(await page.locator(`[data-session="${id}"]`).count(), 0);
@@ -178,7 +244,7 @@ test("language switch, compact Read/exec/Edit rows, error acknowledgment and new
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.equal(await page.locator(".timeline-scroll").evaluate(element => element.scrollWidth <= element.clientWidth), true);
     const positions = await entries.evaluateAll(elements => elements.map(element => ({
-      name: element.querySelector(".tool-entry-name").getBoundingClientRect().left,
+      name: element.querySelector(".tool-name").getBoundingClientRect().left,
       path: element.querySelector(".tool-target-path").getBoundingClientRect().left,
       height: element.getBoundingClientRect().height,
     })));
@@ -207,9 +273,9 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
   `built UI supports navigation, safe markdown, history windowing, follow, reconnect, offline peers and themes (motion: ${reducedMotion})`,
   { timeout: 90000 },
   async () => {
-    const remote = await hub("laptop-b");
+    const remote = await hub("remote-node");
     const local = await hub("desktop-a", [
-      { name: "laptop-b", url: remote.url, token: "test" },
+      { name: "remote-node", url: remote.url, token: "test" },
     ]);
     const endpoint = process.env.HUB_BROWSER_CDP;
     const browser = endpoint
@@ -249,12 +315,9 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
           assert.match(await row.locator(".status-dot").evaluate((element) => getComputedStyle(element).backgroundImage), /linear-gradient/);
         } else await row.getByRole("img", { name: "执行中", exact: true }).waitFor();
         await row.click();
-        await page.locator(".session-header h1").waitFor();
-        await page.locator(".session-header .machine-badge").waitFor();
-        // Without a label the badge shows the configured machine name; the hostname stays secondary.
-        assert.equal(await page.locator(".session-header .machine-badge").getByText("desktop-a", { exact: true }).count(), 1);
-        assert.match(await page.locator(".session-header h1").getAttribute("title"), new RegExp(`${kind} · desktop-a · icon-${kind}`));
-        const context = page.locator(".session-header .context-indicator");
+        await page.locator(".session-header .session-tab.selected .tab-title").waitFor();
+        assert.match(await page.locator(".session-header .session-tab.selected").getAttribute("title"), new RegExp(`${kind} · ${hostname()} · icon-${kind}`));
+        const context = page.locator(".top-spacer .context-indicator");
         if (kind === "claude") {
           assert.match(await context.getAttribute("title"), /142,312 tokens.*窗口大小未知/s);
           assert.equal(await context.locator(".context-ring-value").count(), 0);
@@ -266,14 +329,14 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
           assert.equal(await context.locator("circle").count(), 2);
           assert.equal(await context.locator("svg").getAttribute("width"), "18");
           const transition = await context.locator(".context-ring-value").evaluate(element => getComputedStyle(element).transitionDuration);
-          assert.equal(transition, "0s");
+          assert.equal(transition, reducedMotion === "reduce" ? "0s" : "0.18s, 0.18s");
           await page.getByRole("status", { name: "执行中", exact: true }).waitFor();
           const original = local.store.sessions.get("desktop-a:codex:icon-codex");
           local.store.upsertSession({ ...original, status: "unknown", stale: true });
           await page.getByRole("status", { name: "执行中", exact: true }).waitFor({ state: "hidden" });
-          assert.match(await page.locator(".session-header .status-dot").getAttribute("title"), /10 分钟/);
+          assert.match(await page.locator(".session-header .session-tab.selected .status-dot").getAttribute("title"), /10 分钟/);
           local.store.upsertSession({ ...original, context: { ...original.context, used: 450000 } });
-          await page.locator(".session-header .context-critical").waitFor();
+          await page.locator(".top-spacer .context-critical").waitFor();
           assert.match(await context.getAttribute("aria-label"), /95%.*即将用满/);
           local.store.upsertSession(original);
         }
@@ -307,26 +370,26 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
       await page.locator(".session-header").waitFor();
 
       await page.locator('[data-session="desktop-a:fake:injected"]').click();
-      const injectedGroup = page.locator("details.injected-group");
-      await injectedGroup.locator("summary").waitFor();
-      assert.match(await injectedGroup.innerText(), /3 条注入上下文/);
-      assert.equal(await injectedGroup.evaluate(element => element.open), false);
-      assert.equal(await page.locator(".message-user .message-text").innerText(), "Real typed prompt <example>");
-      await injectedGroup.locator(":scope > summary").click();
-      await page.waitForFunction(() => document.querySelectorAll("details.injected").length === 3);
+      await page.locator("details.injected").first().waitFor();
       assert.equal(await page.locator("details.injected").count(), 3);
-      await page.locator("details.injected summary").first().click();
+      assert.equal(await page.locator(".message-user .message-text").innerText(), "Real typed prompt <example>");
+      await page.locator(".activity-detail-quick").selectOption("detailed");
+      const injectedGroup = page.locator("details.injected-group");
+      await injectedGroup.locator(":scope > summary").waitFor();
+      assert.equal(await injectedGroup.evaluate(element => element.open), false);
       const injectedText = page.locator(".injected-text").first();
-      assert.ok(await injectedText.isVisible());
+      assert.equal(await injectedText.isVisible(), false);
+      const injectedToggle = page.locator(".top-spacer input[role='switch']").last();
+      await injectedToggle.check();
+      await injectedText.waitFor();
       assert.match(await injectedText.innerText(), /injected-full-text-0/);
       assert.equal(await injectedText.evaluate(element => getComputedStyle(element).maxHeight), "360px");
-      await page.getByLabel("显示注入上下文").check();
-      await page.waitForFunction(() => document.querySelectorAll("details.injected[open]").length === 3);
+      await injectedToggle.uncheck();
+      await page.waitForFunction(() => !document.querySelector("details.injected-group")?.open);
+      await injectedToggle.check();
       await page.reload();
       await page.waitForFunction(() => document.querySelectorAll("details.injected[open]").length === 3);
-      assert.equal(await page.getByLabel("显示注入上下文").isChecked(), true);
-      await page.getByLabel("显示注入上下文").uncheck();
-      await page.waitForFunction(() => !document.querySelector("details.injected-group")?.open);
+      await page.locator(".activity-detail-quick").selectOption("standard");
 
       await page.locator('[data-session="desktop-a:fake:demo-1"]').click();
       await page.waitForFunction(() =>
@@ -343,9 +406,7 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
       );
       assert.match(await page.locator(".markdown").innerText(), /<script>/);
       await page.getByLabel("显示思考").check();
-      await page.waitForFunction(
-        () => document.querySelector("details.reasoning")?.open,
-      );
+      await page.waitForFunction(() => document.querySelector("details.reasoning")?.open);
       const toolGroup = page.locator(".tool-group").first();
       assert.equal(await toolGroup.evaluate((element) => element.open), false);
       await toolGroup.locator(":scope > summary").click();
@@ -358,13 +419,12 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
         const card = page.locator(".tool-failed").first();
         await card.hover();
         const boxes = await card.locator(".block-toggle").evaluate(element => {
-          const timestamp = element.querySelector(".block-time").getBoundingClientRect();
           const duration = element.querySelector(".tool-duration").getBoundingClientRect();
-          const chevron = element.lastElementChild.getBoundingClientRect();
-          return { timestampLeft: timestamp.left, timestampRight: timestamp.right, durationRight: duration.right, chevronLeft: chevron.left };
+          const bounds = element.getBoundingClientRect();
+          return { timestampDisplay: getComputedStyle(element.querySelector(".block-time")).display, durationRight: duration.right, buttonRight: bounds.right };
         });
-        assert.ok(boxes.timestampLeft >= boxes.durationRight);
-        assert.ok(boxes.timestampRight <= boxes.chevronLeft);
+        assert.equal(boxes.timestampDisplay, "none");
+        assert.ok(boxes.durationRight <= boxes.buttonRight);
       }
       await page.setViewportSize({ width: 1366, height: 900 });
 
@@ -487,7 +547,7 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
           ?.textContent.includes("gap-fill-marker"),
       );
 
-      await page.locator('[data-session="laptop-b:fake:demo-1"]').click();
+      await page.locator('[data-session="remote-node:fake:demo-1"]').click();
       await remote.server.close();
       await local.server.peers.refresh();
       await page.locator(".offline-banner").waitFor();
@@ -501,6 +561,7 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
         "dark",
       );
       await page.reload();
+      await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
       assert.equal(
         await page.locator("html").getAttribute("data-theme"),
         "dark",
@@ -583,8 +644,8 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
         append(event);
         if (event.type === "tool_call") append({ type: "tool_call_update", callId: event.callId, status: "completed", output: "" });
         if (event.type === "tool_call")
-          await page.locator(`[data-row-key="t:${event.callId}"], [data-row-key="group:t:read-1"]`).first().waitFor();
-        else await page.locator(".virtual-content").getByText(event.text, { exact: false }).first().waitFor({ state: "attached" });
+          await page.locator('[data-row-key="group:r:reasoning"]').waitFor();
+        else if (event.type !== "reasoning") await page.locator(".virtual-content").getByText(event.text, { exact: false }).first().waitFor({ state: "attached" });
         await assertTail();
       }
       assert.equal(await page.evaluate(() => window.workingStatus === document.querySelector('.timeline-tail [role="status"]')), true);

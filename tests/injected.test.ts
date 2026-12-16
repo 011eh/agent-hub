@@ -48,6 +48,18 @@ test("Claude splits mixed user text and each complete wrapper without discarding
   assert.equal(transcriptEvents({ type: "user", isCompactSummary: true, message: { content: "Synthetic summary" } })[0]!.body.type, "message");
 });
 
+test("Claude keeps a skill or custom slash command invocation as the user's prompt", () => {
+  const skill = "<command-message>gemini-frontend-design</command-message>\n<command-name>/gemini-frontend-design</command-name>\n<command-args>这个是否值得参考</command-args>";
+  assert.deepEqual(claude(skill).map(part => [part.text, part.injected?.kind]), [
+    ["<command-message>gemini-frontend-design</command-message>", "command"], ["/gemini-frontend-design 这个是否值得参考", undefined],
+  ]);
+  assert.equal(claudePrompt(skill), "/gemini-frontend-design 这个是否值得参考");
+  assert.equal(claudePrompt("<command-message>x</command-message><command-name>/x</command-name><command-args></command-args>"), "/x");
+  // Built-in local commands stay injected context and do not start a turn.
+  for (const name of ["model", "cost", "doctor", "mcp"])
+    assert.equal(claudePrompt(`<command-name>/${name}</command-name><command-message>${name}</command-message><command-args></command-args>`), "");
+});
+
 test("classifiers preserve ambiguous, incomplete and pasted code and enrich whole legacy events", () => {
   for (const classify of [codex, claude]) {
     for (const text of ["# Implement feature", "<custom>Typed XML</custom>", "Please review <INSTRUCTIONS>unfinished", "# AGENTS.md instructions for example\nPasted text\nPlease explain this", "```xml\n<system-reminder>pasted</system-reminder>\n```", "```xml\n<system-reminder>pasted</system-reminder>", "`<system-reminder>pasted</system-reminder>`", "> <system-reminder>quoted</system-reminder>", '<pasted_content id="test"><system-reminder>pasted</system-reminder></pasted_content>'])
@@ -61,4 +73,11 @@ test("classifiers preserve ambiguous, incomplete and pasted code and enrich whol
     const mixed: HubEvent = { ...base, text: "Typed text\n" + base.text };
     assert.deepEqual(stored(mixed), mixed);
   }
+});
+
+test("Codex classifies a <skill> injection as skill context and keeps the typed prompt", () => {
+  const text = "抖音是否已经有cli了?\n<skill>\n<name>aistudio</name>\n<path>C:\\skills\\aistudio\\SKILL.md</path>\n---\nname: aistudio\n---\n</skill>";
+  const parts = codex(text);
+  assert.deepEqual(parts.map(part => [part.injected?.kind, part.injected?.label]), [[undefined, undefined], ["skill", "使用技能：aistudio"]]);
+  assert.equal(parts[0]!.text, "抖音是否已经有cli了?");
 });
