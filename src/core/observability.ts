@@ -80,8 +80,9 @@ export class McpCallLog {
     return (result: { ok: boolean; error?: string; responseBytes?: number }) => {
       const entry: McpCallEntry = { id: this.next++, time: new Date(started).toISOString(), ...request, remote: redact(remote ?? ""), durationMs: Math.max(0, Date.now() - started), ok: result.ok, error: result.error ? redact(clip(result.error, 500)) : undefined, responseBytes: result.responseBytes ?? 0 };
       this.entries.push(entry); if (this.entries.length > this.max) this.entries.splice(0, this.entries.length - this.max);
-      const summary = `${entry.method}${entry.tool ? ` ${entry.tool}` : ""} · ${entry.ok ? "ok" : `error: ${entry.error ?? "failed"}`} · ${entry.durationMs}ms`;
-      (entry.ok ? this.logger.info("mcp", summary) : this.logger.error("mcp", summary));
+      const unsupportedProbe = entry.method === "server/discover" && !entry.ok && /^HTTP 400\b/i.test(entry.error ?? "");
+      const summary = `${entry.method}${entry.tool ? ` ${entry.tool}` : ""} · ${unsupportedProbe ? "unsupported" : entry.ok ? "ok" : `error: ${entry.error ?? "failed"}`} · ${entry.durationMs}ms`;
+      (entry.ok || unsupportedProbe ? this.logger.info("mcp", summary) : this.logger.error("mcp", summary));
       return entry;
     };
   }
@@ -92,12 +93,47 @@ export class McpSessionUsage {
   private readonly calls = new Map<string, { sessionId: string; call: string; seq: number; ts: string }>();
   private readonly sessions = new Map<string, McpSessionEntry>();
   private readonly max: number;
+  private readonly dispatches: { sessionId: string; text: string; truncated: boolean; at: number }[] = [];
   constructor(max = 20000) { this.max = max; }
+
+  /** Sessions whose recent hub `dispatch` tool call carried this prompt; an MCP request does not say who sent it. */
+  findDispatchers(prompt: string, now = Date.now(), windowMs = 120_000): string[] {
+    const found = new Set<string>();
+    for (const call of this.dispatches) {
+      if (now - call.at > windowMs) continue;
+      if (call.truncated ? prompt.startsWith(call.text) : prompt === call.text) found.add(call.sessionId);
+    }
+    return [...found];
+  }
+
+  private recordDispatch(event: HubEvent & { type: "tool_call" }): void {
+    if (!/(?:^|__)dispatch$/.test(event.name)) return;
+    const at = Date.parse(event.ts);
+    if (!Number.isFinite(at)) return;
+    const input = event.input as { prompt?: unknown; truncated?: unknown; json?: unknown } | null | undefined;
+    let text: string | undefined;
+    let truncated = false;
+    if (typeof input?.prompt === "string") text = input.prompt;
+    else if (input?.truncated === true && typeof input.json === "string") {
+      const match = /"prompt":"((?:[^"\\]|\\.)*)/.exec(input.json);
+      // A cut escape sequence at the end would not parse; drop it.
+      const raw = match?.[1] ?? "";
+      for (let end = raw.length; end > 0 && text === undefined; end--) {
+        try { text = JSON.parse(`"${raw.slice(0, end)}"`) as string; } catch { /* shorten */ }
+      }
+      truncated = true;
+    }
+    if (!text) return;
+    this.dispatches.push({ sessionId: event.sessionId, text, truncated, at });
+    if (this.dispatches.length > 200) this.dispatches.shift();
+  }
+
   observe(event: HubEvent): string[] {
     if (event.type !== "tool_call") return [];
     if (!/^mcp__(?:agenthub|wheelhouse|agent-hub)__/.test(event.name) && !["agenthub", "wheelhouse", "agent-hub"].includes(event.server ?? "")) return [];
     const key = JSON.stringify([event.sessionId, event.callId]);
     if (this.calls.has(key)) return [];
+    this.recordDispatch(event);
     const changed = new Set([event.sessionId]);
     this.calls.set(key, { sessionId: event.sessionId, call: event.callId, seq: event.seq, ts: event.ts });
     const entry = this.sessions.get(event.sessionId) ?? { sessionId: event.sessionId, lastCall: event.ts, count: 0 };

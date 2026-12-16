@@ -1,9 +1,12 @@
 import type { AgentMessageDeltaNotification } from "./protocol/v2/AgentMessageDeltaNotification.ts";
 import type { CommandExecutionOutputDeltaNotification } from "./protocol/v2/CommandExecutionOutputDeltaNotification.ts";
 import type { ReasoningSummaryTextDeltaNotification } from "./protocol/v2/ReasoningSummaryTextDeltaNotification.ts";
-import { clip, mapItem, object, plan, statusFrom, string, turnStatus, withTurn, type JsonObject, type MappedEvent, type EventBody } from "./mapping.ts";
-import type { AccountLimits, ApprovalDecision, SessionContext, SessionDetails, SessionStatus } from "../../model/index.ts";
+import { clip, mapItem, object, plan, promptHookReply, statusFrom, string, turnStatus, withTurn, type JsonObject, type MappedEvent, type EventBody } from "./mapping.ts";
+import type { AccountLimits, ApprovalAnswers, ApprovalDecision, SessionContext, SessionDetails, SessionStatus } from "../../model/index.ts";
+import { ControlError } from "../../model/index.ts";
+import { approvalQuestions } from "../../model/questions.ts";
 import { codexContext } from "../context.ts";
+import { hasVisibleText } from "../../model/session.ts";
 import { accountLimits, codexDetails } from "../details.ts";
 import { redact } from "../../core/observability.ts";
 import type { CodexAppServerManager } from "./appServer.ts";
@@ -11,9 +14,10 @@ import type { CodexAppServerManager } from "./appServer.ts";
 export interface ObserverSink {
   details?(url: string, id: string, details: SessionDetails): void;
   limits?(url: string, limits: AccountLimits): void;
-  prompt(url: string, id: string, at: string): void;
+  prompt(url: string, id: string, at: string, turnId?: string): void;
   turn(url: string, id: string, event: Extract<EventBody, { type: "status_changed" }>, at: string): void;
   thread(url: string, id: string, metadata: JsonObject, status: SessionStatus): void;
+  name?(id: string, name: string): void;
   attached(url: string, id: string, value: boolean): void;
   disconnected(url: string): void;
   event(url: string, id: string, event: MappedEvent): void;
@@ -23,14 +27,19 @@ export interface ObserverSink {
 }
 interface Subscription {
   active: boolean;
+  turnId?: string;
   attached: boolean;
   resuming: boolean;
   controlled?: boolean;
   detached?: boolean;
+  turnError?: { turnId: string; error: JsonObject };
+  compaction?: { id: string; startedAt: number };
   approvals: Set<string>;
 }
 interface Pending { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
 export interface ControlObserverSink {
+  /** Keeps fresh threads and threads with outstanding input loaded. */
+  hasTurn(id: string): boolean;
   approval(url: string, id: string, requestId: string, method: string, params: JsonObject): void;
   resolved(url: string, id: string, requestId: string): void;
   notification(method: string, params: JsonObject): void;
@@ -48,6 +57,7 @@ export class CodexObserver {
   private socket?: WebSocket;
   private ready = false;
   private stopped = true;
+  private restartReady?: () => void;
   private missingLogged = false;
   private connectedLogged = false;
   private lastError?: string;
@@ -67,7 +77,7 @@ export class CodexObserver {
     this.url = url; this.sink = sink; this.debug = debug; this.reconnectMs = reconnectMs; this.backoff = reconnectMs; this.appServer = appServer;
   }
   health() {
-    return { url: redact(this.url), connected: this.ready, lastError: this.lastError, threads: [...this.threads].filter(([, state]) => state.attached).map(([id]) => id), ...this.appServer?.health() };
+    return { url: redact(this.url), connected: this.ready, restarting: !!this.restartReady, lastError: this.lastError, threads: [...this.threads].filter(([, state]) => state.attached).map(([id]) => id), ...this.appServer?.health() };
   }
   connected(): boolean { return this.ready && this.socket?.readyState === WebSocket.OPEN; }
   setControlSink(sink: typeof this.controlSink): void { this.controlSink = sink; }
@@ -76,12 +86,13 @@ export class CodexObserver {
   controlAttached(id: string): boolean { const state = this.threads.get(id); return this.connected() && !!state?.attached && state.controlled === true; }
   busy(id: string): boolean { return !!this.threads.get(id)?.active; }
   rpc(method: string, params: unknown): Promise<unknown> { if (!this.connected()) return Promise.reject(new Error("Codex app-server unavailable")); return this.request(method, params); }
-  response(requestId: string, result: unknown, decision?: ApprovalDecision): void {
+  hooksList(cwds: string[]): Promise<unknown> { return this.rpc("hooks/list", { cwds }); }
+  response(requestId: string, result: unknown, decision?: ApprovalDecision, answers?: ApprovalAnswers, notes?: ApprovalAnswers): void {
     if (!this.connected()) throw new Error("Codex app-server unavailable");
     this.send({ jsonrpc: "2.0", id: this.serverIds.get(requestId) ?? requestId, result });
     this.serverIds.delete(requestId);
     for (const [id, state] of this.threads) if (state.approvals.delete(requestId)) {
-      this.sink.event(this.url, id, { body: { type: "approval_resolved", requestId, ...(decision ? { decision } : {}) }, aliases: [] });
+      this.sink.event(this.url, id, { body: { type: "approval_resolved", requestId, decision, answers, notes }, aliases: [] });
       this.controlSink?.resolved(this.url, id, requestId);
       if (state.active) this.status(id, state.approvals.size ? "waiting_approval" : "running");
     }
@@ -90,25 +101,65 @@ export class CodexObserver {
     const state = this.threads.get(id) ?? { active: false, attached: false, resuming: false, approvals: new Set<string>() };
     state.attached = true; state.controlled = true; state.detached = false; state.resuming = false; this.threads.set(id, state); this.sink.attached(this.url, id, true);
   }
+  releaseIdleControlThread(id: string): void {
+    const state = this.threads.get(id);
+    if (state?.controlled && state.attached && !state.active && !this.controlSink?.hasTurn(id)) this.unsubscribe(id, state);
+  }
   detachControlThread(id: string): void {
     const state = this.threads.get(id);
     if (!state) return;
     state.attached = false; state.controlled = false; state.detached = true; state.resuming = false;
     const active = state.active;
     state.active = false;
-    for (const requestId of state.approvals) this.serverIds.delete(requestId);
-    state.approvals.clear();
+    this.cancelApprovals(id, state);
     this.sink.attached(this.url, id, false);
     if (active) this.sink.turn(this.url, id, { type: "status_changed", status: "idle", marker: "interrupted" }, new Date().toISOString());
   }
   observeControlThread(thread: JsonObject): void { this.observe(thread); }
+  /** Blocked prompts never become native UserMessage items. The control owner retains their submitted input. */
+  publishHookInput(id: string, turnId: string, input: unknown[]): void {
+    this.items(id, { type: "userMessage", id: `hook-input:${turnId}`, content: input }, true, turnId);
+  }
 
   start(): void { this.stopped = false; this.appServer?.start(); this.connect(); }
-  stop(): void {
+  async stop(): Promise<void> {
     this.stopped = true;
-    this.appServer?.stop();
-    clearTimeout(this.timer); clearTimeout(this.connectTimer);
-    this.timer = undefined; this.connectTimer = undefined;
+    this.restartReady?.();
+    this.closeConnection();
+    await this.appServer?.stop();
+  }
+
+  async restartAppServer(): Promise<void> {
+    if (this.restartReady) throw new ControlError("busy", "Codex app-server is already restarting");
+    if (this.stopped || !this.appServer?.health().canRestart) {
+      throw new ControlError("not_controllable", "This hub does not manage the Codex app-server");
+    }
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.restartReady = resolve;
+    try {
+      this.closeConnection();
+      try {
+        await this.appServer.restart();
+      } finally {
+        // Resume observation even if terminating the app-server failed.
+        if (!this.stopped) {
+          this.backoff = this.reconnectMs;
+          this.start();
+        }
+      }
+      const timeout = setTimeout(resolve, 20_000);
+      await promise;
+      clearTimeout(timeout);
+      if (!this.connected()) throw new ControlError("unavailable", "Codex app-server did not reconnect after restart");
+      if (!this.appServer.health().managed) throw new ControlError("not_controllable", "Another process took the Codex app-server port");
+    } finally {
+      this.restartReady = undefined;
+    }
+  }
+
+  private closeConnection(): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
     if (this.ready) for (const [id, state] of this.threads) if (state.attached || state.resuming) this.unsubscribe(id, state);
     this.socket?.close(); this.disconnect();
   }
@@ -129,9 +180,13 @@ export class CodexObserver {
       this.socket = socket;
       this.connectTimer = setTimeout(() => socket.close(), 10_000);
       this.connectTimer.unref();
-      socket.addEventListener("open", () => { clearTimeout(this.connectTimer); void this.initialize(socket); });
+      socket.addEventListener("open", () => {
+        if (this.socket !== socket) return;
+        clearTimeout(this.connectTimer);
+        void this.initialize(socket);
+      });
       socket.addEventListener("message", event => { if (this.socket === socket) this.receive(String(event.data)); });
-      socket.addEventListener("error", () => this.unavailable());
+      socket.addEventListener("error", () => { if (this.socket === socket) this.unavailable(); });
       socket.addEventListener("close", () => {
         if (this.socket !== socket) return;
         const wasReady = this.ready;
@@ -176,13 +231,16 @@ export class CodexObserver {
       await this.request("initialize", { clientInfo: { name: "agenthub_observer", version: "0.1.0" }, capabilities: { experimentalApi: true } });
       if (socket !== this.socket || this.stopped) return;
       this.send({ jsonrpc: "2.0", method: "initialized" }); this.ready = true;
-      this.appServer?.connected();
+      this.appServer?.resetBackoff();
+      this.restartReady?.();
+      this.lastError = undefined;
       this.missingLogged = false;
       if (!this.connectedLogged) { this.debug(`Codex app-server connected at ${this.url}.`); this.connectedLogged = true; }
       this.controlSink?.reconnected?.();
     } catch (error) {
+      if (this.socket !== socket || this.stopped) return;
       this.lastError = redact(error instanceof Error ? error.message : String(error));
-      if (this.socket === socket && !this.stopped) { this.unavailable(); socket.close(); }
+      this.unavailable(); socket.close();
       return;
     }
     await this.listThreads(socket);
@@ -245,16 +303,16 @@ export class CodexObserver {
       state.resuming = true;
       const socket = this.socket;
       void this.request("thread/resume", { threadId: id, excludeTurns: true }).then(result => {
-        if (this.socket !== socket || this.stopped) return;
+        if (this.socket !== socket || this.stopped || !state.resuming) return;
         state.resuming = false;
         const resumed = object(object(result).thread);
         if (!state.active || object(resumed.status).type !== "active") {
           if (state.active) { state.active = false; this.sink.thread(this.url, id, resumed, statusFrom(resumed.status)); }
-          this.unsubscribe(id, state); return;
+          if (!this.controlSink?.hasTurn(id)) { this.unsubscribe(id, state); return; }
         }
         state.attached = true; this.sink.attached(this.url, id, true);
       }).catch(() => { state.resuming = false; });
-    } else if (!state.active && state.attached) this.unsubscribe(id, state);
+    } else if (!state.active && state.attached && !this.controlSink?.hasTurn(id)) this.unsubscribe(id, state);
   }
 
   private unsubscribe(id: string, state: Subscription): void {
@@ -268,18 +326,36 @@ export class CodexObserver {
   }
 
   private notification(method: string, params: JsonObject): void {
+    const id = string(params.threadId);
+    const state = this.threads.get(id);
+    if (method === "turn/completed") {
+      const turn = object(params.turn);
+      const failure = state?.turnError;
+      if (turn.status === "failed" && !turn.error && failure && failure.turnId === turn.id) turn.error = failure.error;
+    }
     this.controlSink?.notification(method, params);
     if (method === "thread/started") { this.observe(object(params.thread)); return; }
     if (method === "account/rateLimits/updated") {
       this.sink.limits?.(this.url, accountLimits(params.rateLimits, "", "codex", new Date().toISOString()));
       return;
     }
-    const id = string(params.threadId);
     if (!id) return;
+    if (method === "hook/completed") {
+      for (const event of promptHookReply(params)) this.sink.event(this.url, id, event);
+      return;
+    }
+    if (method === "thread/name/updated") {
+      this.sink.name?.(id, string(params.threadName));
+      return;
+    }
+    if (method === "error") {
+      if (state && params.willRetry === false) state.turnError = { turnId: string(params.turnId), error: object(params.error) };
+      return;
+    }
     if (method === "turn/started") {
-      const state = this.threads.get(id);
-      if (state) state.active = true;
-      this.prompt(id, string(object(params.turn).id));
+      const turnId = string(object(params.turn).id);
+      if (state) { state.active = true; state.turnId = turnId; state.turnError = undefined; }
+      this.prompt(id, turnId);
       return;
     }
     if (method === "thread/tokenUsage/updated") {
@@ -291,14 +367,29 @@ export class CodexObserver {
       return;
     }
     if (method === "thread/status/changed") { this.observe({ id, status: params.status }); return; }
-    const state = this.threads.get(id);
     if (method === "turn/completed" || method === "thread/closed") {
-      if (method === "turn/completed") for (const item of Array.isArray(object(params.turn).items) ? object(params.turn).items as unknown[] : []) this.items(id, item, true, string(object(params.turn).id));
+      if (method === "turn/completed") {
+        const turn = object(params.turn);
+        const compactionStatus = turn.status === "failed" || turn.status === "interrupted"
+          ? { status: turn.status, error: turn.error ?? (turn.status === "failed" ? { message: "Context compaction failed" } : undefined) }
+          : {};
+        for (const value of Array.isArray(turn.items) ? turn.items : []) {
+          const item = object(value);
+          const activeCompaction = item.type === "contextCompaction" && state?.compaction?.id === item.id;
+          this.items(id, activeCompaction ? { ...item, ...compactionStatus } : item, true, string(turn.id));
+        }
+        // A late completion still contributes its items; the new turn owns the subscription and approvals.
+        if (state?.turnId && turn.id && state.turnId !== turn.id) return;
+        if (state?.compaction) this.items(id, { type: "contextCompaction", id: state.compaction.id, ...compactionStatus }, true, string(turn.id));
+      } else if (state?.compaction) {
+        this.items(id, { type: "contextCompaction", id: state.compaction.id, status: "interrupted", error: "Codex thread closed during context compaction" }, true, "");
+      }
       if (state) {
         state.active = false;
-        for (const requestId of state.approvals) this.serverIds.delete(requestId);
-        state.approvals.clear();
-        if (state.attached || state.resuming) this.unsubscribe(id, state);
+        state.turnId = undefined;
+        state.turnError = undefined;
+        this.cancelApprovals(id, state);
+        if ((state.attached || state.resuming) && (method === "thread/closed" || !this.controlSink?.hasTurn(id))) this.unsubscribe(id, state);
       }
       if (method === "turn/completed") this.sink.turn(this.url, id, turnStatus(object(params.turn)), new Date().toISOString());
       else this.status(id, "unknown");
@@ -315,7 +406,9 @@ export class CodexObserver {
     }
     if (!state?.active || !state.attached && !state.resuming) return;
     if (method === "item/started" || method === "item/completed") {
-      if (mapItem(params.item, true).some(event => event.body.type === "message" && event.body.role === "user" && !event.body.injected && event.body.text.trim())) this.prompt(id, string(params.turnId) || string(object(params.item).id));
+      const itemType = string(object(params.item).type);
+      if (itemType === "contextCompaction") this.status(id, method === "item/started" ? "compacting" : "running");
+      if (mapItem(params.item, true).some(event => event.body.type === "message" && event.body.role === "user" && !event.body.injected && hasVisibleText(event.body.text))) this.prompt(id, string(params.turnId) || string(object(params.item).id));
       this.items(id, params.item, method === "item/completed", string(params.turnId));
     }
     else if (method === "item/agentMessage/delta") {
@@ -334,13 +427,31 @@ export class CodexObserver {
   }
 
   private items(id: string, item: unknown, completed: boolean, turnId: string): void {
+    const value = object(item);
+    if (value.type === "contextCompaction") {
+      const state = this.threads.get(id);
+      const current = state?.compaction;
+      const startedAt = current && current.id === value.id ? current.startedAt : completed ? undefined : Date.now();
+      if (state && !completed) state.compaction = { id: string(value.id), startedAt: startedAt! };
+      else if (state && current?.id === value.id) state.compaction = undefined;
+      item = { ...value, ...(startedAt !== undefined ? { startedAtMs: startedAt } : {}), ...(completed ? { completedAtMs: Date.now() } : {}) };
+    }
     for (const event of withTurn(mapItem(item, completed), turnId)) this.sink.event(this.url, id, event);
   }
 
   private prompt(id: string, turn: string): void {
     if (turn && this.promptTurns.get(id) === turn) return;
     this.promptTurns.set(id, turn);
-    this.sink.prompt(this.url, id, new Date().toISOString());
+    this.sink.prompt(this.url, id, new Date().toISOString(), turn || undefined);
+  }
+
+  private cancelApprovals(id: string, state: Subscription): void {
+    for (const requestId of state.approvals) {
+      this.serverIds.delete(requestId);
+      this.sink.event(this.url, id, { body: { type: "approval_resolved", requestId, decision: "cancel" }, aliases: [] });
+      this.controlSink?.resolved(this.url, id, requestId);
+    }
+    state.approvals.clear();
   }
 
   private serverRequest(message: JsonObject): void {
@@ -349,8 +460,9 @@ export class CodexObserver {
     if (id && /approval|requestUserInput|elicitation/i.test(string(message.method))) {
       this.serverIds.set(String(message.id), message.id as string | number);
       this.threads.get(id)?.approvals.add(String(message.id));
-      const options = /requestUserInput|elicitation/i.test(string(message.method)) ? ["decline", "cancel"] as const : ["accept", "accept_session", "decline", "cancel"] as const;
-      this.sink.event(this.url, id, { body: { type: "approval_request", callId: string(params.itemId ?? params.callId) || undefined, text: clip(string(params.reason) || string(params.command) || string(message.method)), requestId: String(message.id), options: [...options] }, aliases: [] });
+      const questions = message.method === "item/tool/requestUserInput" ? approvalQuestions(params) : undefined;
+      const options: ApprovalDecision[] = questions ? ["accept", "decline", "cancel"] : /requestUserInput|elicitation/i.test(string(message.method)) ? ["decline", "cancel"] : ["accept", "accept_session", "decline", "cancel"];
+      this.sink.event(this.url, id, { body: { type: "approval_request", callId: string(params.itemId ?? params.callId) || undefined, text: questions?.map(question => question.question).join("\n") || clip(string(params.reason) || string(params.command) || string(message.method)), details: JSON.stringify(params, null, 2), requestId: String(message.id), questions, options }, aliases: [] });
       this.sink.approval?.(this.url, id, String(message.id), string(message.method), params);
       this.controlSink?.approval(this.url, id, String(message.id), string(message.method), params);
       this.status(id, "waiting_approval");

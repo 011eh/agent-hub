@@ -1,9 +1,17 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { HubEvent, Job, SessionMeta, SessionStatus } from "../model/index.ts";
+import type { HubEvent, SessionMeta, SessionStatus } from "../model/index.ts";
 import type { HubAggregator } from "../core/aggregator.ts";
 
 export const MAX_TEXT = 24000;
 const MAX_FIELD = 1500;
+// Tool inputs and outputs dominate session pages, so they are cut shorter unless the caller asks for more.
+const MAX_TOOL_FIELD = 400;
+export const MAX_REQUESTED_FIELD = 8000;
+const RESUME_DEFAULT_EVENTS = 12;
+const RESUME_MAX_EVENTS = 20;
+const RESUME_SCAN_LIMIT = 500;
+const RESUME_MESSAGE_FIELD = 1800;
+const RESUME_TOOL_FIELD = 500;
 
 export function truncate(text: string, limit = MAX_FIELD): string {
   if (text.length <= limit) return text;
@@ -11,28 +19,51 @@ export function truncate(text: string, limit = MAX_FIELD): string {
   return text.slice(0, Math.max(0, limit - marker.length)) + marker;
 }
 
-function eventSummary(event: HubEvent): Record<string, unknown> {
+function localIso(utc: string): string {
+  const date = new Date(utc);
+  if (Number.isNaN(date.getTime())) return utc;
+  const pad = (value: number, width = 2) => String(value).padStart(width, "0");
+  const offset = -date.getTimezoneOffset();
+  const sign = offset < 0 ? "-" : "+";
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}` +
+    `${sign}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
+}
+
+/** Rewrites UTC timestamp fields (`ts`, `*At`) in a JSON tool result to the hub machine's local offset, so agents and users read the same clock. */
+export function localizeTimestamps(json: string): string {
+  return json.replace(/"((?:ts|[A-Za-z]+At))":"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)"/g, (_all, key: string, value: string) => `"${key}":"${localIso(value)}"`);
+}
+
+function eventSummary(event: HubEvent, fieldLimit?: number): Record<string, unknown> {
+  const textLimit = fieldLimit ?? MAX_FIELD;
+  const toolLimit = fieldLimit ?? MAX_TOOL_FIELD;
   const summary: Record<string, unknown> = { seq: event.seq, ts: truncate(event.ts, 100), type: event.type };
   switch (event.type) {
     case "message":
       summary.role = event.role;
       summary.itemId = event.itemId && truncate(event.itemId, 200);
-      summary.text = truncate(event.text);
+      summary.text = truncate(event.text, textLimit);
       break;
     case "message_delta":
       summary.itemId = truncate(event.itemId, 200);
-      summary.text = truncate(event.text);
+      summary.text = truncate(event.text, textLimit);
       break;
-    case "reasoning": summary.text = truncate(event.text); break;
+    case "subagent_message":
+      summary.sender = truncate(event.sender, 200);
+      summary.recipient = truncate(event.recipient, 200);
+      summary.messageType = event.messageType;
+      summary.text = truncate(event.text, textLimit);
+      break;
+    case "reasoning": summary.text = truncate(event.text, textLimit); break;
     case "tool_call":
       summary.callId = truncate(event.callId, 200);
       summary.name = truncate(event.name, 200);
-      summary.input = truncate(JSON.stringify(event.input) ?? "");
+      summary.input = truncate(JSON.stringify(event.input) ?? "", toolLimit);
       break;
     case "tool_call_update":
       summary.callId = truncate(event.callId, 200);
       summary.status = event.status;
-      summary.output = truncate(event.output ?? event.outputDelta ?? "");
+      summary.output = truncate(event.output ?? event.outputDelta ?? "", toolLimit);
       summary.exitCode = event.exitCode;
       break;
     case "status_changed":
@@ -51,24 +82,97 @@ function eventSummary(event: HubEvent): Record<string, unknown> {
   return summary;
 }
 
-function sessionSummary(meta: SessionMeta): Record<string, unknown> {
+function resumeEventSummary(event: HubEvent): Record<string, unknown> {
+  const summary: Record<string, unknown> = { seq: event.seq, ts: event.ts, type: event.type };
+  switch (event.type) {
+    case "message":
+      summary.role = event.role;
+      summary.text = truncate(event.text, RESUME_MESSAGE_FIELD);
+      break;
+    case "subagent_message":
+      summary.sender = truncate(event.sender, 100);
+      summary.recipient = truncate(event.recipient, 100);
+      summary.text = truncate(event.text, RESUME_MESSAGE_FIELD);
+      break;
+    case "reasoning":
+      summary.text = truncate(event.text, RESUME_TOOL_FIELD);
+      break;
+    case "tool_call":
+      summary.callId = truncate(event.callId, 200);
+      summary.name = truncate(event.name, 200);
+      summary.title = event.title && truncate(event.title, RESUME_TOOL_FIELD);
+      break;
+    case "tool_call_update":
+      summary.callId = truncate(event.callId, 200);
+      summary.status = event.status;
+      summary.output = truncate(event.output ?? event.outputDelta ?? "", RESUME_TOOL_FIELD);
+      summary.exitCode = event.exitCode;
+      break;
+    case "status_changed":
+      summary.status = event.status;
+      summary.marker = event.marker;
+      summary.error = event.error && truncate(event.error, RESUME_MESSAGE_FIELD);
+      break;
+    case "approval_request":
+      summary.requestId = event.requestId;
+      summary.text = truncate(event.text, RESUME_MESSAGE_FIELD);
+      break;
+    case "approval_resolved":
+      summary.requestId = event.requestId;
+      summary.decision = event.decision;
+      break;
+    case "plan":
+      summary.entries = event.entries.slice(0, 8).map(entry => ({ text: truncate(entry.text, 200), status: entry.status }));
+      break;
+    case "other":
+      summary.label = truncate(event.label, 200);
+      break;
+    case "message_delta":
+      // Aggregated message events are preferred. Deltas are omitted from the compact view.
+      summary.itemId = truncate(event.itemId, 200);
+      break;
+  }
+  return summary;
+}
+
+function resumeMessage(event: HubEvent | undefined): Record<string, unknown> | undefined {
+  if (event?.type !== "message" || !event.text.trim()) return undefined;
+  return { seq: event.seq, ts: event.ts, role: event.role, text: truncate(event.text, RESUME_MESSAGE_FIELD) };
+}
+
+/** `running` keeps unfinished tasks only; finished shell commands otherwise dominate every response. */
+function sessionSummary(meta: SessionMeta, tasks: "count" | "running" | "all" = "running"): Record<string, unknown> {
+  const running = meta.tasks?.filter(task => task.status === "running") ?? [];
+  const shown = tasks === "all" ? meta.tasks : tasks === "running" && running.length ? running : undefined;
   return {
     id: truncate(meta.sessionId, 1024), machine: truncate(meta.machine, 100), kind: truncate(meta.kind, 100), status: meta.status,
     parentSessionId: meta.parentSessionId && truncate(meta.parentSessionId, 1024),
     subagentOf: meta.subagentOf,
-    tasks: meta.tasks?.map(task => ({ id: task.id, kind: task.kind, status: task.status, label: truncate(task.label, 200), background: task.background, toolUseId: task.toolUseId, childSessionId: task.childSessionId, agentType: task.agentType, startedAt: task.startedAt, endedAt: task.endedAt, lastActivityAt: task.lastActivityAt, summary: task.summary && truncate(task.summary), exitCode: task.exitCode })),
-    empty: meta.empty, loaded: meta.loaded,
-    lastError: meta.lastError && { message: truncate(meta.lastError.message), at: meta.lastError.at },
+    runningTasks: running.length || undefined,
+    tasks: shown?.map(task => ({ id: task.id, kind: task.kind, status: task.status, label: truncate(task.label, 200), background: task.background, toolUseId: task.toolUseId, childSessionId: task.childSessionId, agentType: task.agentType, startedAt: task.startedAt, endedAt: task.endedAt, lastActivityAt: task.lastActivityAt, summary: task.summary && truncate(task.summary), exitCode: task.exitCode })),
+    empty: meta.empty || undefined, loaded: meta.loaded || undefined, stale: meta.stale, staleReason: meta.staleReason,
+    pendingAsyncQuestion: meta.pendingAsyncQuestion && {
+      turnActive: meta.pendingAsyncQuestion.turnActive,
+      questions: meta.pendingAsyncQuestion.questions.map(question => ({
+        ...question, question: truncate(question.question), id: question.id && truncate(question.id, 200),
+        header: question.header && truncate(question.header, 200),
+        options: question.options.map(option => ({ label: truncate(option.label, 200), description: option.description && truncate(option.description) })),
+      })),
+    },
+    lastError: meta.lastError && {
+      message: truncate(meta.lastError.message), at: meta.lastError.at, kind: meta.lastError.kind,
+      ...(meta.lastError.kind === "context_overflow" ? { hint: "This session cannot be resumed. Start a new session with a summary of the progress." } : {}),
+    },
     title: truncate(meta.title ?? "", 200), cwd: truncate(meta.cwd ?? "", 300), updatedAt: meta.updatedAt && truncate(meta.updatedAt, 100), lastPromptAt: meta.lastPromptAt && truncate(meta.lastPromptAt, 100),
   };
 }
 
-function jobText(job: Job): string {
-  let fieldLimit = MAX_TEXT;
-  let text = JSON.stringify(job);
-  while (text.length > MAX_TEXT) {
+function boundedText(value: unknown, maxLength = MAX_TEXT): string {
+  let fieldLimit = maxLength;
+  let text = JSON.stringify(value);
+  while (text.length > maxLength) {
     fieldLimit = Math.floor(fieldLimit * 0.75);
-    text = JSON.stringify(job, (_key, value: unknown) => typeof value === "string" ? truncate(value, fieldLimit) : value);
+    text = JSON.stringify(value, (_key, field: unknown) => typeof field === "string" ? truncate(field, fieldLimit) : field);
   }
   return text;
 }
@@ -77,7 +181,8 @@ export class HubTools {
   private hub: HubAggregator;
   constructor(hub: HubAggregator) { this.hub = hub; }
 
-  async closeSession(sessionId: string): Promise<string> {
+  async closeSession(requestedId: string): Promise<string> {
+    const sessionId = await this.hub.resolveSessionId(requestedId);
     this.hub.assertLocalControl(sessionId);
     if (!this.hub.jobs) throw new Error("Control is unavailable");
     await this.hub.jobs.close(sessionId);
@@ -85,25 +190,38 @@ export class HubTools {
   }
 
   async dispatch(input: unknown): Promise<string> {
-    if (input && typeof input === "object" && "sessionId" in input && typeof input.sessionId === "string") this.hub.assertLocalControl(input.sessionId);
+    if (input && typeof input === "object" && "sessionId" in input && typeof input.sessionId === "string") {
+      input = { ...input, sessionId: await this.hub.resolveSessionId(input.sessionId) };
+      this.hub.assertLocalControl((input as { sessionId: string }).sessionId);
+    }
     if (!this.hub.jobs) throw new Error("Dispatch is unavailable");
-    return jobText(await this.hub.jobs.dispatchChecked(input));
+    if (input && typeof input === "object" && !("parentSessionId" in input && input.parentSessionId) && "prompt" in input && typeof input.prompt === "string") {
+      const target = "sessionId" in input && typeof input.sessionId === "string" ? input.sessionId : undefined;
+      const parentSessionId = await this.hub.dispatchParent(input.prompt, target);
+      if (parentSessionId) input = { ...input, parentSessionId };
+    }
+    return boundedText(await this.hub.jobs.dispatchChecked(input));
   }
 
   async getJob(id: string): Promise<string> {
     if (!this.hub.jobs) throw new Error("Dispatch is unavailable");
-    return jobText(this.hub.jobs.get(id));
+    return boundedText(this.hub.jobs.get(id));
   }
 
   async cancelJob(id: string): Promise<string> {
     if (!this.hub.jobs) throw new Error("Dispatch is unavailable");
-    return jobText(await this.hub.jobs.cancel(id));
+    return boundedText(await this.hub.jobs.cancel(id));
   }
 
-  async listSessions(filters: { kind?: string; status?: string; machine?: string; offset?: number; limit?: number; includeEmpty?: boolean } = {}): Promise<string> {
+  async listSessions(filters: { kind?: string; status?: string; machine?: string; query?: string; offset?: number; limit?: number; includeEmpty?: boolean } = {}): Promise<string> {
     const params = new URLSearchParams();
     for (const key of ["kind", "status", "machine"] as const) if (filters[key]) params.set(key, filters[key]);
-    const sessions = (await this.hub.sessions(params)).filter(session => filters.includeEmpty || session.empty !== true);
+    const query = filters.query?.trim().toLowerCase();
+    const activity = (meta: SessionMeta) => Date.parse(meta.updatedAt ?? meta.lastPromptAt ?? meta.startedAt ?? "") || 0;
+    const sessions = (await this.hub.sessions(params))
+      .filter(session => filters.includeEmpty || session.empty !== true)
+      .filter(session => !query || [session.title, session.cwd, session.sessionId].some(value => value?.toLowerCase().includes(query)))
+      .sort((a, b) => activity(b) - activity(a));
     const machines: Record<string, unknown>[] = [];
     let machinesTruncated = false;
     for (const machine of await this.hub.machines()) {
@@ -121,11 +239,11 @@ export class HubTools {
       }
     }
     const offset = Math.max(0, filters.offset ?? 0);
-    const limit = Math.min(100, filters.limit ?? 50);
+    const limit = Math.min(100, filters.limit ?? 20);
     const shown: Record<string, unknown>[] = [];
     const result = { sessions: shown, machines, machinesTruncated, total: sessions.length, nextOffset: offset, hasMore: offset < sessions.length };
     for (const meta of sessions.slice(offset, offset + limit)) {
-      const summary = sessionSummary(meta);
+      const summary = sessionSummary(meta, "count");
       shown.push(summary);
       if (JSON.stringify(result).length > MAX_TEXT - 100) { shown.pop(); break; }
     }
@@ -134,28 +252,222 @@ export class HubTools {
     return JSON.stringify(result);
   }
 
-  async getSession(id: string, since = 0, limit = 50): Promise<string> {
-    const meta = await this.hub.session(id);
-    const page = await this.hub.events(id, new URLSearchParams({ since: String(since), limit: String(Math.min(limit, 100)) }));
-    const events: Record<string, unknown>[] = [];
-    const limits = (await this.hub.limits()).filter(value => value.machine === meta.machine && value.kind === meta.kind);
-    const result = { session: { ...sessionSummary(meta), context: meta.context, details: meta.details }, limits, events, nextCursor: since, hasMore: page.hasMore, note: "Long fields are marked [truncated]. Continue with nextCursor." };
-    for (const event of page.items) {
-      const summary = eventSummary(event);
-      if (JSON.stringify(result).length + JSON.stringify(summary).length > MAX_TEXT - 100) {
-        if (events.length) break;
-        events.push({ seq: event.seq, type: event.type, note: "[truncated] Event summary exceeds the response budget" });
-        result.nextCursor = event.seq;
-        break;
-      }
-      events.push(summary);
-      result.nextCursor = event.seq;
+  /**
+   * Session tree around `rootId` (or every top-level session when omitted).
+   * direction: "down" = descendants (default), "up" = ancestor chain, "both" = ancestors plus descendants.
+   * status: filter on session status; omitted or "all" = no filter.
+   * preview: max chars of the latest assistant message per session (default 150; the user message gets half; 0 = ids only).
+   */
+  async sessionTree(options: { rootId?: string; direction?: "down" | "up" | "both"; maxDepth?: number; status?: string[] | "all"; kind?: string; machine?: string;
+    includeRoot?: boolean; tasks?: "none" | "running" | "all"; limit?: number; preview?: number; format?: "text" | "json" } = {}): Promise<string> {
+    const { rootId, direction = "down", kind, machine, includeRoot = true, tasks = "none" } = options;
+    const maxDepth = options.maxDepth ?? 1;
+    const statuses = options.status === undefined || options.status === "all" ? undefined : new Set<string>(options.status);
+    const all = await this.hub.sessions(new URLSearchParams());
+    const children = new Map<string, string[]>();
+    const link = (parent: string | undefined, child: string | undefined) => {
+      if (!parent || !child || parent === child) return;
+      const list = children.get(parent) ?? [];
+      if (!list.includes(child)) list.push(child);
+      children.set(parent, list);
+    };
+    for (const meta of all) {
+      link(meta.parentSessionId, meta.sessionId);
+      for (const task of meta.tasks ?? []) link(meta.sessionId, task.childSessionId);
     }
-    result.hasMore ||= events.length < page.items.length;
+    const byId = new Map(all.map(meta => [meta.sessionId, meta]));
+    const root = rootId ? await this.hub.resolveSessionId(rootId) : undefined;
+    if (root && !byId.has(root)) throw new Error(`Unknown session: ${rootId}`);
+    const depth = new Map<string, number>();
+    const queue = root ? [root] : all.filter(meta => !meta.parentSessionId || !byId.has(meta.parentSessionId)).map(meta => meta.sessionId);
+    for (const id of queue) depth.set(id, 0);
+    if (direction !== "up") {
+      for (let index = 0; index < queue.length; index++) {
+        const level = depth.get(queue[index]!)!;
+        if (maxDepth !== undefined && level >= maxDepth) continue;
+        for (const child of children.get(queue[index]!) ?? []) {
+          if (depth.has(child)) continue;
+          depth.set(child, level + 1);
+          queue.push(child);
+        }
+      }
+    }
+    // Ancestors get negative depth: -1 is the direct parent.
+    const ancestors: string[] = [];
+    if (root && direction !== "down") {
+      const seen = new Set([root]);
+      for (let parent = byId.get(root)?.parentSessionId, level = -1; parent && !seen.has(parent) && (maxDepth === undefined || -level <= maxDepth); parent = byId.get(parent)?.parentSessionId, level--) {
+        seen.add(parent);
+        ancestors.push(parent);
+        depth.set(parent, level);
+      }
+    }
+    const limit = Math.min(500, options.limit ?? 50);
+    // `preview` is the assistant budget (its conclusion leads the reply); the user prompt is only a reminder of the task, so it gets half.
+    const previewChars = Math.min(2000, Math.max(0, options.preview ?? 150));
+    const userChars = Math.ceil(previewChars / 2);
+    // Depth-first order so a parent line is followed by its subtree (the text format nests by indentation).
+    const order: string[] = [...ancestors.reverse()];
+    const visited = new Set<string>(order);
+    const visit = (id: string) => {
+      if (visited.has(id)) return;
+      visited.add(id);
+      order.push(id);
+      for (const child of children.get(id) ?? []) if (depth.get(child) === depth.get(id)! + 1) visit(child);
+    };
+    for (const id of queue) if (depth.get(id) === 0) visit(id);
+    const matched = order.map(id => byId.get(id))
+      .filter((meta): meta is SessionMeta => !!meta && (includeRoot || meta.sessionId !== root)
+        && (!statuses || statuses.has(meta.status)) && (!kind || meta.kind === kind) && (!machine || meta.machine === machine));
+    const shown = matched.slice(0, limit);
+    // Latest user and assistant message per session, read from a short event tail; sessions whose tail has no message just omit it.
+    const previews = new Map<string, { user?: string; assistant?: string }>();
+    if (previewChars) {
+      for (let start = 0; start < shown.length; start += 8) {
+        await Promise.all(shown.slice(start, start + 8).map(async meta => {
+          try {
+            const page = await this.hub.events(meta.sessionId, new URLSearchParams({ tail: "1", limit: "40" }));
+            const messages = page.items.filter(event => event.type === "message" && event.text.trim()).reverse();
+            const text = (role: string, chars: number) => {
+              const found = messages.find(event => event.type === "message" && event.role === role && !event.injected);
+              if (found?.type !== "message") return undefined;
+              if (options.format === "json") return truncate(found.text.trim(), chars);
+              // Text format: one line per message, markdown noise and whitespace collapsed.
+              const flat = found.text.replace(/[`*#>|]+/g, "").replace(/\s+/g, " ").trim();
+              return flat.length > chars ? `${flat.slice(0, chars)}…` : flat;
+            };
+            previews.set(meta.sessionId, { user: text("user", userChars), assistant: text("assistant", previewChars) });
+          } catch { /* previews are best effort */ }
+        }));
+      }
+    }
+    if (options.format !== "json") {
+      // Ids drop the machine prefix when it equals the root's machine; kind:nativeId still resolves in every tool.
+      const home = (root ? byId.get(root) : shown[0])?.machine;
+      const shortId = (meta: SessionMeta) => `${meta.machine === home ? "" : `${meta.machine}:`}${meta.kind}:${meta.nativeId}`;
+      const lines = [`machine=${home ?? ""} total=${matched.length}${matched.length > shown.length ? ` shown=${shown.length}` : ""} (ids omit machine unless shown; indent=depth)`];
+      const base = Math.min(...shown.map(meta => depth.get(meta.sessionId) ?? 0));
+      let previousLevel: number | undefined;
+      for (const meta of shown) {
+        const pad = " ".repeat((depth.get(meta.sessionId) ?? 0) - base);
+        const running = meta.tasks?.filter(task => task.status === "running").length;
+        const level = depth.get(meta.sessionId) ?? 0;
+        // A blank line separates a session from the previous sibling (and its subtree); first children follow their parent directly.
+        if (previousLevel !== undefined && level <= previousLevel) lines.push("");
+        previousLevel = level;
+        // Children beyond maxDepth are not walked; show how many so the caller knows to raise maxDepth.
+        const hidden = level >= 0 && level >= maxDepth && direction !== "up" ? (children.get(meta.sessionId) ?? []).filter(child => !depth.has(child)).length : 0;
+        lines.push(`${pad}${shortId(meta)} ${meta.status}${running ? ` tasks=${running}` : ""}${hidden ? ` +${hidden}` : ""}`);
+        const preview = previews.get(meta.sessionId);
+        if (preview?.user) lines.push(`${pad} u:${preview.user}`);
+        if (preview?.assistant) lines.push(`${pad} a:${preview.assistant}`);
+      }
+      let out = lines.join("\n");
+      if (out.length > MAX_TEXT) out = `${out.slice(0, MAX_TEXT - 40)}\n…[output truncated, lower preview or limit]`;
+      return out;
+    }
+    const sessions = shown.map(meta => {
+      const preview = previews.get(meta.sessionId);
+      if (tasks !== "none") return { ...sessionSummary(meta, tasks), depth: depth.get(meta.sessionId), ...preview };
+      const running = meta.tasks?.filter(task => task.status === "running");
+      return { id: truncate(meta.sessionId, 1024), parentSessionId: meta.parentSessionId && truncate(meta.parentSessionId, 1024), kind: meta.kind, status: meta.status,
+        depth: depth.get(meta.sessionId), subagentOf: meta.subagentOf,
+        runningTasks: running?.length ? running.map(task => ({ label: truncate(task.label, 120), childSessionId: task.childSessionId })) : undefined, ...preview };
+    });
+    const result = { root, direction, count: sessions.length, total: matched.length, truncated: matched.length > sessions.length, sessions };
+    return boundedText(result);
+  }
+
+  /** Without `since`, returns the newest events (or those before `before`); with it, pages forward. */
+  async getSession(requestedId: string, options: { since?: number; before?: number; limit?: number; maxFieldChars?: number; includeDetails?: boolean } = {}): Promise<string> {
+    const { since, before, includeDetails } = options;
+    if (since !== undefined && before !== undefined) throw new Error("Use either since or before");
+    const id = await this.hub.resolveSessionId(requestedId);
+    const meta = await this.hub.session(id);
+    const forward = since !== undefined;
+    const limit = String(Math.max(1, Math.min(options.limit ?? 30, 100)));
+    const params = new URLSearchParams(forward ? { since: String(since), limit } : before !== undefined ? { before: String(before), limit } : { tail: "1", limit });
+    const page = await this.hub.events(id, params);
+    const fieldLimit = options.maxFieldChars === undefined ? undefined : Math.min(options.maxFieldChars, MAX_REQUESTED_FIELD);
+    const events: Record<string, unknown>[] = [];
+    const result: Record<string, unknown> = {
+      session: { ...sessionSummary(meta, includeDetails ? "all" : "running"), context: includeDetails ? meta.context : undefined, details: includeDetails ? meta.details : undefined },
+      limits: includeDetails ? (await this.hub.limits()).filter(value => value.machine === meta.machine && value.kind === meta.kind) : undefined,
+      events,
+      note: forward || before !== undefined
+        ? "Long fields are marked [truncated]; raise maxFieldChars to read them."
+        : "Long fields are marked [truncated]; raise maxFieldChars to read them. To continue or review this session, get_resume_context gives a compact handoff with the latest user request and assistant reply.",
+    };
+    // A backward page fills from the newest event, so the budget drops the oldest ones.
+    for (const event of forward ? page.items : [...page.items].reverse()) {
+      let summary = eventSummary(event, fieldLimit);
+      if (JSON.stringify(result).length + JSON.stringify(summary).length > MAX_TEXT - 200) {
+        if (events.length) break;
+        summary = { seq: event.seq, type: event.type, note: "[truncated] Event summary exceeds the response budget" };
+      }
+      if (forward) events.push(summary);
+      else events.unshift(summary);
+    }
+    const more = page.hasMore || events.length < page.items.length;
+    result.nextCursor = events.at(-1)?.seq ?? since ?? 0;
+    if (forward) result.hasMore = more;
+    else {
+      result.hasOlder = more;
+      if (more) result.olderBefore = events[0]?.seq;
+    }
     return JSON.stringify(result);
   }
 
-  async tailOutput(id: string, lines: number): Promise<string> {
+  async getResumeContext(requestedId: string, limit = RESUME_DEFAULT_EVENTS): Promise<string> {
+    const id = await this.hub.resolveSessionId(requestedId);
+    const meta = await this.hub.session(id);
+    const page = await this.hub.events(id, new URLSearchParams({ tail: "1", limit: String(RESUME_SCAN_LIMIT) }));
+    const messages = page.items.filter(event => event.type === "message" && event.text.trim());
+    const lastUser = [...messages].reverse().find(event => event.type === "message" && event.role === "user" && !event.injected);
+    const lastAssistant = [...messages].reverse().find(event => event.type === "message" && event.role === "assistant");
+    const meaningful = page.items.filter(event => event.type !== "message_delta");
+    const recent = meaningful.slice(-Math.max(1, Math.min(limit, RESUME_MAX_EVENTS)));
+    const session = sessionSummary(meta, "count");
+    if (meta.pendingAsyncQuestion) session.pendingAsyncQuestion = {
+      turnActive: meta.pendingAsyncQuestion.turnActive,
+      questionCount: meta.pendingAsyncQuestion.questions.length,
+    };
+    // Direct children (dispatched sessions and subagents): a cue that the work was delegated, so a status check should not stop at this session.
+    const everySession = await this.hub.sessions(new URLSearchParams());
+    const childIds = new Set<string>(meta.tasks?.flatMap(task => task.childSessionId ? [task.childSessionId] : []) ?? []);
+    for (const other of everySession) if (other.parentSessionId === id) childIds.add(other.sessionId);
+    childIds.delete(id);
+    const known = new Map(everySession.map(other => [other.sessionId, other]));
+    const childMetas = [...childIds].map(childId => ({ childId, found: known.get(childId) }));
+    const childSessions = childMetas.slice(0, 10).map(({ childId, found }) => `${found ? `${found.kind}:${found.nativeId}` : childId} ${found?.status ?? "unknown"}`);
+    // Reserve room for recent events even when message escaping expands the handoff.
+    const result: Record<string, unknown> = JSON.parse(boundedText({
+      session,
+      lastUserMessage: resumeMessage(lastUser),
+      lastAssistantMessage: resumeMessage(lastAssistant),
+      ...(childSessions.length ? {
+        childSessions: childMetas.length > childSessions.length ? [...childSessions, `+${childMetas.length - childSessions.length} more`] : childSessions,
+        childNote: "This session delegated work. Call get_session_tree with this id (maxDepth 99 for the whole tree) to see each child's latest reply before judging whether the task is finished.",
+      } : {}),
+      recentEvents: [],
+      nextCursor: page.nextCursor,
+      olderEventsOmitted: page.hasMore || recent.length < meaningful.length,
+      note: "Compact continuation context from the latest 500 durable events. Messages may be absent from this window. Use get_session for specific details missing from this context. Use dispatch with this session id to send the next prompt.",
+    }, MAX_TEXT / 2));
+    const events = result.recentEvents as Record<string, unknown>[];
+    for (const event of [...recent].reverse()) {
+      const summary = resumeEventSummary(event);
+      if (JSON.stringify(result).length + JSON.stringify(summary).length > MAX_TEXT - 200) {
+        result.olderEventsOmitted = true;
+        break;
+      }
+      events.unshift(summary);
+    }
+    return JSON.stringify(result);
+  }
+
+  async tailOutput(requestedId: string, lines: number): Promise<string> {
+    const id = await this.hub.resolveSessionId(requestedId);
     const requestedLines = Math.max(1, Math.min(200, lines));
     const page = await this.hub.events(id, new URLSearchParams({ tail: "1", limit: "500" }));
     let text = "";
@@ -181,7 +493,8 @@ export class HubTools {
     return JSON.stringify(result);
   }
 
-  async waitFor(id: string, status: SessionStatus, timeoutSec = 30, signal?: AbortSignal): Promise<string> {
+  async waitFor(requestedId: string, status: SessionStatus, timeoutSec = 30, signal?: AbortSignal): Promise<string> {
+    const id = await this.hub.resolveSessionId(requestedId);
     const deadline = Date.now() + Math.min(50, Math.max(0, timeoutSec)) * 1000;
     while (true) {
       const meta = await this.hub.session(id, false, signal);

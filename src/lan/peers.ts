@@ -1,9 +1,11 @@
 import type { PeerConfig } from "../config.ts";
-import { defaultMachineColor, machineDeviceTypes, machineOperatingSystems, type AccountLimits, type HubEvent, type Job, type MachineDevice, type MachineMeta, type MachineOs, type Page, type SessionMeta } from "../model/index.ts";
+import { defaultMachineColor, isMachineColor, isMachineIcon, machineDeviceTypes, machineOperatingSystems, type AccountLimits, type HubEvent, type Job, type MachineDevice, type MachineMeta, type MachineOs, type Page, type SessionMeta } from "../model/index.ts";
 import type { PeerErrorCategory, PeerTestResult } from "../model/system.ts";
 import { encodeStreamCursor, readSseFrames, type StreamCursor } from "../http/sse.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { hubLogger, redact, redactUrl } from "../core/observability.ts";
+import type { Upload } from "../core/composer.ts";
+import { exportContentHeader, type ExportContent } from "../core/session-export.ts";
 
 interface PeerState {
   config: PeerConfig;
@@ -17,8 +19,11 @@ interface PeerState {
   error?: string;
   hostname?: string;
   label?: string;
+  color?: MachineMeta["color"];
+  icon?: MachineMeta["icon"];
   os?: MachineOs;
   device?: MachineDevice;
+  controlAllowed?: boolean;
   lastSuccessAt?: string;
   errorCategory?: Exclude<PeerErrorCategory, "ok">;
   /** Aborted when the peer is removed, disabled or gets a new URL or token; stream followers then reconnect or stop. */
@@ -77,9 +82,11 @@ export class PeerManager {
   private jobListeners = new Set<(job: Job) => void>();
   /** Notified when the peer set or a peer's connection settings change, so stream followers can be started or restarted. */
   private changeListeners = new Set<() => void>();
+  private readUpload?: (path: string) => Promise<(Upload & { bytes: Buffer }) | undefined>;
 
-  constructor(peers: PeerConfig[]) {
+  constructor(peers: PeerConfig[], readUpload?: (path: string) => Promise<(Upload & { bytes: Buffer }) | undefined>) {
     this.states = peers.map(config => PeerManager.state(config));
+    this.readUpload = readUpload;
   }
 
   private static state(config: PeerConfig): PeerState {
@@ -120,7 +127,7 @@ export class PeerManager {
   }
 
   private machine(state: PeerState): MachineMeta {
-    const base = { name: state.config.name, label: state.config.label || state.label, color: state.config.color ?? defaultMachineColor(state.config.name), icon: state.config.icon ?? state.device ?? "server", hostname: state.hostname, os: state.os, device: state.device, url: redactUrl(state.config.url), lastSuccessAt: state.lastSuccessAt };
+    const base = { name: state.config.name, label: state.config.label || state.label, color: state.config.color ?? state.color ?? defaultMachineColor(state.config.name), icon: state.config.icon ?? state.icon ?? state.device ?? "server", hostname: state.hostname, os: state.os, device: state.device, controlAllowed: state.controlAllowed, url: redactUrl(state.config.url), lastSuccessAt: state.lastSuccessAt };
     if (state.config.enabled === false) return { ...base, online: false, failures: 0, disabled: true };
     return { ...base, online: state.online, failures: state.failures, error: state.error, errorCategory: state.errorCategory };
   }
@@ -150,10 +157,22 @@ export class PeerManager {
       ...meta,
       machine: state.config.name,
       sessionId,
+      // A remote hostname change keeps the same public identity under the configured peer alias.
+      previousSessionId: undefined,
       parentSessionId: mapId(meta.parentSessionId),
       subagentOf: mapId(meta.subagentOf),
+      rewoundFrom: mapId(meta.rewoundFrom),
       tasks: meta.tasks?.map(task => ({ ...task, childSessionId: mapId(task.childSessionId) })),
     };
+  }
+
+  private exposeEvent(state: PeerState, event: HubEvent): HubEvent {
+    const sessionId = this.publicSessionId(state, event.sessionId) ?? event.sessionId;
+    const prefix = `/api/sessions/${encodeURIComponent(event.sessionId)}/images/`;
+    return { ...event, sessionId, ...(event.type === "message" && event.images ? { images: event.images.map(image => ({ ...image,
+      src: image.src.startsWith(prefix) && /^\d+$/.test(image.src.slice(prefix.length))
+        ? `/api/sessions/${encodeURIComponent(sessionId)}/images/${image.src.slice(prefix.length)}` : image.src,
+    })) } : {}) };
   }
 
   private publicJobId(state: PeerState, id: string): string {
@@ -166,6 +185,7 @@ export class PeerManager {
       id: this.publicJobId(state, job.id),
       sessionId: this.publicSessionId(state, job.sessionId) ?? job.sessionId,
       parentSessionId: this.publicSessionId(state, job.parentSessionId) ?? job.parentSessionId,
+      mergedInto: job.mergedInto ? this.publicJobId(state, job.mergedInto) : undefined,
     };
     const previous = state.jobs.get(job.id);
     if (previous && JSON.stringify(previous) === JSON.stringify(mapped)) return previous;
@@ -206,7 +226,7 @@ export class PeerManager {
       const data = await response.json() as T;
       this.online(state);
       if (path.startsWith("/api/health")) {
-        const health = data as { machine?: unknown; hostname?: unknown; machineLabel?: unknown; os?: unknown; device?: unknown; limits?: AccountLimits[] };
+        const health = data as { machine?: unknown; hostname?: unknown; machineLabel?: unknown; machineColor?: unknown; machineIcon?: unknown; os?: unknown; device?: unknown; controlAllowed?: unknown; limits?: AccountLimits[] };
         const remoteMachine = typeof health.machine === "string" && health.machine.trim() && !health.machine.includes(":") ? health.machine : undefined;
         if (remoteMachine && state.remoteMachine !== remoteMachine) {
           state.remoteMachine = remoteMachine;
@@ -214,13 +234,17 @@ export class PeerManager {
           state.jobs.clear();
         }
         if (Array.isArray(health.limits)) state.limits = health.limits.filter(value => value.machine === state.remoteMachine).map(value => ({ ...value, machine: state.config.name }));
-        const previous = `${state.hostname}/${state.label}/${state.os}/${state.device}`;
+        const presentation = () => JSON.stringify([state.hostname, state.label, state.color, state.icon, state.os, state.device, state.controlAllowed]);
+        const previous = presentation();
         if (typeof health.hostname === "string" && health.hostname.length <= 255 && !/[\r\n\0]/.test(health.hostname)) state.hostname = health.hostname;
         state.label = typeof health.machineLabel === "string" && health.machineLabel.trim() && health.machineLabel.length <= 100 && !/[\r\n\0]/.test(health.machineLabel)
           ? health.machineLabel : undefined;
+        state.color = isMachineColor(health.machineColor) ? health.machineColor : undefined;
+        state.icon = isMachineIcon(health.machineIcon) ? health.machineIcon : undefined;
         state.os = machineOperatingSystems.find(value => value === health.os);
         state.device = machineDeviceTypes.find(value => value === health.device);
-        if (previous !== `///`) this.notifyMachine(state);
+        state.controlAllowed = typeof health.controlAllowed === "boolean" ? health.controlAllowed : undefined;
+        if (previous !== presentation()) this.notifyMachine(state);
       }
       return data;
     } catch (error) {
@@ -283,6 +307,9 @@ export class PeerManager {
       state.errorCategory = undefined;
       // A peer reached under another address may be another machine: its cached limits no longer apply.
       state.remoteMachine = undefined;
+      state.controlAllowed = undefined;
+      state.color = undefined;
+      state.icon = undefined;
       state.sessions = [];
       state.jobs.clear();
       state.limits = [];
@@ -363,11 +390,12 @@ export class PeerManager {
 
   ownsJob(id: string): boolean { return this.jobTarget(id) !== undefined; }
 
-  private async peerForSession(id: string): Promise<PeerState> {
+  private async peerForSession(id: string, signal?: AbortSignal): Promise<PeerState> {
+    signal?.throwIfAborted();
     const state = this.stateForSession(id);
     if (!state) throw new PeerUnavailable("No peer owns this session", 404);
     if (state.config.enabled === false) throw new PeerUnavailable(`Peer ${state.config.name} is disabled`, 503);
-    if (!state.remoteMachine) await this.requestJson(state, "/api/health?local=1");
+    if (!state.remoteMachine) await this.requestJson(state, "/api/health?local=1", signal);
     if (!state.remoteMachine) throw new PeerUnavailable(`Peer ${state.config.name} identity is unavailable`, 502);
     return state;
   }
@@ -378,15 +406,15 @@ export class PeerManager {
     return `${state.remoteMachine}:${id.slice(prefix.length)}`;
   }
 
-  private async peerResponse(state: PeerState, path: string, method: string, body?: unknown): Promise<{ status: number; body?: unknown }> {
+  private async peerResponse(state: PeerState, path: string, method: string, body?: unknown, contentType?: string): Promise<{ status: number; body?: unknown }> {
     if (state.config.enabled === false) throw new PeerUnavailable(`Peer ${state.config.name} is disabled`, 503);
     if (Date.now() < state.nextTry) throw new PeerUnavailable(`Peer ${state.config.name} is offline`);
     try {
       const response = await fetch(new URL(path, state.config.url), {
         method,
-        headers: { Authorization: `Bearer ${state.config.token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(peerRequestTimeoutMs),
+        headers: { Authorization: `Bearer ${state.config.token}`, ...(body === undefined ? {} : { "content-type": contentType ?? "application/json" }) },
+        ...(body === undefined ? {} : { body: contentType === undefined ? JSON.stringify(body) : new Uint8Array(body as Buffer) }),
+        signal: AbortSignal.timeout(contentType === undefined ? peerRequestTimeoutMs : 60_000),
         redirect: "error",
       });
       const text = response.status === 204 ? "" : await response.text();
@@ -396,13 +424,119 @@ export class PeerManager {
         catch { result = { error: text }; }
       }
       this.online(state);
-      if (response.status === 403) return { status: 403, body: { error: "Peer rejected remote control. Enable control.lan on the peer." } };
+      if (response.status === 403 && !path.startsWith("/api/system/")) {
+        return { status: 403, body: { code: "peer_control_denied", error: "Peer rejected remote control. Check the peer token. Older hubs also require control.lan." } };
+      }
       return { status: response.status, body: result };
     } catch (error) {
       if (error instanceof PeerUnavailable) throw error;
       this.failed(state, error);
       throw new PeerUnavailable(`Peer ${state.config.name} unavailable`, 502, { cause: error });
     }
+  }
+
+  private async transferUploads(state: PeerState, body: unknown): Promise<unknown> {
+    if (!this.readUpload || !body || typeof body !== "object" || !("items" in body) || !Array.isArray(body.items)) return body;
+    const items = [];
+    const paths = new Map<string, string>();
+    for (const item of body.items) {
+      if (!item || !["image", "file"].includes(item.type) || typeof item.path !== "string") { items.push(item); continue; }
+      let path = paths.get(item.path);
+      if (!path) {
+        // Only registered uploads are copied. Other paths retain their meaning on the peer.
+        const upload = await this.readUpload(item.path);
+        if (!upload) { items.push(item); continue; }
+        const result = await this.peerResponse(state, `/api/uploads?name=${encodeURIComponent(upload.name)}`, "POST", upload.bytes, upload.mime);
+        if ([404, 405, 501].includes(result.status)) throw new PeerUnavailable("Peer does not support attachment uploads. Upgrade the peer hub before sending attachments.");
+        if (result.status < 200 || result.status >= 300) {
+          const error = result.body as { error?: string } | undefined;
+          throw new PeerUnavailable(error?.error ?? `Peer upload failed (HTTP ${result.status})`, result.status);
+        }
+        const received = result.body as Partial<Upload> | undefined;
+        if (!received || typeof received.path !== "string" || !received.path || received.size !== upload.size) throw new PeerUnavailable("Peer returned an incompatible upload response. Upgrade the peer hub before sending attachments.");
+        path = received.path;
+        paths.set(item.path, path);
+      }
+      items.push({ ...item, path });
+    }
+    return { ...body, items };
+  }
+
+  async sessionImage(id: string, index: number, method: "GET" | "HEAD"): Promise<Response> {
+    const state = await this.peerForSession(id);
+    const remoteId = this.remoteSessionId(state, id);
+    if (Date.now() < state.nextTry) throw new PeerUnavailable(`Peer ${state.config.name} is offline`);
+    let response;
+    try {
+      response = await fetch(new URL(`/api/sessions/${encodeURIComponent(remoteId)}/images/${index}`, state.config.url), {
+        method, headers: { Authorization: `Bearer ${state.config.token}` },
+        signal: AbortSignal.timeout(peerRequestTimeoutMs), redirect: "error",
+      });
+    } catch (error) {
+      this.failed(state, error);
+      throw new PeerUnavailable(`Peer ${state.config.name} unavailable`, 502, { cause: error });
+    }
+    this.online(state);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new PeerUnavailable(response.status === 403
+        ? "Peer rejected image access. Check the peer token. Older hubs may require control.lan or an upgrade."
+        : `Peer image request failed (HTTP ${response.status})`, response.status);
+    }
+    return response;
+  }
+
+  async sessionFileImage(id: string, params: URLSearchParams, method: "GET" | "HEAD"): Promise<Response> {
+    const state = await this.peerForSession(id);
+    const remoteId = this.remoteSessionId(state, id);
+    if (Date.now() < state.nextTry) throw new PeerUnavailable(`Peer ${state.config.name} is offline`);
+    const query = new URLSearchParams(params);
+    query.set("sessionId", remoteId);
+    query.delete("machine");
+    const jobId = query.get("jobId");
+    if (jobId) {
+      const target = this.jobTarget(jobId);
+      if (!target || target.state !== state) throw new PeerUnavailable("Job does not belong to this peer", 404);
+      query.set("jobId", target.remoteId);
+    }
+    let response: Response;
+    try {
+      response = await fetch(new URL(`/api/files/image?${query}`, state.config.url), {
+        method, headers: { Authorization: `Bearer ${state.config.token}` },
+        signal: AbortSignal.timeout(peerRequestTimeoutMs), redirect: "error",
+      });
+    } catch (error) {
+      this.failed(state, error);
+      throw new PeerUnavailable(`Peer ${state.config.name} unavailable`, 502, { cause: error });
+    }
+    this.online(state);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new PeerUnavailable(response.status === 403
+        ? "Peer rejected image access. Check the peer token."
+        : `Peer image request failed (HTTP ${response.status})`, response.status);
+    }
+    return response;
+  }
+
+  async forwardSettings(name: string, path: "/api/system/settings" | "/api/system/peers/test", method: string, body?: unknown) {
+    const state = this.states.find(state => state.config.name === name);
+    if (!state) throw new PeerUnavailable("Peer not found", 404);
+    const result = await this.peerResponse(state, path, method, body);
+    if (path === "/api/system/settings" && method === "PUT" && result.status === 200) {
+      void this.requestJson(state, "/api/health?local=1").catch(() => {});
+    }
+    return result;
+  }
+
+  async forwardNewConversation(name: string, path: string, method: string, body?: unknown) {
+    const state = this.states.find(state => state.config.name === name);
+    if (!state) throw new PeerUnavailable("Peer not found", 404);
+    if (path !== "/api/jobs") return this.peerResponse(state, path, method, body);
+    if (state.config.enabled === false) throw new PeerUnavailable(`Peer ${name} is disabled`, 503);
+    if (!state.remoteMachine) await this.requestJson(state, "/api/health?local=1");
+    if (!state.remoteMachine) throw new PeerUnavailable(`Peer ${name} identity is unavailable`, 502);
+    return this.exposeJobResponse(state, await this.peerResponse(state, path, method, await this.transferUploads(state, body)));
   }
 
   async forwardSession(id: string, path: string, method: string, body?: unknown): Promise<{ status: number; body?: unknown }> {
@@ -422,6 +556,9 @@ export class PeerManager {
           ? { parentSessionId: this.remoteSessionId(state, source.parentSessionId) } : {}),
       };
     }
+    if (method === "POST" && (targetUrl.pathname === "/api/jobs" || /^\/api\/sessions\/[^/]+\/steer$/.test(targetUrl.pathname))) {
+      targetBody = await this.transferUploads(state, targetBody);
+    }
     const result = await this.peerResponse(state, `${targetUrl.pathname}${targetUrl.search}`, method, targetBody);
     if (result.body && typeof result.body === "object" && !Array.isArray(result.body)) {
       const value = result.body as Record<string, unknown>;
@@ -434,14 +571,18 @@ export class PeerManager {
     return result;
   }
 
-  async forwardJob(id: string, suffix: "" | "/cancel" | "/unqueue", method: string, body?: unknown): Promise<{ status: number; body?: unknown }> {
+  async forwardJob(id: string, suffix: "" | "/cancel" | "/unqueue" | "/retry", method: string, body?: unknown): Promise<{ status: number; body?: unknown }> {
     const target = this.jobTarget(id);
     if (!target) throw new PeerUnavailable("No peer owns this job", 404);
-    const result = await this.peerResponse(target.state, `/api/jobs/${encodeURIComponent(target.remoteId)}${suffix}`, method, body);
+    const targetBody = method === "PATCH" ? await this.transferUploads(target.state, body) : body;
+    return this.exposeJobResponse(target.state, await this.peerResponse(target.state, `/api/jobs/${encodeURIComponent(target.remoteId)}${suffix}`, method, targetBody));
+  }
+
+  private exposeJobResponse(state: PeerState, result: { status: number; body?: unknown }) {
     if (result.body && typeof result.body === "object" && !Array.isArray(result.body)) {
       const value = result.body as Record<string, unknown>;
       if (typeof value.id === "string" && typeof value.state === "string" && typeof value.createdAt === "string") {
-        return { ...result, body: this.exposeJob(target.state, value as unknown as Job) };
+        return { ...result, body: this.exposeJob(state, value as unknown as Job) };
       }
     }
     return result;
@@ -460,7 +601,51 @@ export class PeerManager {
     const state = await this.peerForSession(id);
     const remoteId = this.remoteSessionId(state, id);
     const page = await this.requestJson<Page<HubEvent>>(state, `/api/sessions/${encodeURIComponent(remoteId)}/events?since=${since}&limit=${limit}&tail=${tail ? "1" : "0"}&local=1${before === undefined ? "" : `&before=${before}`}`);
-    return { ...page, items: page.items.map(event => ({ ...event, sessionId: this.publicSessionId(state, event.sessionId) ?? event.sessionId })) };
+    return { ...page, items: page.items.map(event => this.exposeEvent(state, event)) };
+  }
+
+  async sessionExport(id: string, content: ExportContent, signal: AbortSignal): Promise<Response> {
+    const state = await this.peerForSession(id, signal);
+    const remoteId = this.remoteSessionId(state, id);
+    if (Date.now() < state.nextTry) throw new PeerUnavailable(`Peer ${state.config.name} is offline`);
+
+    const headersTimeout = new AbortController();
+    const timer = setTimeout(() => headersTimeout.abort(new DOMException("Peer export timed out", "TimeoutError")), peerRequestTimeoutMs);
+    const configSignal = state.control.signal;
+    try {
+      const url = new URL(`/api/sessions/${encodeURIComponent(remoteId)}/export?local=1`, state.config.url);
+      if (content !== "full") url.searchParams.set("content", content);
+      const response = await fetch(url, {
+        headers: { Authorization: `Bearer ${state.config.token}` },
+        signal: AbortSignal.any([signal, configSignal, headersTimeout.signal]), redirect: "error",
+      });
+      if (response.status === 404) {
+        await response.body?.cancel();
+        this.online(state);
+        throw new PeerUnavailable("Session export not found on peer", 404);
+      }
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        throw new PeerHttpError(response.status);
+      }
+      if (!response.body || !/^text\/markdown\s*(?:;|$)/i.test(response.headers.get("content-type") ?? "")) {
+        await response.body?.cancel();
+        throw new Error("Peer returned an invalid session export response");
+      }
+      this.online(state);
+      if (content !== "full" && response.headers.get(exportContentHeader) !== content) {
+        await response.body.cancel();
+        throw new PeerUnavailable(`Peer ${state.config.name} does not support ${content === "messages" ? "conversation-only" : content} export`);
+      }
+      return response;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof PeerUnavailable) throw error;
+      if (!configSignal.aborted) this.failed(state, error);
+      throw new PeerUnavailable(`Peer ${state.config.name} unavailable`, 502, { cause: error });
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async stream(session: string | undefined, cursor: StreamCursor, onEvent: (event: HubEvent) => void, signal: AbortSignal, metadata = false, replay = true): Promise<void> {
@@ -533,7 +718,7 @@ export class PeerManager {
           }
           const event = data as HubEvent;
           const sessionId = typeof event.sessionId === "string" ? this.publicSessionId(state, event.sessionId) : undefined;
-          if (sessionId && Number.isSafeInteger(event.seq)) onEvent({ ...event, sessionId });
+          if (sessionId && Number.isSafeInteger(event.seq)) onEvent(this.exposeEvent(state, event));
         }, activity);
         if (!signal.aborted) throw new Error("Peer stream closed");
       } catch {

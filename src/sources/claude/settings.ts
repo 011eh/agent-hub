@@ -9,20 +9,25 @@ export function permissionMode(value: unknown): PermissionMode | undefined {
   return ["default", "acceptEdits", "plan", "bypassPermissions"].includes(String(value)) ? value as PermissionMode : undefined;
 }
 
-/**
- * Claude Code's built-in default when no model is configured depends on the plan:
- * Opus for Max and Team Premium seats, Sonnet otherwise. Read from the cached account in .claude.json.
- */
-export async function claudeAccountDefaultModel(environment: NodeJS.ProcessEnv = process.env): Promise<string> {
-  const path = environment.CLAUDE_CONFIG_DIR ? join(environment.CLAUDE_CONFIG_DIR, ".claude.json") : join(homedir(), ".claude.json");
+/** Recognizes the command installed by install-claude-hooks (including legacy markers) and the documented manual registration of the deployed script. */
+export async function claudeHookInstalled(settingsPath: string): Promise<boolean | undefined> {
   try {
-    const account = record(record(JSON.parse(await readFile(path, "utf8"))).oauthAccount);
-    if (account.organizationType === "claude_max" || account.seatTier === "premium") return "opus";
-  } catch { /* No cached account: fall back to the general default. */ }
-  return "sonnet";
+    const settings = record(JSON.parse((await readFile(settingsPath, "utf8")).replace(/^\uFEFF/, "")));
+    return Object.values(record(settings.hooks)).some(entries => Array.isArray(entries) && entries.some(entry => {
+      const hooks = record(entry).hooks;
+      return Array.isArray(hooks) && hooks.some(value => {
+        const hook = record(value);
+        return hook.type === "command" && typeof hook.command === "string" && /(?:^|[\\/])claude-hook\.mjs"?\s+--(?:agenthub|wheelhouse|agent-hub)-claude-hook(?:\s|$)/.test(hook.command)
+          || hook.type === "command" && typeof hook.command === "string" && /[\\/]\.agenthub[\\/]bin[\\/]claude-hook\.mjs["']?(?:\s|$)/.test(hook.command);
+      });
+    }));
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? false : undefined;
+  }
 }
 
 export async function claudeDefaults(homeDir: string, settingsPath: string, cwd?: string, environment: NodeJS.ProcessEnv = process.env): Promise<ControlSettings> {
+  // Claude Code's /model command saves defaults in the user settings' model field.
   const paths = [settingsPath, join(homeDir, "settings.local.json")];
   if (cwd) {
     const directories = [resolve(cwd)];

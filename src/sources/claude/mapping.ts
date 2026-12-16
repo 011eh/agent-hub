@@ -1,8 +1,9 @@
-import type { HubEvent, TaskStatus } from "../../model/index.ts";
+import type { ContextCompaction, HubEvent, TaskStatus } from "../../model/index.ts";
 import { classifyUserMessage } from "./injected.ts";
 import { wholeInjection } from "../injected.ts";
 import { hasSessionContent } from "../../model/session.ts";
-import { attachments } from "../attachments.ts";
+import { attachments, toolAttachmentReferences } from "../attachments.ts";
+import { approvalQuestions, questionResponse, questionTool } from "../../model/questions.ts";
 
 export type EventBody = HubEvent extends infer E ? E extends HubEvent ? Omit<E, "sessionId" | "seq" | "ts"> : never : never;
 export type RecordValue = Record<string, unknown>;
@@ -21,6 +22,42 @@ export function textContent(value: unknown): string {
   if (typeof value === "string") return value;
   if (!Array.isArray(value)) return "";
   return value.map(block => string(object(block).text)).filter(Boolean).join("\n");
+}
+
+/** Only a synchronous prompt rejection is a visible command reply. Additional context stays private. */
+export function promptHookReply(record: RecordValue): { id: string; text: string; prompt?: string } | undefined {
+  if (record.type !== "system") return;
+  if (record.subtype === "informational") {
+    const outcome = object(record.prompt_submit_outcome ?? object(record.promptSubmitEnding).ending);
+    const text = string(outcome.reason).trim(), id = string(record.uuid);
+    const content = string(record.content);
+    const prefix = `UserPromptSubmit operation blocked by hook:\n${string(outcome.reason)}\n\nOriginal prompt: `;
+    const prompt = content.startsWith(prefix) ? content.slice(prefix.length) : undefined;
+    if (outcome.kind === "blocked_by_hook" && text && id) return { id, text, ...(prompt !== undefined ? { prompt } : {}) };
+    return;
+  }
+  if (record.subtype !== "hook_response" || record.hook_event !== "UserPromptSubmit") return;
+  const id = string(record.hook_id);
+  if (!id) return;
+  let output: RecordValue;
+  try { output = object(JSON.parse(string(record.stdout) || string(record.output))); } catch { return; }
+  const text = string(output.reason).trim();
+  if (output.decision === "block" && text) return { id, text };
+}
+
+export function exportToolOutput(value: unknown): string {
+  return [textContent(value), ...toolAttachmentReferences(value)].filter(Boolean).join("\n");
+}
+
+export function compactionMetadata(record: RecordValue): ContextCompaction {
+  const metadata = object(record.compactMetadata ?? record.compact_metadata);
+  const finite = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  const beforeTokens = finite(metadata.preTokens ?? metadata.pre_tokens);
+  const afterTokens = finite(metadata.postTokens ?? metadata.post_tokens);
+  const durationMs = finite(metadata.durationMs ?? metadata.duration_ms);
+  const trigger = metadata.trigger === "manual" || metadata.trigger === "auto" ? metadata.trigger : undefined;
+  return { ...(trigger ? { trigger } : {}), ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+    ...(afterTokens !== undefined ? { afterTokens } : {}), ...(durationMs !== undefined ? { durationMs } : {}) };
 }
 
 export interface TaskNotification { taskId: string; toolUseId?: string; outputFile?: string; status: TaskStatus; summary: string }
@@ -68,9 +105,10 @@ export function interrupted(record: RecordValue): boolean {
   return record.type === "user" && /^\[Request interrupted by user(?: for tool use)?\]$/.test(textContent(object(record.message).content).trim());
 }
 
-export function apiError(record: RecordValue): string | undefined {
+export function apiError(record: RecordValue, full = false): string | undefined {
   if (record.type !== "assistant" || record.isApiErrorMessage !== true) return undefined;
-  return clipped(textContent(object(record.message).content).trim() || string(record.error) || "Claude API error", 8_000);
+  const text = textContent(object(record.message).content).trim() || string(record.error) || "Claude API error";
+  return full ? text : clipped(text, 8_000);
 }
 
 export function hasConversationContent(record: RecordValue): boolean {
@@ -83,6 +121,19 @@ export function hasConversationContent(record: RecordValue): boolean {
 }
 export function storedEvent(event: HubEvent, launchTools?: Readonly<Record<string, "shell" | "subagent">>): HubEvent {
   const raw = object(event.raw);
+  if (event.type === "tool_call" && questionTool(event.name)) return { ...event, questions: event.questions ?? approvalQuestions(event.input) ?? approvalQuestions(raw.tool_input) };
+  const result = raw.toolUseResult ?? raw.tool_response;
+  if (event.type === "tool_call_update" && !event.questionResponse && Object.hasOwn(object(result), "questions")) {
+    event = { ...event, questionResponse: questionResponse(result) };
+  }
+  if (event.type === "other" && event.label === "Context compaction") {
+    return { sessionId: event.sessionId, seq: event.seq, ts: event.ts, type: "tool_call_update",
+      callId: `compaction:${string(raw.uuid) || `legacy:${event.seq}`}`, status: "completed", compaction: compactionMetadata(raw) };
+  }
+  if (event.type === "message" && raw.isCompactSummary === true && string(raw.parentUuid)) {
+    return { sessionId: event.sessionId, seq: event.seq, ts: event.ts, type: "tool_call_update",
+      callId: `compaction:${string(raw.parentUuid)}`, status: "completed", compaction: { summary: clipped(event.text) } };
+  }
   const error = apiError(raw);
   if (error && (event.type === "message" || event.type === "status_changed")) return { sessionId: event.sessionId, seq: event.seq, ts: event.ts, type: "status_changed", status: "error", marker: "error", error };
   if (event.type === "tool_call_update" && event.output !== undefined && (event.background || event.taskId) && !launchTools?.[event.callId]) {
@@ -108,16 +159,33 @@ export function taskNotificationOnly(record: RecordValue, events: ReturnType<typ
   return record.type === "user" && events.every(item => item.key.startsWith("notify:")) && taskNotifications(textContent(object(record.message).content)).length > 0;
 }
 
-export function transcriptEvents(record: RecordValue, launches?: ReadonlyMap<string, TaskLaunch>): { key: string; body: EventBody }[] {
+export function startsTurn(record: RecordValue, events: ReturnType<typeof transcriptEvents>): boolean {
+  return record.type === "user" && record.isSidechain !== true &&
+    (taskNotificationOnly(record, events) || record.isMeta !== true && record.isCompactSummary !== true &&
+      events.some(({ body }) => body.type === "message" && body.role === "user" && !body.injected && hasSessionContent(body)));
+}
+
+export function transcriptEvents(record: RecordValue, launches?: ReadonlyMap<string, TaskLaunch>, full = false): { key: string; body: EventBody }[] {
   const type = string(record.type);
+  const hook = record.subtype === "informational" ? promptHookReply(record) : undefined;
+  if (hook) return [{ key: `hook:${hook.id}`, body: { type: "message", role: "system", text: full ? hook.text : clipped(hook.text), itemId: `hook:${hook.id}` } }];
   if (type === "system" && record.subtype === "oversized_record") {
     return [{ key: "oversized", body: { type: "other", label: "Claude transcript record exceeds 8 MiB; content omitted" } }];
   }
   if (apiError(record) || interrupted(record)) return [];
   if (type === "system" && ["compact_boundary", "microcompact_boundary"].includes(string(record.subtype))) {
-    return [{ key: "compact", body: { type: "other", label: "Context compaction" } }];
+    const callId = `compaction:${string(record.uuid) || string(record.timestamp) || "boundary"}`;
+    const compaction = compactionMetadata(record);
+    return [{ key: "compact", body: { type: "tool_call", callId, name: "context_compaction", compaction } },
+      { key: "compact:completed", body: { type: "tool_call_update", callId, status: "completed", compaction } }];
   }
   if (type !== "user" && type !== "assistant") return [];
+  if (record.isCompactSummary === true && string(record.parentUuid)) {
+    const text = textContent(object(record.message).content).trim();
+    const summary = full ? text : clipped(text);
+    return summary ? [{ key: "compact:summary", body: { type: "tool_call_update", callId: `compaction:${string(record.parentUuid)}`,
+      status: "completed", compaction: { summary } } }] : [];
+  }
   const message = object(record.message);
   const content = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
   if (!Array.isArray(content)) return [];
@@ -139,17 +207,20 @@ export function transcriptEvents(record: RecordValue, launches?: ReadonlyMap<str
     }
     if (blockType === "tool_use" && string(block.id)) {
       const name = string(block.name) || "Tool";
-      return [{ key: `tool:${string(block.id)}`, body: { type: "tool_call", callId: string(block.id), name, title: toolTitle(name, block.input), input: boundedRaw(block.input ?? {}) } }];
+      const input = block.input ?? {};
+      return [{ key: `tool:${string(block.id)}`, body: { type: "tool_call", callId: string(block.id), name, title: toolTitle(name, input), input: full ? input : boundedRaw(input), ...(questionTool(name) ? { questions: approvalQuestions(input) } : {}) } }];
     }
     if (blockType === "tool_result" && string(block.tool_use_id)) {
       const launch = launches?.get(string(block.tool_use_id)) ?? taskLaunch(record, block.content);
       const status = block.is_error === true ? "failed" : launch.background ? "running" : "completed";
-      return [{ key: `result:${string(block.tool_use_id)}:${status}`, body: { type: "tool_call_update", callId: string(block.tool_use_id), status, ...(launch.taskId ? { taskId: launch.taskId } : {}), ...(launch.background ? { background: true } : {}), output: clipped(textContent(block.content)) } }];
+      const result = object(record.toolUseResult);
+      const output = full ? exportToolOutput(block.content) : clipped(textContent(block.content));
+      return [{ key: `result:${string(block.tool_use_id)}:${status}`, body: { type: "tool_call_update", callId: string(block.tool_use_id), status, ...(launch.taskId ? { taskId: launch.taskId } : {}), ...(launch.background ? { background: true } : {}), output, ...(Object.hasOwn(result, "questions") ? { questionResponse: questionResponse(result) } : {}) } }];
     }
     return [];
   });
   if (type === "user") {
-    const media = attachments(content);
+    const media = attachments(content, full);
     if (media.images || media.files) {
       const first = events.find(event => event.body.type === "message" && !event.body.injected);
       if (first) Object.assign(first.body, media);

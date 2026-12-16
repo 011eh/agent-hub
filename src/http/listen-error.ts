@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { get } from "node:http";
+import { createConnection } from "node:net";
 import type { SourceHealth } from "../core/runtime.ts";
 
 interface HubHealth {
@@ -10,6 +11,20 @@ interface HubHealth {
 }
 
 interface PortOwner { pid: number; name?: string; address: string }
+
+/**
+ * A second hub on the same data directory must stop before it opens the store: starting the job runner
+ * marks every running job failed ("hub restarted") in the shared database, whether or not it can bind later.
+ */
+export function listenerInUse(host: string, port: number, timeoutMs = 500): Promise<boolean> {
+  return new Promise(resolve => {
+    const socket = createConnection({ host, port });
+    const finish = (inUse: boolean) => { clearTimeout(timer); socket.destroy(); resolve(inUse); };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+  });
+}
 
 export class ListenerError extends Error {
   readonly host: string;
@@ -106,7 +121,8 @@ export async function describeListenerError(error: ListenerError, token?: string
     const health = await probeHub(url, token);
     if (health) {
       const pid = health.pid ?? (await portOwner(error.host, error.port))?.pid ?? "unknown";
-      const running = `AgentHub is already running at ${url} (machine ${health.machine}, pid ${pid})`;
+      const dashboard = error.lan ? url : `http://localhost:${error.port}`;
+      const running = `AgentHub is already running at ${dashboard} (machine ${health.machine}, pid ${pid})`;
       return error.lan
         ? { exitCode: 1, message: `Cannot bind ${listener} at ${endpoint}. ${running}. ${change}` }
         : { exitCode: 0, message: running };

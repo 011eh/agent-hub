@@ -5,6 +5,7 @@ import { hostname } from "node:os";
 import type { JobRunner } from "./jobs.ts";
 import type { DeviceInfo } from "./device.ts";
 import { publicSession } from "../model/tasks.ts";
+import type { ExportContent } from "./session-export.ts";
 
 // HTTP and MCP use the same local/peer lookup and paging rules.
 export class HubAggregator {
@@ -36,6 +37,10 @@ export class HubAggregator {
 
   async sessions(params = new URLSearchParams(), localOnly = false): Promise<SessionMeta[]> {
     if (!localOnly) await this.peers.refresh();
+    return this.sessionSnapshot(params, localOnly);
+  }
+
+  sessionSnapshot(params: URLSearchParams, localOnly: boolean): SessionMeta[] {
     const all = new Map([...this.store.sessions.values(), ...(localOnly ? [] : this.peers.sessions())].map(meta => [meta.sessionId, meta]));
     return [...all.values()].filter(meta =>
       (!params.get("kind") || meta.kind === params.get("kind")) &&
@@ -44,7 +49,7 @@ export class HubAggregator {
   }
 
   localMachine(): MachineMeta {
-    return { name: this.machine, label: this.machineLabel, color: this.machineColor ?? defaultMachineColor(this.machine, true), icon: this.machineIcon ?? this.device?.device ?? "desktop", hostname: this.host, os: this.device?.os, device: this.device?.device, online: true, local: true, lastSuccessAt: new Date().toISOString() };
+    return { name: this.machine, label: this.machineLabel, color: this.machineColor ?? defaultMachineColor(this.machine, true), icon: this.machineIcon ?? this.device?.device ?? "desktop", hostname: this.host, os: this.device?.os, device: this.device?.device, online: true, local: true, controlAllowed: true, lastSuccessAt: new Date().toISOString() };
   }
 
   setDevice(device: DeviceInfo): void { this.device = device; }
@@ -52,6 +57,33 @@ export class HubAggregator {
 
   setMachineLabel(label: string | undefined): void { this.machineLabel = label; }
   setMachineAppearance(color: MachineColor | undefined, icon: MachineIcon | undefined): void { this.machineColor = color; this.machineIcon = icon; }
+
+  // Accepts a full session id, `<kind>:<nativeId>` or a bare native id and returns the full id.
+  // An unknown id is returned unchanged so callers keep their own not-found handling.
+  /**
+   * Finds the local session whose own agent-hub `dispatch` tool call sent this prompt, so MCP dispatches
+   * nest under their caller. The call is seen through the caller's event stream and may trail the request.
+   * Ambiguous matches, and follow-ups to sessions that already have a parent, yield nothing.
+   */
+  async dispatchParent(prompt: string, target?: string): Promise<string | undefined> {
+    if (target && this.store.sessions.get(target)?.parentSessionId) return;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const found = this.store.mcpUsage.findDispatchers(prompt).filter(id => id !== target && this.store.sessions.has(id));
+      if (found.length === 1) return found[0];
+      if (found.length > 1) return;
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+  }
+
+  async resolveSessionId(id: string): Promise<string> {
+    if (this.store.sessions.has(id) || this.peers.owns(id)) return id;
+    const suffix = `:${id}`;
+    const matches = (await this.sessions()).filter(meta => meta.nativeId === id || meta.sessionId.endsWith(suffix));
+    if (matches.length <= 1) return matches[0]?.sessionId ?? id;
+    const local = matches.filter(meta => meta.machine === this.machine);
+    if (local.length === 1) return local[0]!.sessionId;
+    throw new PeerUnavailable(`Ambiguous session id; use one of: ${matches.map(meta => meta.sessionId).join(", ")}`, 400);
+  }
 
   assertLocalControl(id: string): void {
     if (!this.store.sessions.has(id) && this.peers.owns(id)) throw new PeerUnavailable("Peer session control is not implemented", 501);
@@ -67,7 +99,7 @@ export class HubAggregator {
     return this.peers.forwardSession(id, path, method, body);
   }
 
-  forwardJob(id: string, suffix: "" | "/cancel" | "/unqueue", method: string, body?: unknown): Promise<{ status: number; body?: unknown }> {
+  forwardJob(id: string, suffix: "" | "/cancel" | "/unqueue" | "/retry", method: string, body?: unknown): Promise<{ status: number; body?: unknown }> {
     return this.peers.forwardJob(id, suffix, method, body);
   }
 
@@ -85,6 +117,29 @@ export class HubAggregator {
   async session(id: string, localOnly = false, signal?: AbortSignal): Promise<SessionMeta> {
     signal?.throwIfAborted();
     return publicSession(this.isLocal(id, localOnly) ? this.store.sessions.get(id)! : await this.peers.session(id, signal));
+  }
+
+  async sessionExport(id: string, localOnly: boolean, content: ExportContent, signal: AbortSignal): Promise<Response | { meta: SessionMeta; events: AsyncIterable<HubEvent> }> {
+    if (!this.isLocal(id, localOnly)) return this.peers.sessionExport(id, content, signal);
+    const meta = this.store.sessions.get(id)!;
+    return { meta, events: this.exportEvents(meta, signal) };
+  }
+
+  private async *exportEvents(meta: SessionMeta, signal: AbortSignal): AsyncGenerator<HubEvent> {
+    const source = this.store.source(meta.kind);
+    if (source?.exportEvents) {
+      for await (const event of source.exportEvents(meta.nativeId, signal)) yield this.store.publicEvent(event, false);
+      return;
+    }
+    let cursor = 0;
+    for (;;) {
+      signal.throwIfAborted();
+      const page = await this.store.readEvents(meta.sessionId, cursor, 100);
+      for (const event of page.items) yield this.store.publicEvent(event, false);
+      if (!page.hasMore) return;
+      if (page.nextCursor <= cursor) throw new Error("Session export cursor did not advance");
+      cursor = page.nextCursor;
+    }
   }
 
   async taskOutput(id: string, taskId: string, since = 0, limit = 65536) {

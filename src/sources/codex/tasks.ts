@@ -33,6 +33,11 @@ export function agentStatus(status: string): TaskStatus {
   return "running";
 }
 
+/** An update without a status reports an interaction, such as a subagent messaging its parent. It never creates a task. */
+export function appliesTo(tasks: readonly { id: string }[] | undefined, update: TaskUpdate): boolean {
+  return Boolean(update.status || tasks?.some(task => task.id === update.id || task.id === update.childSessionId));
+}
+
 export function itemTasks(item: TaskItem): TaskUpdate[] {
   const startedAt = item.startedAtMs ? new Date(item.startedAtMs).toISOString() : undefined;
   const endedAt = item.completedAtMs ? new Date(item.completedAtMs).toISOString() : undefined;

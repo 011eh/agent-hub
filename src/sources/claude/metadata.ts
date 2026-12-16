@@ -1,8 +1,8 @@
 import { open } from "node:fs/promises";
 import { basename, dirname, sep } from "node:path";
-import type { SessionMeta, SessionError } from "../../model/index.ts";
-import { apiError, clipped, hasConversationContent, interrupted, object, realPrompt, string, taskNotificationOnly, userPrompt, transcriptEvents } from "./mapping.ts";
-import { addContextText, claudeUsage, contextText, contextUsage, estimateContext } from "../context.ts";
+import type { SessionMeta, SessionError, TurnMarker } from "../../model/index.ts";
+import { apiError, clipped, hasConversationContent, interrupted, object, realPrompt, startsTurn, string, taskNotificationOnly, userPrompt, transcriptEvents } from "./mapping.ts";
+import { addContextText, claudeCache, claudeUsage, contextText, contextUsage, estimateContext } from "../context.ts";
 import { readBatch } from "./tail.ts";
 import { trackTasks, type TaskTracking } from "./tasks.ts";
 
@@ -38,6 +38,10 @@ export async function readMetadata(path: string, size: number, mtime: number) {
   meta.lastPromptAt = prompt.lastPromptAt;
   meta.empty = !prompt.hasContent;
   meta.lastError = prompt.error;
+  if (prompt.marker && prompt.errorStateAt) {
+    meta.lastTurnMarker = prompt.marker;
+    meta.lastTurnMarkerAt = new Date(prompt.errorStateAt).toISOString();
+  }
   let titleKind: "prompt" | "native" | undefined;
   let lastConversation: string | undefined;
   let lastConversationAt: number | undefined;
@@ -69,7 +73,7 @@ export async function readMetadata(path: string, size: number, mtime: number) {
     const events = transcriptEvents(record);
     if (taskNotificationOnly(record, events)) continue;
     const message = object(record.message);
-    if (type === "assistant") {
+    if (type === "assistant" && message.model !== "<synthetic>") {
       model = string(message.model) || model;
       const used = claudeUsage(message.usage);
       if (used !== undefined && meta.updatedAt) meta.context = { used, updatedAt: meta.updatedAt, source: "claude_transcript" };
@@ -106,12 +110,17 @@ export async function readMetadata(path: string, size: number, mtime: number) {
       if (uuid) seen.add(uuid);
       const at = string(record.timestamp) || new Date(mtime).toISOString();
       const events = trackTasks(meta as SessionMeta, { ...record, uuid: uuid || `line:${line.start}` }, at, tracking);
+      const turnAt = Date.parse(at);
+      if (startsTurn(record, events) && Number.isFinite(turnAt) && (!meta.lastTurnStartedAt || turnAt > Date.parse(meta.lastTurnStartedAt))) meta.lastTurnStartedAt = new Date(turnAt).toISOString();
       const boundary = record.type === "system" && ["compact_boundary", "microcompact_boundary"].includes(string(record.subtype)) || record.type === "summary" || record.isCompactSummary === true;
       if (boundary) { text = contextText(at); meta.context = undefined; compactedAt = at; }
       for (const item of events) addContextText(text, item.body, at);
       const message = object(record.message);
-      const used = record.type === "assistant" ? claudeUsage(message.usage) : undefined;
-      if (used !== undefined) meta.context = { used, usage: contextUsage(message.usage), updatedAt: at, source: "claude_transcript" };
+      const used = record.type === "assistant" && message.model !== "<synthetic>" ? claudeUsage(message.usage) : undefined;
+      if (used !== undefined) {
+        const cache = claudeCache(message.usage, at, meta.context?.cache, string(record.requestId) || string(message.id) || undefined);
+        meta.context = { used, usage: contextUsage(message.usage), ...(cache ? { cache } : {}), updatedAt: at, source: "claude_transcript" };
+      }
     }
     contextOffset = batch.offset;
   }
@@ -122,7 +131,7 @@ export async function readMetadata(path: string, size: number, mtime: number) {
 
 // A prompt can sit megabytes before the final tool output. Scan backwards in
 // bounded chunks so fresh catalogs and old persisted sessions get the same time.
-async function latestPrompt(path: string, size: number): Promise<{ lastPromptAt?: string; hasContent: boolean; error?: SessionError; errorStateAt?: number }> {
+async function latestPrompt(path: string, size: number): Promise<{ lastPromptAt?: string; hasContent: boolean; error?: SessionError; errorStateAt?: number; marker?: TurnMarker }> {
   const handle = await open(path, "r");
   let end = size;
   let partial = Buffer.alloc(0);
@@ -130,13 +139,17 @@ async function latestPrompt(path: string, size: number): Promise<{ lastPromptAt?
   let hasContent = false;
   let error: SessionError | undefined;
   let errorStateAt: number | undefined;
+  let marker: TurnMarker | undefined;
   const inspect = (line: Buffer) => {
     try {
       const record = object(JSON.parse(line.toString("utf8")));
       const at = Date.parse(string(record.timestamp));
-      if (record.isSidechain !== true && errorStateAt === undefined && (apiError(record) || userPrompt(record) || interrupted(record) || record.type === "assistant" && object(record.message).stop_reason === "end_turn")) {
+      const message = apiError(record);
+      const aborted = interrupted(record);
+      const ended = record.type === "assistant" && object(record.message).stop_reason === "end_turn";
+      if (record.isSidechain !== true && errorStateAt === undefined && (message || userPrompt(record) || aborted || ended)) {
         errorStateAt = Number.isFinite(at) ? at : 0;
-        const message = apiError(record);
+        marker = message ? "error" : aborted ? "interrupted" : ended ? "completed" : undefined;
         if (message) error = { message, at: new Date(errorStateAt).toISOString() };
       }
       if (!hasContent && hasConversationContent(record)) hasContent = true;
@@ -158,7 +171,7 @@ async function latestPrompt(path: string, size: number): Promise<{ lastPromptAt?
         if (trailing) trailing = false;
         else {
           const found = inspect(bytes.subarray(newline + 1, cursor));
-          if (found) return { lastPromptAt: found, hasContent: true, error, errorStateAt };
+          if (found) return { lastPromptAt: found, hasContent: true, error, errorStateAt, marker };
         }
         cursor = newline;
         if (!cursor) break;
@@ -167,6 +180,6 @@ async function latestPrompt(path: string, size: number): Promise<{ lastPromptAt?
       end = start;
     }
     const lastPromptAt = trailing ? undefined : inspect(partial);
-    return { ...(lastPromptAt ? { lastPromptAt } : {}), hasContent, error, errorStateAt };
+    return { lastPromptAt, hasContent, error, errorStateAt, marker };
   } finally { await handle.close(); }
 }

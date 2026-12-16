@@ -7,7 +7,9 @@ export const defaultSessionLinksPath = (env: NodeJS.ProcessEnv = process.env) =>
 const MAX_LINE_BYTES = 64 * 1024;
 
 type SessionRef = { kind: string; nativeId: string };
-export type SessionLink = { parent: SessionRef; child: SessionRef };
+export type SessionLink = { parent: SessionRef; child: SessionRef; job?: string; tag?: string };
+
+export const validCodexJobId = (value: unknown): value is string => typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(value);
 
 export function parseSessionLink(line: string): SessionLink | undefined {
   try {
@@ -16,7 +18,9 @@ export function parseSessionLink(line: string): SessionLink | undefined {
       && typeof ref.nativeId === "string" && Boolean(ref.nativeId.trim()) && !/[\r\n\0]/.test(ref.nativeId);
     if (!value || !valid(value.parent) || !valid(value.child)) return;
     if (value.parent.kind === value.child.kind && value.parent.nativeId === value.child.nativeId) return;
-    return { parent: value.parent, child: value.child };
+    return { parent: value.parent, child: value.child,
+      ...(validCodexJobId(value.job) ? { job: value.job } : {}),
+      ...(typeof value.tag === "string" && value.tag.trim() && value.tag.length <= 500 && !/[\r\n\0]/.test(value.tag) ? { tag: value.tag } : {}) };
   } catch { return; }
 }
 
@@ -59,7 +63,13 @@ export class SessionLinkReader {
     for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
       if (!this.oversized && end - start <= MAX_LINE_BYTES) {
         const link = parseSessionLink(data.toString("utf8", start, end));
-        if (link) this.store.setSessionParent(`${this.machine}:${link.child.kind}:${link.child.nativeId}`, `${this.machine}:${link.parent.kind}:${link.parent.nativeId}`);
+        if (link) {
+          const parentId = `${this.machine}:${link.parent.kind}:${link.parent.nativeId}`;
+          this.store.setSessionParent(`${this.machine}:${link.child.kind}:${link.child.nativeId}`, parentId);
+          if (link.job && link.parent.kind === "claude" && link.child.kind === "codex") {
+            this.store.recordCodexResultLink(link.job, parentId, link.tag, link.child.nativeId);
+          }
+        }
       }
       this.oversized = false;
       start = end + 1;

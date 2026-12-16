@@ -6,18 +6,18 @@ export interface DeviceInfo { os: MachineOs; device: MachineDevice }
 
 /** Win32_ComputerSystem.PCSystemType: 2 is mobile, 4/5/7 are server roles; everything else counts as a desktop. */
 export function windowsDevice(pcSystemType: number): MachineDevice {
-  if (pcSystemType === 2) return "laptop";
+  if (pcSystemType === 2) return "portable";
   if ([4, 5, 7].includes(pcSystemType)) return "server";
   return "desktop";
 }
 
 export function macDevice(model: string): MachineDevice {
-  return /macbook/i.test(model) ? "laptop" : "desktop";
+  return /macbook/i.test(model) ? "portable" : "desktop";
 }
 
 /** SMBIOS chassis types; a machine without battery or DMI data (VM, container) is treated as a server. */
 export function linuxDevice(battery: boolean, chassisType?: number): MachineDevice {
-  if (battery || [8, 9, 10, 14, 31, 32].includes(chassisType ?? -1)) return "laptop";
+  if (battery || [8, 9, 10, 14, 31, 32].includes(chassisType ?? -1)) return "portable";
   if ([3, 4, 5, 6, 7, 13, 15, 16, 24, 35, 36].includes(chassisType ?? -1)) return "desktop";
   return "server";
 }

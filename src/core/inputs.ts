@@ -7,6 +7,13 @@ export function controlSettings(value: ControlSettings): ControlSettings {
   return structuredClone(Object.fromEntries(controlSettingKeys.filter(key => value[key] !== undefined).map(key => [key, value[key]])));
 }
 
+/** These UserPromptSubmit commands are matched against the entire submitted message. */
+export function isPromptHookCommand(kind: string, text: string): boolean {
+  const prompt = text.trim();
+  return kind === "codex" ? /^subagent(?:\s|$)/i.test(prompt)
+    : kind === "claude" && /^delegate\s+(?:on|off|status|codex|claude|max\s+\d+|retry\s+\d+|fallback\s+(?:claude|self|ask))$/i.test(prompt);
+}
+
 export const imageMime: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
 export function validateItems(value: unknown): InputItem[] | undefined {
   if (value === undefined) return undefined;
@@ -53,10 +60,16 @@ export async function claudeInput(text: string, items: InputItem[] = []): Promis
   return blocks;
 }
 
+// Codex keeps a file `mention` in its transcript but does not send it to the model, so the paths also go in a text
+// block. The Codex mapping removes that block from what the hub displays.
+export const codexFileBlock = /<agenthub_attached_files>\n[\s\S]*?\n<\/agenthub_attached_files>/g;
+
 export function codexInput(text: string, items: InputItem[] = []): unknown[] {
   const prompt = prefixedPrompt(text, items);
+  const files = items.flatMap(item => item.type === "file" ? [item.path] : []);
+  const fileText = files.length ? `<agenthub_attached_files>\n${files.join("\n")}\n</agenthub_attached_files>` : "";
   return [
-    ...(prompt ? [{ type: "text", text: prompt, text_elements: [] }] : []),
+    ...[prompt, fileText].filter(Boolean).map(value => ({ type: "text", text: value, text_elements: [] })),
     ...items.flatMap((item): unknown[] => {
       if (item.type === "image") return [{ type: "localImage", path: item.path }];
       if (item.type === "file") return [{ type: "mention", name: item.name, path: item.path }];

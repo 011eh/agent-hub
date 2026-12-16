@@ -28,7 +28,11 @@ export async function buildSources(config: HubConfig): Promise<AgentSource[]> {
     const dataDir = config.database === ":memory:" ? resolve("data") : dirname(resolve(config.database));
     if (kind === "claude" && sourceOptions.dataDir === undefined) sourceOptions.dataDir = dataDir;
     if (kind === "claude") sourceOptions.contextWindows = config.contextWindows ?? {};
-    if (kind === "codex") sourceOptions.stalledMinutes = config.codexStalledMinutes ?? configDefaults.codexStalledMinutes;
+    if (kind === "codex") {
+      sourceOptions.stalledMinutes = config.codexStalledMinutes ?? configDefaults.codexStalledMinutes;
+      sourceOptions.spinAction = config.codexSpinAction ?? configDefaults.codexSpinAction;
+      sourceOptions.recentWindowHours = config.recentWindowHours ?? configDefaults.recentWindowHours;
+    }
     if (kind === "codex" && sourceOptions.statePath === undefined) sourceOptions.statePath = join(dataDir, "codex.sqlite");
     const source = await module.createSource({ machine: config.machine, options: sourceOptions });
     if (source.kind !== kind) throw new Error(`Invalid source: ${kind}`);

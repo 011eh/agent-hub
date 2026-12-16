@@ -1,5 +1,24 @@
 import { isLocalSlashCommand, splitWrappedContext, type UserMessagePart } from "../injected.ts";
 
+const tagBody = (part: UserMessagePart, tag: string) =>
+  new RegExp(`^<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>$`, "i").exec(part.text)?.[1]?.trim();
+
+/**
+ * A skill or custom slash command is stored as <command-message>/<command-name>/<command-args>.
+ * It is what the user typed, so it must stay a real prompt: it starts the turn and matches the
+ * optimistic echo. Built-in local commands (/clear, /model, ...) remain injected context.
+ */
+function promoteCommandInvocation(parts: UserMessagePart[]): UserMessagePart[] | undefined {
+  const nameIndex = parts.findIndex(part => part.injected?.kind === "command" && tagBody(part, "command-name")?.startsWith("/"));
+  if (nameIndex < 0) return undefined;
+  const name = tagBody(parts[nameIndex]!, "command-name")!;
+  if (isLocalSlashCommand(name)) return undefined;
+  const argsIndex = parts.findIndex(part => part.injected?.kind === "command" && tagBody(part, "command-args") !== undefined);
+  const args = argsIndex < 0 ? "" : tagBody(parts[argsIndex]!, "command-args")!;
+  return parts.flatMap((part, index) =>
+    index === nameIndex ? [{ text: `${name} ${args}`.trim() }] : index === argsIndex ? [] : [part]);
+}
+
 export function classifyUserMessage(value: string, hints: { isMeta?: unknown; isCompactSummary?: unknown } = {}): UserMessagePart[] {
   if (isLocalSlashCommand(value)) return [{ text: value, injected: { kind: "command", label: "本地命令" } }];
   if (hints.isCompactSummary === true) return [{ text: value, injected: { kind: "summary", label: "压缩摘要" } }];
@@ -18,9 +37,12 @@ export function classifyUserMessage(value: string, hints: { isMeta?: unknown; is
     user_instructions: { kind: "other", label: "用户指令" },
     instructions: { kind: "other", label: "注入指令" },
   });
+  const invocation = promoteCommandInvocation(parts);
+  if (invocation) return invocation;
   if (hints.isMeta === true && parts.every(part => !part.injected)) {
-    const kind = /^Base directory for this skill:/i.test(value.trim()) ? "skill" : "other";
-    return [{ text: value, injected: { kind, label: kind === "skill" ? "技能内容" : "注入上下文" } }];
+    const base = /^Base directory for this skill:[ \t]*([^\r\n]+)/i.exec(value.trim())?.[1]?.trim();
+    const name = base?.split(/[\\/]+/).filter(Boolean).at(-1);
+    return [{ text: value, injected: base ? { kind: "skill", label: name ? `使用技能：${name}` : "技能内容" } : { kind: "other", label: "注入上下文" } }];
   }
   return parts;
 }

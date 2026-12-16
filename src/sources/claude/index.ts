@@ -6,22 +6,24 @@ import { agenthubHome } from "../../home.ts";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import type { AgentSource, HubEvent, Page, AccountLimits, SessionContext, SessionMeta, SessionStatus, SessionError, TurnMarker, SourceSettings, PendingApproval, ControlStartRequest, ApprovalDecision } from "../../model/index.ts";
+import type { AgentSource, HubEvent, Page, AccountLimits, ClaudeHealth, SessionContext, SessionMeta, SessionStatus, SessionError, TurnMarker, TurnResult, SourceSettings, PendingApproval, ControlStartRequest, ApprovalAnswers, ApprovalDecision } from "../../model/index.ts";
 import type { SourceContext } from "../index.ts";
-import { apiError, boundedRaw, clipped, hasConversationContent, interrupted, object, realPrompt, storedEvent, string, taskNotificationOnly, userPrompt, toolTitle } from "./mapping.ts";
+import { apiError, boundedRaw, clipped, exportToolOutput, hasConversationContent, interrupted, object, promptHookReply, realPrompt, startsTurn, storedEvent, string, taskNotificationOnly, textContent, transcriptEvents, userPrompt, toolTitle } from "./mapping.ts";
 import { hasSessionContent } from "../../model/session.ts";
 import type { EventBody, RecordValue } from "./mapping.ts";
 import { readBatch } from "./tail.ts";
 import { readMetadata } from "./metadata.ts";
-import { addContextText, claudeUsage, contextText, estimateContext, contextUsage, contextWindow, record, tokens, type ContextText } from "../context.ts";
+import { addContextText, claudeCache, claudeUsage, contextText, estimateContext, contextUsage, contextWindow, record, sameClaudeInput, tokens, type ContextText } from "../context.ts";
 import { accountLimits, claudeDetails, claudeProvider, detailString, mergeDetails, number } from "../details.ts";
-import { ClaudeControl, type ClaudeControlOptions } from "./control.ts";
-import { claudeAccountDefaultModel, claudeDefaults, permissionMode } from "./settings.ts";
+import { ClaudeControl, type ClaudeControlOptions, type CompactionChange } from "./control.ts";
+import { claudeDefaults, claudeHookInstalled, permissionMode } from "./settings.ts";
 import { ClaudeTerminals, type ClaudeTerminalOptions } from "../terminal.ts";
 import { claudeCommands } from "./commands.ts";
 import { trackTasks, type TaskTracking } from "./tasks.ts";
 import { updateTask } from "../../model/tasks.ts";
 import { readTaskOutput } from "./taskOutput.ts";
+import { approvalQuestions, questionTool } from "../../model/questions.ts";
+import { toolAttachmentReferences } from "../attachments.ts";
 
 export interface ClaudeOptions {
   homeDir?: string;
@@ -49,6 +51,7 @@ interface SessionState extends TaskTracking {
   lastWrite: number;
   lastConversationAt?: number;
   hookAt: number;
+  lastHookReceivedAt?: string;
   terminalEndedAt?: number;
   terminalStartedAt?: number;
   hookStatus?: SessionStatus;
@@ -58,10 +61,12 @@ interface SessionState extends TaskTracking {
   model?: string;
   contextWindow?: number;
   compactedAt?: string;
+  compaction?: { callId: string; startedAt: string; endedAt?: string; status: CompactionChange["status"]; boundaryId?: string };
   contextText?: ContextText;
   contextOffset?: number;
 }
 interface TailState { path: string; identity: string; offset: number; size: number; mtime: number; head: string; headBytes: number; generation: number; retiredAt?: number; lazy?: boolean; nativeId?: string }
+interface ExportLocation { path: string; start: number; end: number; hash: string }
 
 function positive(value: unknown, fallback: number, name: string, allowZero = false): number {
   if (value === undefined) return fallback;
@@ -84,8 +89,22 @@ export class ClaudeSource implements AgentSource {
   private terminalPollAt = 0;
   private machine: string;
   private limits?: AccountLimits;
+  private hooksInstalled?: boolean;
   private provider: { id?: string; host?: string } = { id: "anthropic" };
   accountLimits() { return this.limits && structuredClone(this.limits); }
+  diagnostics(): ClaudeHealth {
+    let lastHookReceivedAt: string | undefined;
+    const sessions: ClaudeHealth["sessions"] = [];
+    for (const state of this.sessions.values()) {
+      if (state.lastHookReceivedAt && (!lastHookReceivedAt || state.lastHookReceivedAt > lastHookReceivedAt)) lastHookReceivedAt = state.lastHookReceivedAt;
+      const { sessionId, nativeId, title, terminal } = state.meta;
+      const status = this.control.status(nativeId) ?? state.meta.status;
+      const terminalOpen = terminal?.state === "open";
+      const loaded = this.control.loaded(nativeId);
+      if (status === "running" || status === "waiting_approval" || status === "compacting" || terminalOpen || loaded) sessions.push({ sessionId, title, status, terminalOpen, loaded });
+    }
+    return { hooks: { installed: this.hooksInstalled, lastReceivedAt: lastHookReceivedAt }, sessions };
+  }
   private db?: DatabaseSync;
   private statements = new Map<string, StatementSync>();
   private sessions = new Map<string, SessionState>();
@@ -111,7 +130,7 @@ export class ClaudeSource implements AgentSource {
 
   constructor(machine: string, options: ClaudeOptions = {}) {
     this.machine = machine;
-    const homeDir = resolve(options.homeDir ?? join(homedir(), ".claude"));
+    const homeDir = resolve(options.homeDir ?? (process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude")));
     this.terminals = new ClaudeTerminals({ homeDir, processStarts: options.processStarts });
     this.options = {
       homeDir,
@@ -128,17 +147,22 @@ export class ClaudeSource implements AgentSource {
       idleMinutes: positive(options.idleMinutes, 30, "idleMinutes"),
     };
     this.control = new ClaudeControl({ command: this.options.command, idleMinutes: this.options.idleMinutes, launch: options.launch,
+      turnStarted: (id, at) => this.controlWork(() => {
+        const state = this.session(id);
+        if (!state.meta.lastTurnStartedAt || at > state.meta.lastTurnStartedAt) state.meta.lastTurnStartedAt = at;
+        this.save(state);
+        this.upsert?.(state.meta);
+      }),
       lookup: id => {
         const state = this.sessions.get(id);
         return state && { cwd: state.meta.cwd, status: state.meta.status, transcriptPath: state.transcriptPath, controlSettings: state.meta.controlSettings };
-      }, refreshTerminal: id => this.refreshTerminal(id), approval: (id, approval) => this.controlApproval(id, approval), approvalResolved: (id, requestId, decision) => this.controlApprovalResolved(id, requestId, decision), changed: (id, request, status, compactError) => this.controlChanged(id, request, status, compactError), usage: (id, usage) => this.controlUsage(id, usage) });
+      }, refreshTerminal: id => this.refreshTerminal(id), forked: (id, path, cwd) => this.controlForked(id, path, cwd), approval: (id, approval) => this.controlApproval(id, approval), hookReply: (id, reply, input) => this.controlHookReply(id, reply, input), approvalResolved: (id, requestId, decision, answers, notes) => this.controlApprovalResolved(id, requestId, decision, answers, notes), changed: (id, request, status, compactError, result, compaction) => this.controlChanged(id, request, status, compactError, result, compaction), usage: (id, usage) => this.controlUsage(id, usage), limits: value => this.controlLimits(value) });
     this.control.commands = (cwd, id) => claudeCommands(this.options.homeDir, cwd, this.control.slashCommands(id));
     this.control.defaults = async (cwd, id) => {
       const defaults = await claudeDefaults(this.options.homeDir, this.options.settingsPath, cwd);
       const state = id ? this.sessions.get(id) : undefined;
       return { ...defaults, ...(state?.model ? { model: state.model } : {}), ...(id ? this.control.effectiveSettings(id) : {}) };
     };
-    this.control.defaultModel = () => claudeAccountDefaultModel();
     this.control.models = async () => [
       { id: "sonnet", label: "Sonnet", efforts: ["low", "medium", "high", "xhigh"] },
       { id: "opus", label: "Opus", efforts: ["low", "medium", "high", "xhigh"] },
@@ -150,20 +174,69 @@ export class ClaudeSource implements AgentSource {
     const next = this.pending.then(() => { if (this.active) work(); });
     this.pending = next.catch(error => { this.lastError = error; });
   }
-  private controlChanged(nativeId: string, request: ControlStartRequest, status: SessionStatus, compactError?: string): void {
+  private async controlForked(id: string, path: string, cwd: string): Promise<void> {
+    const next = this.pending.then(async () => {
+      if (!this.active) return;
+      await this.tail(path, false, id);
+      const state = this.session(id);
+      state.meta.cwd ||= cwd;
+      state.meta.status = "idle";
+      this.save(state);
+      this.upsert?.(state.meta);
+    });
+    this.pending = next.catch(error => { this.lastError = error; });
+    await next;
+  }
+  private controlChanged(nativeId: string, request: ControlStartRequest, status: SessionStatus, compactError?: string, result?: TurnResult, compaction?: CompactionChange): void {
+    const receivedAt = new Date().toISOString();
     this.controlWork(() => {
       const state = this.session(nativeId);
-      state.meta.cwd ||= request.cwd;
-      state.meta.title ||= request.prompt.replace(/\s+/g, " ").slice(0, 160);
-      state.meta.startedAt ||= new Date().toISOString();
-      state.meta.updatedAt = new Date().toISOString();
-      state.meta.status = status;
-      if (compactError !== undefined) state.meta.compactError = compactError || undefined;
-      else if (status === "running") state.meta.compactError = undefined;
-      const { model, effort, permissionMode } = request;
-      state.meta.controlSettings = { model, effort, permissionMode };
-      this.save(state); this.upsert?.(state.meta);
+      const apply = () => {
+        state.meta.cwd ||= request.cwd;
+        state.meta.title ||= request.prompt.replace(/\s+/g, " ").slice(0, 160);
+        state.meta.startedAt ||= new Date().toISOString();
+        state.meta.updatedAt = new Date().toISOString();
+        state.meta.status = status;
+        if (result) {
+          state.meta.lastTurnMarker = result.outcome === "failed" ? "error" : result.outcome;
+          state.meta.lastTurnMarkerAt = state.meta.lastTurnMarkerAt && (!state.meta.lastPromptAt || state.meta.lastTurnMarkerAt >= state.meta.lastPromptAt) ? state.meta.lastTurnMarkerAt : state.meta.updatedAt;
+          this.setError(state, result.outcome === "failed" ? result.error || "Turn failed" : undefined, state.meta.updatedAt);
+        } else if (status === "running") {
+          state.meta.lastTurnMarker = undefined;
+          state.meta.lastTurnMarkerAt = undefined;
+          if (state.error) this.setError(state, undefined, state.meta.updatedAt);
+        }
+        if (compactError !== undefined) state.meta.compactError = compactError || undefined;
+        else if (status === "running") state.meta.compactError = undefined;
+        if (compaction) this.controlCompaction(state, compaction, receivedAt, compactError || result?.error);
+        const { model, effort, permissionMode } = request;
+        state.meta.controlSettings = { model, effort, permissionMode };
+        this.save(state);
+      };
+      if (compaction) this.transaction(apply);
+      else {
+        apply();
+        this.upsert?.(state.meta);
+      }
     });
+  }
+
+  private controlCompaction(state: SessionState, change: CompactionChange, at: string, error?: string): void {
+    let current = state.compaction;
+    if (!current || change.status === "running" && current.status !== "running") {
+      const callId = `compaction:control:${randomUUID()}`;
+      current = state.compaction = { callId, startedAt: at, status: "running" };
+      this.event(state, `${callId}:call`, at, { type: "tool_call", callId, name: "context_compaction", compaction: change.metadata ?? {} });
+    }
+    if (change.status === "running" || current.boundaryId) return;
+    if (current.status === change.status && !Object.keys(change.metadata ?? {}).length) return;
+    current.endedAt ??= at;
+    const durationMs = Math.max(0, Date.parse(current.endedAt) - Date.parse(current.startedAt));
+    current.status = change.status;
+    const event: EventBody = { type: "tool_call_update", callId: current.callId, status: change.status,
+      compaction: { durationMs, ...change.metadata },
+      ...(change.status === "failed" && error ? { output: clipped(error, 8_000) } : {}) };
+    this.event(state, `${current.callId}:result:${change.status}${change.metadata ? ":metadata" : ""}`, at, event);
   }
   /** Hub-started `claude -p` children report no statusline; their stream-json result carries the model and context window. */
   private controlUsage(nativeId: string, usage: { model?: string; contextWindow?: number }): void {
@@ -177,33 +250,74 @@ export class ClaudeSource implements AgentSource {
       this.save(state); this.upsert?.(state.meta);
     });
   }
+  /** `get_usage` reports `utilization` and ISO reset times; the statusline shape uses `used_percentage` and epoch seconds. */
+  private controlLimits(value: Record<string, unknown>): void {
+    const window = (input: unknown) => {
+      const limit = record(input), reset = Date.parse(String(limit.resets_at));
+      return { used_percentage: limit.utilization, ...(Number.isFinite(reset) ? { resets_at: Math.floor(reset / 1000) } : {}) };
+    };
+    this.controlWork(() => {
+      if (!this.active) return;
+      const limits = accountLimits({ five_hour: window(value.five_hour), seven_day: window(value.seven_day) }, this.machine, this.kind, new Date().toISOString());
+      if (limits.primary || limits.secondary) this.saveLimits(limits);
+    });
+  }
+  private saveLimits(limits: AccountLimits): void {
+    this.limits = limits;
+    this.prepare("INSERT OR REPLACE INTO account_limits VALUES (1, ?)").run(JSON.stringify(limits));
+  }
   private controlApproval(nativeId: string, approval: PendingApproval): void {
     this.controlWork(() => {
       if (!this.active) return;
       const state = this.session(nativeId);
       this.transaction(() => {
-        this.event(state, `control-approval:${approval.requestId}`, approval.at, { type: "approval_request", requestId: approval.requestId, callId: approval.callId, text: approval.text, options: approval.options });
+        this.event(state, `control-approval:${approval.requestId}`, approval.at, { type: "approval_request", requestId: approval.requestId, callId: approval.callId, text: approval.text, details: approval.details, options: approval.options, questions: approval.questions });
         this.save(state);
       });
     });
   }
-  private controlApprovalResolved(nativeId: string, requestId: string, decision?: ApprovalDecision): void {
+  private controlHookReply(nativeId: string, reply: { id: string; text: string; prompt?: string }, input?: { uuid: string; content: unknown }): void {
+    const at = new Date().toISOString();
+    this.controlWork(() => {
+      const state = this.session(nativeId);
+      this.transaction(() => {
+        const knownHook = this.prepare("SELECT 1 FROM events WHERE session=? AND key=?").get(nativeId, `hook:${reply.id}`);
+        const submitted = input ?? (reply.prompt !== undefined ? { uuid: `hook-input:${reply.id}`, content: reply.prompt } : undefined);
+        if (!knownHook && submitted) for (const item of transcriptEvents({ type: "user", uuid: submitted.uuid, message: { content: submitted.content } })) {
+          this.event(state, `${submitted.uuid}:${item.key}`, at, item.body);
+        }
+        this.event(state, `hook:${reply.id}`, at, { type: "message", role: "system", text: clipped(reply.text), itemId: `hook:${reply.id}` });
+        state.meta.empty = false;
+        state.meta.updatedAt = at;
+        this.save(state);
+      });
+    });
+  }
+  private controlApprovalResolved(nativeId: string, requestId: string, decision?: ApprovalDecision, answers?: ApprovalAnswers, notes?: ApprovalAnswers): void {
     this.controlWork(() => {
       if (!this.active) return;
       const state = this.session(nativeId);
       this.transaction(() => {
-        this.event(state, `control-approval-resolved:${requestId}`, new Date().toISOString(), { type: "approval_resolved", requestId, ...(decision ? { decision } : {}) });
+        this.event(state, `control-approval-resolved:${requestId}`, new Date().toISOString(), { type: "approval_resolved", requestId, decision, answers, notes });
         this.save(state);
       });
     });
   }
 
-  private updateContext(state: SessionState, usage: unknown, at: string, source: SessionContext["source"]): void {
+  private updateContext(state: SessionState, usage: unknown, at: string, source: SessionContext["source"], requestId?: string): void {
     const used = claudeUsage(usage);
     if (used === undefined || state.compactedAt && at < state.compactedAt) return;
     const window = state.contextWindow ?? contextWindow(state.model, this.options.contextWindows);
-    const value: SessionContext = estimateContext({ used, usage: contextUsage(usage), updatedAt: at, source, ...(window ? { window } : {}) }, state.contextText);
-    if (!state.meta.context || at >= state.meta.context.updatedAt) state.meta.context = value;
+    const previous = state.meta.context;
+    const categories = contextUsage(usage);
+    const repeatedStatusline = source === "claude_statusline" && previous !== undefined && sameClaudeInput(previous.usage, categories);
+    const cache = repeatedStatusline ? previous.cache ?? claudeCache(usage, previous.updatedAt)
+      : claudeCache(usage, at, previous?.cache, requestId);
+    const value: SessionContext = estimateContext({ used, usage: categories, ...(cache ? { cache } : {}), updatedAt: at, source, ...(window ? { window } : {}) }, state.contextText);
+    if (!previous || at >= previous.updatedAt) state.meta.context = value;
+    else if (source === "claude_transcript" && cache && (!previous.cache || cache.updatedAt >= previous.cache.updatedAt ||
+      previous.source === "claude_statusline" && sameClaudeInput(previous.usage, categories) &&
+      (!previous.cache.requestId || previous.cache.requestId === requestId))) previous.cache = cache;
   }
 
   async reportContext(payload: unknown): Promise<SessionMeta | undefined> {
@@ -235,8 +349,7 @@ export class ClaudeSource implements AgentSource {
         if (state.meta.context) state.meta.context.window = size;
       }
       if (value.rate_limits !== undefined) {
-        this.limits = accountLimits(value.rate_limits, this.machine, this.kind, at);
-        this.prepare("INSERT OR REPLACE INTO account_limits VALUES (1, ?)").run(JSON.stringify(this.limits));
+        this.saveLimits(accountLimits(value.rate_limits, this.machine, this.kind, at));
       }
       this.save(state);
       this.upsert?.(state.meta);
@@ -264,6 +377,7 @@ export class ClaudeSource implements AgentSource {
     // Hub cursors then remain stable after a process restart or file replay.
     this.restoreState();
     this.provider = await claudeProvider(this.options.settingsPath);
+    this.hooksInstalled = await claudeHookInstalled(this.options.settingsPath);
     this.emit = emit;
     this.upsert = upsert;
     this.active = true;
@@ -296,6 +410,15 @@ export class ClaudeSource implements AgentSource {
     this.limits = limits ? JSON.parse(limits.body as string) as AccountLimits : undefined;
     for (const row of this.prepare("SELECT body FROM sessions").all()) {
       const state = JSON.parse(row.body as string) as SessionState;
+      if (state.meta.machine !== this.machine) {
+        const prefix = `${state.meta.machine}:`;
+        const remap = (id: string) => id.startsWith(prefix) ? `${this.machine}:${id.slice(prefix.length)}` : id;
+        state.meta.previousSessionId = state.meta.sessionId;
+        state.meta.sessionId = `${this.machine}:claude:${state.meta.nativeId}`;
+        state.meta.machine = this.machine;
+        for (const key of ["parentSessionId", "subagentOf"] as const) if (state.meta[key]) state.meta[key] = remap(state.meta[key]);
+        for (const task of state.meta.tasks ?? []) if (task.childSessionId) task.childSessionId = remap(task.childSessionId);
+      }
       state.meta.loaded = false;
       if (state.meta.empty === undefined) {
         state.meta.empty = true;
@@ -355,7 +478,8 @@ export class ClaudeSource implements AgentSource {
   async listSessions(): Promise<SessionMeta[]> {
     await this.pending;
     if (this.lastError) throw this.lastError;
-    if (Date.now() - this.terminalPollAt >= 5000) {
+    // After stop() the database is closed; a late refresh must not touch it.
+    if (this.active && this.db && Date.now() - this.terminalPollAt >= 5000) {
       this.terminalPollAt = Date.now();
       await this.pollTerminals([...this.sessions.values()].filter(state => Date.parse(state.meta.updatedAt ?? "") >= Date.now() - 7 * 86400_000).map(state => state.meta.nativeId));
     }
@@ -368,16 +492,20 @@ export class ClaudeSource implements AgentSource {
     return this.sessions.get(nativeId)?.meta.terminal;
   }
   private async pollTerminals(ids: string[]): Promise<void> {
+    const db = this.db;
+    if (!this.active || !db) return;
     const external = ids.filter(id => !this.control.owns(id));
     const ended = new Map([...this.sessions].map(([id, state]) => [id, (state.terminalEndedAt ?? 0) >= (state.terminalStartedAt ?? 0) ? state.terminalEndedAt ?? 0 : 0]));
     const terminals = await this.terminals.check(external, ended, this.control.childPids());
+    if (!this.active || this.db !== db) return;
     const now = Date.now();
     this.transaction(() => {
       for (const id of ids) {
         const state = this.sessions.get(id);
         if (!state) continue;
         state.meta.terminal = terminals.get(id);
-        if (state.meta.terminal?.state === "closed") {
+        const terminal = state.meta.terminal;
+        if (terminal?.state === "closed" || terminal?.state === "open" && !terminal.busy) {
           this.closeTasks(state, new Date(now).toISOString());
           this.endOrphanedTurn(state, id, now);
         }
@@ -387,7 +515,7 @@ export class ClaudeSource implements AgentSource {
   }
   /**
    * A killed terminal sends neither Stop nor SessionEnd, so its last hook status would stay running.
-   * Once no process holds the session and nothing has been written for the running window, the turn is over.
+   * Once the terminal no longer holds an active turn and nothing has been written for the running window, the turn is over.
    * The marker is dated at the last activity so the session keeps its place in the list.
    */
   private endOrphanedTurn(state: SessionState, id: string, now: number): void {
@@ -409,7 +537,7 @@ export class ClaudeSource implements AgentSource {
     limit = Math.min(limit, 500);
     const rows = this.prepare("SELECT body FROM events WHERE session=? AND seq>? ORDER BY seq LIMIT ?").all(nativeSessionId, since, limit + 1);
     const launchTools = this.sessions.get(nativeSessionId)?.taskLaunchTools;
-    const items = rows.slice(0, limit).map(row => storedEvent(JSON.parse(row.body as string) as HubEvent, launchTools));
+    const items = rows.slice(0, limit).map(row => storedEvent({ ...JSON.parse(row.body as string) as HubEvent, sessionId: `${this.machine}:claude:${nativeSessionId}` }, launchTools));
     return { items, nextCursor: items.at(-1)?.seq ?? since, hasMore: rows.length > limit };
   }
 
@@ -420,8 +548,159 @@ export class ClaudeSource implements AgentSource {
     await this.ensureHistory(nativeSessionId);
     const rows = this.prepare("SELECT body FROM events WHERE session=? AND seq<? ORDER BY seq DESC LIMIT ?").all(nativeSessionId, before, limit + 1);
     const launchTools = this.sessions.get(nativeSessionId)?.taskLaunchTools;
-    const items = rows.slice(0, limit).reverse().map(row => storedEvent(JSON.parse(row.body as string) as HubEvent, launchTools));
+    const items = rows.slice(0, limit).reverse().map(row => storedEvent({ ...JSON.parse(row.body as string) as HubEvent, sessionId: `${this.machine}:claude:${nativeSessionId}` }, launchTools));
     return { items, nextCursor: items[0]?.seq ?? before, hasMore: rows.length > limit };
+  }
+
+  async *exportEvents(nativeId: string, signal: AbortSignal): AsyncGenerator<HubEvent> {
+    await this.ensureHistory(nativeId);
+    const state = this.sessions.get(nativeId);
+    if (!state) return;
+    const end = state.seq;
+    const locations = await this.exportLocations(state, signal);
+    let since = 0;
+    while (since < end) {
+      signal.throwIfAborted();
+      const rows = this.prepare("SELECT seq, key, body FROM events WHERE session=? AND seq>? AND seq<=? ORDER BY seq LIMIT 16").all(nativeId, since, end);
+      if (!rows.length) break;
+      for (const row of rows) {
+        signal.throwIfAborted();
+        since = Number(row.seq);
+        const event = storedEvent({ ...JSON.parse(row.body as string) as HubEvent, sessionId: state.meta.sessionId }, state.taskLaunchTools);
+        const key = row.key as string;
+        const location = locations.get(key);
+        let original = object(event.raw);
+        if (location) {
+          try {
+            const batch = await readBatch(location.path, location.start, 1);
+            const line = batch.lines[0];
+            if (line?.end === location.end && this.exportHash(line.value) === location.hash) original = line.value;
+          } catch (error) {
+            if (!absent(error)) throw error;
+          }
+        }
+        const { raw: _raw, ...exportEvent } = this.exportEvent(event, original, key);
+        yield exportEvent;
+      }
+    }
+  }
+
+  private exportHash(record: RecordValue): string {
+    return createHash("sha256").update(JSON.stringify(record)).digest("hex");
+  }
+
+  private async exportLocations(state: SessionState, signal: AbortSignal): Promise<Map<string, ExportLocation>> {
+    const locations = new Map<string, ExportLocation>();
+    // The legacy event cache stores keys and bounded records without byte locations.
+    const { nativeId } = state.meta;
+    const parent = state.meta.subagentOf && this.sessions.get(nativeId.slice(0, nativeId.lastIndexOf(":agent:")));
+    const owner = parent || state;
+    const paths = new Set([...this.tails.values()].filter(tail => tail.nativeId === owner.meta.nativeId ||
+      !parent && (tail.path === this.options.spoolPath || tail.path.startsWith(this.options.spoolPath + ".rotated-"))).map(tail => tail.path));
+    if (owner.transcriptPath) paths.add(owner.transcriptPath);
+    for (const path of paths) {
+      const hook = path === this.options.spoolPath || path.startsWith(this.options.spoolPath + ".rotated-");
+      const subagent = path.includes(`${sep}subagents${sep}`) || basename(path).startsWith("agent-");
+      let offset = 0;
+      const tail = this.tails.get(path);
+      const end = tail?.offset ?? (await stat(path).catch(error => { if (!absent(error)) throw error; }))?.size ?? 0;
+      const streamKey = tail && createHash("sha256").update(`${tail.identity}:${tail.head}:${tail.generation}`).digest("hex").slice(0, 24);
+      try {
+        while (offset < end) {
+          signal.throwIfAborted();
+          const batch = await readBatch(path, offset);
+          if (batch.offset === offset) break;
+          offset = batch.offset;
+          for (const line of batch.lines) {
+            if (line.end > end) break;
+            const record = line.value;
+            const add = (key: string) => {
+              if (locations.size < 100_000 && !locations.has(key)) {
+                locations.set(key, { path, start: line.start, end: line.end, hash: this.exportHash(record) });
+              }
+            };
+            if (hook) {
+              if (record.session_id !== nativeId) continue;
+              const event = record.hook_event_name;
+              const callId = string(record.tool_use_id);
+              if (event === "PreToolUse" && callId && object(boundedRaw(record.tool_input)).truncated === true) add(`tool:${callId}`);
+              if (event === "PostToolUse" && callId && (JSON.stringify(record.tool_response ?? "").length > 24_000 || toolAttachmentReferences(record.tool_response).length)) {
+                for (const status of ["running", "completed", "failed"]) add(`result:${callId}:${status}`);
+              }
+              if (event === "StopFailure" && streamKey) add(`hook:${streamKey}:${line.start}:status`);
+              if (event === "Notification" && streamKey) add(`hook:${streamKey}:${line.start}:approval`);
+              continue;
+            }
+            const sidechain = subagent || record.isSidechain === true;
+            const id = sidechain ? `${owner.meta.nativeId}:agent:${string(record.agentId) || (subagent ? basename(path, ".jsonl").replace(/^agent-/, "") : "inline")}` : owner.meta.nativeId;
+            if (id !== nativeId || (typeof record.sessionId === "string" && record.sessionId !== owner.meta.nativeId)) continue;
+            const uuid = string(record.uuid) || (streamKey && `${streamKey}:${line.start}`);
+            const keys: string[] = [];
+            const error = apiError(record);
+            if (error?.endsWith(" [truncated]") && uuid) keys.push(`${uuid}:error`);
+            const hasToolMedia = Array.isArray(object(record.message).content) && (object(record.message).content as unknown[]).some(block => object(block).type === "tool_result" && toolAttachmentReferences(object(block).content).length > 0);
+            for (const item of transcriptEvents(record)) {
+              const body = item.body;
+              if (body.type === "tool_call" && object(body.input).truncated === true ||
+                  body.type === "tool_call_update" && (hasToolMedia || body.output?.endsWith(" [truncated]") || body.compaction?.summary?.endsWith(" [truncated]"))) {
+                if (uuid) keys.push(sidechain || !/^(tool|result):/.test(item.key) ? `${uuid}:${item.key}` : item.key);
+                // Background classifications can differ between hooks and the transcript.
+                if (!sidechain && body.type === "tool_call_update" && item.key.startsWith("result:")) {
+                  for (const status of ["running", "completed", "failed"]) keys.push(`result:${body.callId}:${status}`);
+                }
+              }
+            }
+            for (const key of keys) add(key);
+          }
+        }
+      } catch (error) {
+        if (!absent(error)) throw error;
+      }
+    }
+    return locations;
+  }
+
+  private exportEvent(event: HubEvent, original: RecordValue, key: string): HubEvent {
+    if (event.type === "status_changed" && event.marker === "error") {
+      const hookError = original.hook_event_name === "StopFailure"
+        ? string(original.last_assistant_message) || string(original.error_details) || string(original.error) || undefined
+        : undefined;
+      const error = apiError(original, true) ?? hookError;
+      return error && clipped(error, 8_000) === event.error ? { ...event, error } : event;
+    }
+    if (event.type === "approval_request" && original.hook_event_name === "Notification") {
+      const text = string(original.message) || string(original.title);
+      return clipped(text) === event.text ? { ...event, text } : event;
+    }
+    if (event.type !== "tool_call" && event.type !== "tool_call_update") return event;
+    if (event.type === "tool_call" && original.hook_event_name === "PreToolUse") {
+      const input = original.tool_input;
+      return JSON.stringify(boundedRaw(input)) === JSON.stringify(event.input) ? { ...event, input } : event;
+    }
+    if (event.type === "tool_call_update" && original.hook_event_name === "PostToolUse" && original.tool_response !== undefined) {
+      const response = original.tool_response;
+      const output = typeof response === "string" ? response : Array.isArray(response) ? textContent(response) : JSON.stringify(response);
+      return clipped(output) === event.output ? { ...event, output: Array.isArray(response) ? exportToolOutput(response) : output } : event;
+    }
+    const full = transcriptEvents(original, undefined, true);
+    const bounded = transcriptEvents(original);
+    for (const [index, item] of full.entries()) {
+      const body = item.body;
+      if (event.type === "tool_call" && body.type === "tool_call" && event.callId === body.callId &&
+          JSON.stringify(event.input) === JSON.stringify(boundedRaw(body.input))) {
+        return { ...event, input: body.input, questions: body.questions ?? event.questions };
+      }
+      if (event.type === "tool_call_update" && body.type === "tool_call_update") {
+        if (item.key === "compact:summary" && key.endsWith(":" + item.key) && clipped(body.compaction?.summary ?? "") === event.compaction?.summary) {
+          return { ...event, compaction: { ...event.compaction, ...body.compaction } };
+        }
+        const prior = bounded[index]?.body;
+        if (item.key.startsWith("result:") && event.callId === body.callId && prior?.type === "tool_call_update" && prior.output === event.output) {
+          return { ...event, output: body.output, questionResponse: body.questionResponse ?? event.questionResponse };
+        }
+      }
+    }
+    return event;
   }
 
   async readTaskOutput(nativeId: string, taskId: string, since = 0, limit = 65536) {
@@ -442,6 +721,39 @@ export class ClaudeSource implements AgentSource {
       tail.size = -1;
       await this.tail(tail.path, false, nativeSessionId);
     }
+    await this.hydrateQuestions(nativeSessionId);
+  }
+
+  private readonly hydratedCalls = new Set<string>();
+
+  /** Older cache rows bounded the raw result before its answers and annotations. Recover from the original transcript. */
+  private async hydrateQuestions(nativeSessionId: string): Promise<void> {
+    const path = this.sessions.get(nativeSessionId)?.transcriptPath;
+    if (!path) return;
+    const old = this.prepare("SELECT body FROM events WHERE session=? AND json_extract(body, '$.type')='tool_call' AND json_extract(body, '$.name')='AskUserQuestion' AND json_type(body, '$.questions') IS NULL").all(nativeSessionId);
+    // A call whose transcript yields no questions is tried once, not on every history page.
+    const calls = new Set(old.map(row => (JSON.parse(row.body as string) as { callId: string }).callId).filter(id => !this.hydratedCalls.has(id)));
+    if (!calls.size) return;
+    for (const id of calls) this.hydratedCalls.add(id);
+    let offset = 0;
+    try {
+      while (true) {
+        const batch = await readBatch(path, offset);
+        if (batch.offset === offset) break;
+        offset = batch.offset;
+        this.transaction(() => {
+          for (const line of batch.lines) for (const item of transcriptEvents(line.value)) {
+            const body = item.body;
+            if ((body.type !== "tool_call" && body.type !== "tool_call_update") || !calls.has(body.callId)) continue;
+            const row = this.prepare("SELECT seq, body FROM events WHERE session=? AND key=?").get(nativeSessionId, item.key);
+            if (!row) continue;
+            const previous = JSON.parse(row.body as string) as HubEvent;
+            const facts = body.type === "tool_call" ? { questions: body.questions } : { questionResponse: body.questionResponse };
+            this.prepare("UPDATE events SET body=? WHERE session=? AND seq=?").run(JSON.stringify({ ...previous, ...facts }), nativeSessionId, row.seq!);
+          }
+        });
+      }
+    } catch (error) { if (!absent(error)) throw error; }
   }
 
   private session(id: string): SessionState {
@@ -477,8 +789,15 @@ export class ClaudeSource implements AgentSource {
 
   private status(state: SessionState, status: SessionStatus, ts: string, key: string, raw?: unknown, marker?: TurnMarker, error?: string): void {
     if (state.meta.status === status && !marker) return;
-    this.event(state, key, ts, { type: "status_changed", status, ...(marker ? { marker } : {}), ...(error ? { error } : {}) }, raw);
-    if (Date.parse(ts) >= state.hookAt) state.meta.status = status;
+    const eventAt = status === "error" ? state.error?.at ?? ts : ts;
+    this.event(state, key, eventAt, { type: "status_changed", status, ...(marker ? { marker } : {}), ...(error ? { error } : {}) }, raw);
+    if (Date.parse(ts) >= state.hookAt) {
+      state.meta.status = status;
+      if (marker || status === "running") {
+        state.meta.lastTurnMarker = marker;
+        state.meta.lastTurnMarkerAt = marker ? eventAt : undefined;
+      }
+    }
     if (!state.meta.updatedAt || ts > state.meta.updatedAt) state.meta.updatedAt = ts;
   }
 
@@ -486,7 +805,7 @@ export class ClaudeSource implements AgentSource {
     const at = Date.parse(ts);
     if (at < (state.errorStateAt ?? 0)) return;
     state.errorStateAt = at;
-    state.error = message ? { message: clipped(message, 8_000), at: ts } : undefined;
+    state.error = message ? { message: clipped(message, 8_000), at: state.error?.at ?? ts } : undefined;
     state.meta.lastError = state.error;
   }
 
@@ -599,18 +918,25 @@ export class ClaudeSource implements AgentSource {
           const previousError = state.error;
           const previousErrorAt = state.errorStateAt;
           Object.assign(state, summary.state);
-          if ((previousErrorAt ?? 0) > (state.errorStateAt ?? 0)) { state.error = previousError; state.errorStateAt = previousErrorAt; }
+          if ((previousErrorAt ?? 0) >= (state.errorStateAt ?? 0)) { state.error = previousError; state.errorStateAt = previousErrorAt; }
           if (compactedAt && (!state.compactedAt || compactedAt > state.compactedAt)) { state.compactedAt = compactedAt; state.contextText = contextText(compactedAt); }
           state.model ||= model;
           const previousContext = state.meta.context;
           const previousPrompt = state.meta.lastPromptAt;
+          const previousTurnStartedAt = state.meta.lastTurnStartedAt;
           const hadContent = state.meta.empty === false;
           state.meta = { ...state.meta, ...summary.meta };
           for (const task of state.meta.tasks ?? []) if (task.kind === "subagent" && task.id !== task.toolUseId) task.childSessionId = `${state.meta.sessionId}:agent:${task.id}`;
           if (hadContent) state.meta.empty = false;
           if (previousPrompt && (!state.meta.lastPromptAt || previousPrompt > state.meta.lastPromptAt)) state.meta.lastPromptAt = previousPrompt;
+          if (previousTurnStartedAt && (!state.meta.lastTurnStartedAt || previousTurnStartedAt > state.meta.lastTurnStartedAt)) state.meta.lastTurnStartedAt = previousTurnStartedAt;
           if (state.compactedAt && state.meta.context && state.meta.context.updatedAt < state.compactedAt) state.meta.context = undefined;
-          if (previousContext && (!state.compactedAt || previousContext.updatedAt >= state.compactedAt) && (!state.meta.context || previousContext.updatedAt > state.meta.context.updatedAt)) state.meta.context = previousContext;
+          if (previousContext && (!state.compactedAt || previousContext.updatedAt >= state.compactedAt) && (!state.meta.context || previousContext.updatedAt > state.meta.context.updatedAt)) {
+            const transcript = state.meta.context;
+            if (transcript?.cache && previousContext.source === "claude_statusline" && sameClaudeInput(previousContext.usage, transcript.usage) &&
+              (!previousContext.cache?.requestId || previousContext.cache.requestId === transcript.cache.requestId)) previousContext.cache = transcript.cache;
+            state.meta.context = previousContext;
+          }
           if (state.meta.context) {
             const window = state.contextWindow ?? contextWindow(state.model, this.options.contextWindows);
             if (window) state.meta.context.window = window;
@@ -711,6 +1037,7 @@ export class ClaudeSource implements AgentSource {
       this.save(child);
       return;
     }
+    if (type === "system" && record.subtype === "agenthub_rewind" && string(record.rewoundFrom)) state.meta.rewoundFrom = `${state.meta.machine}:claude:${string(record.rewoundFrom)}`;
     const title = string(record.customTitle) || string(record.aiTitle) || string(record.title) || string(record.summary);
     if (["summary", "ai-title", "custom-title", "title"].includes(type) && title.trim()) {
       state.meta.title = clipped(realPrompt(title).replace(/^\s*#+\s*/, "").trim(), 160);
@@ -721,16 +1048,33 @@ export class ClaudeSource implements AgentSource {
       this.setError(state, undefined, ts);
       state.pending = [];
       state.meta.status = "running";
+      state.meta.lastTurnMarker = undefined;
+      state.meta.lastTurnMarkerAt = undefined;
+    }
+    const hook = promptHookReply(record);
+    const knownHook = hook && this.prepare("SELECT 1 FROM events WHERE session=? AND key=?").get(id, `hook:${hook.id}`);
+    const hookInput = hook && !knownHook && (this.control.hookInput(id, hook.prompt) ??
+      (hook.prompt !== undefined ? { uuid: `hook-input:${hook.id}`, content: hook.prompt } : undefined));
+    if (hookInput) for (const item of transcriptEvents({ type: "user", uuid: hookInput.uuid, message: { content: hookInput.content } })) {
+      this.event(state, `${hookInput.uuid}:${item.key}`, ts, item.body);
+      state.meta.empty = false;
+      if (!state.titleKind && item.body.type === "message" && !item.body.injected && item.body.text.trim()) {
+        state.meta.title = clipped(item.body.text.replace(/\s+/g, " ").trim(), 160);
+        state.titleKind = "prompt";
+      }
     }
     const mapped = trackTasks(state.meta, { ...record, uuid: uuid || fallbackKey }, ts, state);
     const notificationOnly = taskNotificationOnly(record, mapped);
+    if (startsTurn(record, mapped) && (!state.meta.lastTurnStartedAt || ts > state.meta.lastTurnStartedAt)) state.meta.lastTurnStartedAt = ts;
     if (!notificationOnly && (type === "user" || type === "assistant")) {
       state.lastWrite = mtime;
       state.lastConversationAt = Date.parse(ts);
       state.lastConversation = type;
       state.stopReason = string(message.stop_reason);
-      state.model = string(message.model) || state.model;
-      if (type === "assistant") this.updateContext(state, message.usage, ts, "claude_transcript");
+      if (message.model !== "<synthetic>") {
+        state.model = string(message.model) || state.model;
+        if (type === "assistant") this.updateContext(state, message.usage, ts, "claude_transcript", string(record.requestId) || string(message.id) || undefined);
+      }
       if (type === "user" && !state.titleKind && record.isMeta !== true && record.isCompactSummary !== true) {
         const prompt = userPrompt(record);
         if (prompt) { state.meta.title = clipped(prompt.replace(/^\s*#+\s*/, "").replace(/\s+/g, " "), 160); state.titleKind = "prompt"; }
@@ -742,13 +1086,17 @@ export class ClaudeSource implements AgentSource {
       if (estimateNew && (!state.contextText?.since || ts >= state.contextText.since)) state.contextText = contextText(ts);
     }
     for (const item of mapped) {
+      if ((item.body.type === "tool_call" || item.body.type === "tool_call_update") && item.body.compaction !== undefined) {
+        this.transcriptCompaction(state, uuid || fallbackKey, string(record.parentUuid), ts, item.key, item.body);
+        continue;
+      }
       if (estimateNew) addContextText(state.contextText ??= contextText(state.compactedAt), item.body, ts);
       if (item.body.type === "tool_call" && !state.pending.includes(item.body.callId)) state.pending.push(item.body.callId);
       if (item.body.type === "tool_call_update") {
         const callId = item.body.callId;
         state.pending = state.pending.filter(id => id !== callId);
       }
-      const key = /^(tool|result|notify):/.test(item.key) ? item.key : `${uuid || fallbackKey}:${item.key}`;
+      const key = /^(tool|result|notify|hook):/.test(item.key) ? item.key : `${uuid || fallbackKey}:${item.key}`;
       this.event(state, key, ts, item.body, record);
     }
     if (state.meta.context) state.meta.context = estimateContext(state.meta.context, state.contextText);
@@ -770,6 +1118,50 @@ export class ClaudeSource implements AgentSource {
     }
   }
 
+  private transcriptCompaction(state: SessionState, id: string, parent: string, ts: string, key: string, body: Extract<EventBody, { type: "tool_call" | "tool_call_update" }>): void {
+    if (key === "compact:summary") {
+      const boundary = this.prepare("SELECT body FROM events WHERE session=? AND key IN (?, ?) ORDER BY seq DESC LIMIT 1")
+        .get(state.meta.nativeId, `${parent}:compact:completed`, `${parent}:compact`);
+      if (!boundary) return;
+      const event = storedEvent(JSON.parse(boundary.body as string) as HubEvent);
+      if (event.type === "tool_call" || event.type === "tool_call_update") this.event(state, `${id}:${key}`, ts, { ...body, callId: event.callId });
+      return;
+    }
+    const end = Date.parse(ts);
+    // SDK status records have no transcript boundary ID. Link the matching completion interval.
+    const callId = this.compactionForBoundary(state, end);
+    if (callId) {
+      if (body.type === "tool_call") return;
+      if (state.compaction?.callId === callId) {
+        state.compaction.boundaryId = id;
+        state.compaction.status = "completed";
+        state.compaction.endedAt ??= ts;
+      }
+      this.event(state, `${id}:${key}`, ts, { ...body, callId });
+    } else {
+      const start = new Date(end - (body.compaction?.durationMs ?? 0));
+      const at = body.type === "tool_call" && Number.isFinite(start.getTime()) ? start.toISOString() : ts;
+      this.event(state, `${id}:${key}`, at, body);
+    }
+  }
+
+  private compactionForBoundary(state: SessionState, endedAt: number): string | undefined {
+    const rows = this.prepare("SELECT body FROM events WHERE session=? AND key LIKE 'compaction:control:%:call' ORDER BY seq")
+      .iterate(state.meta.nativeId);
+    for (const row of rows) {
+      const call = JSON.parse(row.body as string) as HubEvent;
+      if (call.type !== "tool_call" || endedAt < Date.parse(call.ts) - 1000) continue;
+      const linked = this.prepare("SELECT 1 FROM events WHERE session=? AND key LIKE '%:compact:completed' AND json_extract(body, '$.callId')=? LIMIT 1")
+        .get(state.meta.nativeId, call.callId);
+      if (linked) continue;
+      const resultRow = this.prepare("SELECT body FROM events WHERE session=? AND key LIKE ? ORDER BY seq DESC LIMIT 1")
+        .get(state.meta.nativeId, `${call.callId}:result:%`);
+      const result = resultRow && JSON.parse(resultRow.body as string) as HubEvent | undefined;
+      if (result?.type === "tool_call_update" && (result.status !== "completed" || endedAt > Date.parse(result.ts) + 5000)) continue;
+      return call.callId;
+    }
+  }
+
   private hook(record: RecordValue, key: string, mtime: number): void {
     if (this.control.childPids().includes(Number(record.pid))) return;
     const id = string(record.session_id);
@@ -780,11 +1172,13 @@ export class ClaudeSource implements AgentSource {
     const ts = timestamp(record.agenthub_received_at ?? record.wheelhouse_received_at ?? record.agent_hub_received_at, mtime);
     const at = Date.parse(ts);
     const mode = permissionMode(record.permission_mode);
+    if (!state.lastHookReceivedAt || ts > state.lastHookReceivedAt) state.lastHookReceivedAt = ts;
     if (mode) state.meta.details = mergeDetails(state.meta.details, { permissionMode: mode, updatedAt: ts });
     if (name === "SessionEnd") state.terminalEndedAt = Math.max(state.terminalEndedAt ?? 0, at);
     if (name === "SessionStart") state.terminalStartedAt = Math.max(state.terminalStartedAt ?? 0, at);
     const prompt = realPrompt(string(record.prompt) || string(record.prompt_text) || string(record.message)).trim();
     if (name === "UserPromptSubmit" && (record.prompt === undefined || prompt) && (!state.meta.lastPromptAt || ts > state.meta.lastPromptAt)) state.meta.lastPromptAt = ts;
+    if (name === "UserPromptSubmit" && (record.prompt === undefined || prompt) && (!state.meta.lastTurnStartedAt || ts > state.meta.lastTurnStartedAt)) state.meta.lastTurnStartedAt = ts;
     if (name === "UserPromptSubmit" && prompt || name === "PreToolUse" && string(record.tool_use_id)) state.meta.empty = false;
     if (string(record.cwd)) state.meta.cwd = string(record.cwd);
     if (string(record.transcript_path).endsWith(".jsonl") && !string(record.transcript_path).includes(`${sep}subagents${sep}`)) state.transcriptPath = resolve(string(record.transcript_path));
@@ -809,7 +1203,7 @@ export class ClaudeSource implements AgentSource {
     if (name === "PreToolUse" && callId) {
       const tool = string(record.tool_name) || "Tool";
       trackTasks(state.meta, { type: "assistant", message: { content: [{ type: "tool_use", id: callId, name: tool, input: record.tool_input }] } }, ts, state);
-      this.event(state, `tool:${callId}`, ts, { type: "tool_call", callId, name: tool, title: toolTitle(tool, record.tool_input), input: boundedRaw(record.tool_input ?? {}) }, record);
+      this.event(state, `tool:${callId}`, ts, { type: "tool_call", callId, name: tool, title: toolTitle(tool, record.tool_input), input: boundedRaw(record.tool_input ?? {}), ...(questionTool(tool) ? { questions: approvalQuestions(record.tool_input) } : {}) }, record);
     }
     if (name === "PostToolUse" && callId) {
       const response = record.tool_response;

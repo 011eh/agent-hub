@@ -21,8 +21,102 @@ export async function processStarts(pids: number[]): Promise<Record<string, stri
 
 export async function lockStates(paths: string[]): Promise<Record<string, "held" | "free" | "unknown">> {
   if (!paths.length || process.platform !== "win32") return {};
-  const encoded = Buffer.from(JSON.stringify(paths)).toString("base64");
-  return await powershell(`$paths = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')) | ConvertFrom-Json; $r = @{}; foreach ($p in $paths) { try { $f = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); $f.Dispose(); $r[$p] = 'free' } catch { $c = $_.Exception.GetBaseException().HResult -band 65535; if ($c -eq 32) { $r[$p] = 'held' } elseif ($c -eq 2 -or $c -eq 3) { $r[$p] = 'free' } else { $r[$p] = 'unknown' } } }; ConvertTo-Json -Compress -InputObject $r`) as Record<string, "held" | "free" | "unknown">;
+  const result: Record<string, "held" | "free" | "unknown"> = {};
+  for (const batch of chunkLockPaths(paths)) {
+    try {
+      const encoded = Buffer.from(JSON.stringify(batch)).toString("base64");
+      const states = await powershell(`$paths = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')) | ConvertFrom-Json; $r = @{}; foreach ($p in $paths) { try { $f = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); $f.Dispose(); $r[$p] = 'free' } catch { $c = $_.Exception.GetBaseException().HResult -band 65535; if ($c -eq 32) { $r[$p] = 'held' } elseif ($c -eq 2 -or $c -eq 3) { $r[$p] = 'free' } else { $r[$p] = 'unknown' } } }; ConvertTo-Json -Compress -InputObject $r`) as Record<string, "held" | "free" | "unknown">;
+      Object.assign(result, states);
+    } catch {
+      for (const path of batch) result[path] = "unknown";
+    }
+  }
+  return result;
+}
+
+export function chunkLockPaths(paths: string[]): string[][] {
+  const chunks: string[][] = [];
+  for (let index = 0; index < paths.length; index += 40) chunks.push(paths.slice(index, index + 40));
+  return chunks;
+}
+
+export interface CodexLockProcess {
+  pid: number;
+  source?: "cli" | "exec" | "other";
+}
+
+// Restart Manager reports users of the file. Attribute the lock only when it finds one process.
+const lockProcessInterop = String.raw`
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class CodexLockOwners {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct ProcessInfo {
+    public int Pid;
+    public System.Runtime.InteropServices.ComTypes.FILETIME Start;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string AppName;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string Service;
+    public uint Type, Status, Session;
+    [MarshalAs(UnmanagedType.Bool)] public bool Restartable;
+  }
+  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+  private static extern int RmStartSession(out uint handle, int flags, StringBuilder key);
+  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+  private static extern int RmRegisterResources(uint handle, uint count, string[] files, uint processes, IntPtr processList, uint services, IntPtr serviceList);
+  [DllImport("rstrtmgr.dll")]
+  private static extern int RmGetList(uint handle, out uint needed, ref uint count, [In, Out] ProcessInfo[] apps, out uint reasons);
+  [DllImport("rstrtmgr.dll")]
+  private static extern int RmEndSession(uint handle);
+
+  public static int Find(string path) {
+    uint handle, needed, count = 0, reasons;
+    if (RmStartSession(out handle, 0, new StringBuilder(33)) != 0) return 0;
+    try {
+      if (RmRegisterResources(handle, 1, new[] { path }, 0, IntPtr.Zero, 0, IntPtr.Zero) != 0) return 0;
+      const int MoreData = 234;
+      if (RmGetList(handle, out needed, ref count, null, out reasons) != MoreData || needed != 1) return 0;
+      count = needed;
+      var apps = new ProcessInfo[count];
+      return RmGetList(handle, out needed, ref count, apps, out reasons) == 0 && count == 1 ? apps[0].Pid : 0;
+    } finally { RmEndSession(handle); }
+  }
+}
+`;
+
+export async function codexLockProcesses(paths: string[]): Promise<Record<string, CodexLockProcess>> {
+  const result: Record<string, CodexLockProcess> = {};
+  if (process.platform !== "win32") return result;
+  for (const batch of chunkLockPaths(paths)) {
+    try {
+      const encoded = Buffer.from(JSON.stringify(batch)).toString("base64");
+      Object.assign(result, await powershell(String.raw`
+Add-Type -TypeDefinition @'
+${lockProcessInterop}
+'@
+$paths = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')) | ConvertFrom-Json
+$owners = @{}
+foreach ($path in $paths) {
+  $ownerPid = [CodexLockOwners]::Find($path)
+  if ($ownerPid -gt 0) { $owners[$path] = @{ pid = $ownerPid } }
+}
+$filter = ($owners.Values | ForEach-Object { "ProcessId = $($_.pid)" } | Sort-Object -Unique) -join " OR "
+if ($filter) {
+  $modes = @{}
+  Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq "codex.exe" } | ForEach-Object {
+    if ($_.CommandLine -match '^(?:"[^"]+"|\S+)\s+(?:exec|e)(?:\s|$)') { $modes[[int]$_.ProcessId] = "exec" }
+    elseif ($_.CommandLine -match '^(?:"[^"]+"|\S+)\s+(?:resume|fork)(?:\s|$)') { $modes[[int]$_.ProcessId] = "cli" }
+    elseif ($_.CommandLine -match '^(?:"[^"]+"|\S+)\s+(?:app-server|mcp-server)(?:\s|$)') { $modes[[int]$_.ProcessId] = "other" }
+  }
+  foreach ($owner in $owners.Values) {
+    if ($modes.ContainsKey($owner.pid)) { $owner.source = $modes[$owner.pid] }
+  }
+}
+ConvertTo-Json -Compress -InputObject $owners
+`));
+    } catch { /* Process attribution is optional. */ }
+  }
+  return result;
 }
 
 export interface ClaudeTerminalOptions {
@@ -76,15 +170,31 @@ export class ClaudeTerminals {
   }
 }
 
-export async function codexTerminals(homeDir: string, ids: string[], loaded: Set<string> | undefined, probe = lockStates, platform = process.platform): Promise<Map<string, TerminalState>> {
+export async function codexTerminals(homeDir: string, ids: string[], loaded: Set<string> | (() => Promise<Set<string>>) | undefined, probe = lockStates, platform = process.platform): Promise<Map<string, TerminalState>> {
+  if (!ids.length) return new Map();
   if (platform !== "win32") return new Map(ids.map(id => [id, { state: "unknown" }]));
-  const paths = ids.map(id => join(homeDir, "thread-writer-locks", `${id}.lock`));
-  let states: Awaited<ReturnType<typeof lockStates>>;
-  try { states = await probe(paths); } catch { states = {}; }
-  return new Map<string, TerminalState>(ids.map((id, index): [string, TerminalState] => {
-    const state = states[paths[index]!];
+  const lockDir = join(homeDir, "thread-writer-locks");
+  let names: string[];
+  try { names = await readdir(lockDir); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return new Map(ids.map(id => [id, { state: "unknown" }]));
+    names = [];
+  }
+  const present = new Set(names);
+  const paths = ids.filter(id => present.has(`${id}.lock`)).map(id => join(lockDir, `${id}.lock`));
+  let states: Awaited<ReturnType<typeof lockStates>> = {};
+  if (paths.length) {
+    try { states = await probe(paths); } catch { states = {}; }
+  }
+  let appServerThreads = typeof loaded === "function" ? undefined : loaded;
+  if (typeof loaded === "function" && Object.values(states).includes("held")) {
+    try { appServerThreads = await loaded(); } catch { /* Held locks still require protection. */ }
+  }
+  return new Map<string, TerminalState>(ids.map((id): [string, TerminalState] => {
+    if (!present.has(`${id}.lock`)) return [id, { state: "closed" }];
+    const state = states[join(lockDir, `${id}.lock`)];
     if (state === "free") return [id, { state: "closed" }];
-    if (state === "held") return [id, loaded?.has(id) ? { state: "closed", holder: "app-server" } : loaded ? { state: "open", holder: "other" } : { state: "unknown" }];
+    if (state === "held") return [id, appServerThreads?.has(id) ? { state: "closed", holder: "app-server" } : { state: "open", holder: "other" }];
     return [id, { state: "unknown" }];
   }));
 }

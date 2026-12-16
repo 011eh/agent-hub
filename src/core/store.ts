@@ -2,10 +2,11 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import type { AgentSource, HubEvent, Job, JobState, Page, SessionMeta, SessionStatus, SourceSettings } from "../model/index.ts";
-import { McpSessionUsage } from "./observability.ts";
+import type { AgentSource, HubEvent, Job, JobState, Page, SessionMeta, SessionStatus, SourceSettings, UncollectedCodexResult } from "../model/index.ts";
+import { McpSessionUsage, log } from "./observability.ts";
 import { controlSettings, prefixedPrompt } from "./inputs.ts";
 import { publicSession } from "../model/tasks.ts";
+import { storedSubagentMessage } from "../model/subagent-messages.ts";
 
 // Same result as text.replace(/(?:[A-Za-z]:[\\/]|\/(?:[^\s<>"']+\/)+)[^\r\n<>"']*?\.output/g, "[task output]") in linear
 // time: that pattern's nested quantifier backtracks exponentially on long slash-separated text and blocked the event loop.
@@ -78,7 +79,19 @@ export class HubStore {
       source.control?.configure?.({ idleMinutes: settings.claudeIdleMinutes ?? 30 });
     }
   }
-  sourceDiagnostics() { return [...this.sources.values()].flatMap(source => source.diagnostics?.() ?? []); }
+  sourceDiagnostics() {
+    return [...this.sources.values()].flatMap(source => {
+      const diagnostics = source.diagnostics?.();
+      return Array.isArray(diagnostics) ? diagnostics : [];
+    });
+  }
+  claudeDiagnostics() {
+    const diagnostics = this.sources.get("claude")?.diagnostics?.();
+    return Array.isArray(diagnostics) ? undefined : diagnostics;
+  }
+  codexDiagnostics() {
+    return this.sources.get("codex")?.codexHealth?.();
+  }
   private observeMcp(event: HubEvent): void {
     for (const sessionId of this.mcpUsage.observe(event)) {
       const meta = this.sessions.get(sessionId);
@@ -89,14 +102,35 @@ export class HubStore {
       this.metadataJson.set(sessionId, JSON.stringify(next));
       this.notifySession(next, meta.status);
     }
+    if (event.type !== "tool_call" || !/(?:^|__)get_job$/.test(event.name) ||
+      !(/^mcp__(?:agenthub|wheelhouse|agent-hub)__/.test(event.name) || ["agenthub", "wheelhouse", "agent-hub"].includes(event.server ?? ""))) return;
+    const input = event.input as { id?: unknown; json?: unknown } | null | undefined;
+    let id = typeof input?.id === "string" ? input.id : undefined;
+    if (!id && typeof input?.json === "string") {
+      try {
+        const parsed = JSON.parse(input.json) as { id?: unknown };
+        if (typeof parsed.id === "string") id = parsed.id;
+      } catch { /* tool input may be truncated */ }
+    }
+    if (!id) return;
+    const job = this.getJob(id);
+    if (!job || job.parentSessionId !== event.sessionId || !["completed", "failed", "cancelled"].includes(job.state) || !job.endedAt) return;
+    const readAt = Date.parse(event.ts), endedAt = Date.parse(job.endedAt);
+    if (!Number.isFinite(readAt) || readAt < endedAt) return;
+    this.markJobReport(id, "read", undefined, event.ts);
   }
   readonly sessions = new Map<string, SessionMeta>();
   private sessionParents = new Map<string, string>();
   private sessionSettings = new Map<string, SessionMeta["controlSettings"]>();
+  private persistedTurnMarkers = new Map<string, Pick<SessionMeta, "lastTurnMarker" | "lastTurnMarkerAt">>();
+  private persistedTurnStarts = new Map<string, string>();
+  private codexResultLinks = new Map<string, { job: string; parentId: string; tag?: string; nativeId?: string }>();
+  private codexResults = new Map<string, UncollectedCodexResult[]>();
   private states = new Map<string, SessionState>();
   private sources: Map<string, AgentSource>;
   private listeners = new Set<(event: HubEvent) => void>();
   private sessionListeners = new Set<SessionListener>();
+  private sessionRemovalListeners = new Set<(sessionId: string) => void>();
   private jobListeners = new Set<(job: Job) => void>();
   private metadataJson = new Map<string, string>();
   private legacyHistory = new Set<string>();
@@ -118,6 +152,8 @@ export class HubStore {
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, meta TEXT NOT NULL, seq INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS codex_result_actions (job TEXT PRIMARY KEY, dispatch_id TEXT, accepted INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS codex_result_dispatch ON codex_result_actions(dispatch_id);
       CREATE TABLE IF NOT EXISTS session_images (session_id TEXT NOT NULL, idx INTEGER NOT NULL, path TEXT NOT NULL, event_seq INTEGER NOT NULL, slot INTEGER NOT NULL,
         PRIMARY KEY(session_id, idx), UNIQUE(session_id, event_seq, slot));
       CREATE INDEX IF NOT EXISTS job_states ON jobs(state);
@@ -134,19 +170,33 @@ export class HubStore {
     for (const row of this.prepare("SELECT meta, seq FROM sessions").all()) {
       const meta = JSON.parse(row.meta as string) as SessionMeta;
       delete meta.mcpUsage;
+      delete meta.uncollectedCodexResults;
+      if (meta.lastTurnStartedAt) this.persistedTurnStarts.set(meta.sessionId, meta.lastTurnStartedAt);
       if (!meta.subagentOf) delete meta.parentSessionId;
       if (this.sources.get(meta.kind)?.durableHistory) {
+        if (meta.lastTurnMarker && meta.lastTurnMarkerAt) {
+          this.persistedTurnMarkers.set(meta.sessionId, { lastTurnMarker: meta.lastTurnMarker, lastTurnMarkerAt: meta.lastTurnMarkerAt });
+        }
+        meta.stale = true;
+        meta.staleReason = "cached";
+        meta.loaded = false;
+        meta.capabilities = { ...meta.capabilities, liveDelta: false, control: false };
+        delete meta.pendingApprovals;
+        delete meta.pendingAsyncQuestion;
+        delete meta.terminal;
         // Older hubs duplicated adapter history here and allocated a second seq.
         this.legacyHistory.add(meta.sessionId);
-        continue;
       }
       if (this.sources.size && !this.sources.has(meta.kind)) continue;
       this.sessions.set(meta.sessionId, meta);
-      this.metadataJson.set(meta.sessionId, row.meta as string);
+      this.metadataJson.set(meta.sessionId, meta.staleReason === "cached" ? JSON.stringify(meta) : row.meta as string);
       const seq = Number(row.seq);
       this.states.set(meta.sessionId, { seq, ring: [], ringFloor: seq });
     }
-    this.flushTimer = setInterval(() => this.flush(), 250);
+    this.flushTimer = setInterval(() => {
+      try { this.flush(); }
+      catch (error) { log.error("core", `Store flush failed. ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`); }
+    }, 250);
     this.flushTimer.unref();
   }
 
@@ -160,23 +210,69 @@ export class HubStore {
 
   source(kind: string): AgentSource | undefined { return this.sources.get(kind); }
 
-  saveJob(job: Job): void {
+  reconcileSource(kind: string, sessionIds: ReadonlySet<string>): void {
+    for (const [id, meta] of this.sessions) {
+      if (meta.kind !== kind || sessionIds.has(id)) continue;
+      this.prepare("DELETE FROM sessions WHERE id=?").run(id);
+      this.sessions.delete(id);
+      this.metadataJson.delete(id);
+      this.states.delete(id);
+      this.persistedTurnMarkers.delete(id);
+      this.persistedTurnStarts.delete(id);
+      this.codexResults.delete(id);
+      for (const listener of this.sessionRemovalListeners) listener(id);
+    }
+  }
+
+  saveJob(job: Job, codexResults?: string[]): void {
     const { queueOrder: _queueOrder, ...body } = job;
-    const row = this.prepare("INSERT INTO jobs VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, body=excluded.body RETURNING rowid")
+    const save = () => this.prepare("INSERT INTO jobs VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, body=excluded.body RETURNING rowid")
       .get(job.id, job.state, JSON.stringify(body))!;
+    let row;
+    if (codexResults?.length) {
+      row = this.transaction(() => {
+        const stored = save();
+        for (const result of codexResults) this.prepare("INSERT OR REPLACE INTO codex_result_actions VALUES (?, ?, 0)").run(result, job.id);
+        return stored;
+      });
+    } else row = save();
     const meta = job.sessionId ? this.sessions.get(job.sessionId) : undefined;
     if (job.sessionId) {
       const settings = {};
-      for (const saved of this.listJobs(undefined, Number.MAX_SAFE_INTEGER).reverse()) if (saved.sessionId === job.sessionId) Object.assign(settings, controlSettings(saved));
+      for (const saved of this.listSessionJobs(job.sessionId).reverse()) Object.assign(settings, controlSettings(saved));
       this.sessionSettings.set(job.sessionId, settings);
     }
     if (meta) this.upsertSession(meta);
     for (const listener of this.jobListeners) listener(structuredClone({ ...job, queueOrder: Number(row.rowid) }));
   }
 
+  markJobReport(id: string, state: NonNullable<Job["parentReportState"]>, reportJobId?: string, at = new Date().toISOString()): Job | undefined {
+    const job = this.getJob(id);
+    if (!job) return;
+    job.parentReportState = state;
+    if (reportJobId) job.parentReportJobId = reportJobId;
+    if (state === "read") job.parentResultReadAt = at;
+    if (state !== "reminder") delete job.parentReportWaitForTerminalClose;
+    this.saveJob(job);
+    if (state === "read" && job.parentSessionId) {
+      const parent = this.sessions.get(job.parentSessionId);
+      if (parent) this.notifySession(parent, parent.status);
+    }
+    return this.getJob(id);
+  }
+
   getJob(id: string): Job | undefined {
     const row = this.prepare("SELECT rowid, body FROM jobs WHERE id=?").get(id);
     return row ? readJob(row) : undefined;
+  }
+
+  jobByClientRequestId(id: string): Job | undefined {
+    const row = this.prepare("SELECT rowid, body FROM jobs WHERE json_extract(body, '$.clientRequestId')=? ORDER BY rowid DESC LIMIT 1").get(id);
+    return row ? readJob(row) : undefined;
+  }
+
+  hasJobCwd(cwd: string): boolean {
+    return !!this.prepare("SELECT 1 FROM jobs WHERE json_extract(body, '$.cwd')=? LIMIT 1").get(cwd);
   }
 
   listJobs(state?: JobState, limit = 100): Job[] {
@@ -185,6 +281,19 @@ export class HubStore {
       ? this.prepare("SELECT rowid, body FROM jobs ORDER BY rowid DESC LIMIT ?").all(limit)
       : this.prepare("SELECT rowid, body FROM jobs WHERE state=? ORDER BY rowid DESC LIMIT ?").all(state, limit);
     return rows.map(readJob);
+  }
+
+  jobResultReminders(): Job[] {
+    return this.prepare("SELECT rowid, body FROM jobs WHERE json_extract(body, '$.parentReportState')='reminder' ORDER BY rowid DESC").all().map(readJob);
+  }
+
+  listChildJobs(parentSessionId: string): Job[] {
+    return this.prepare("SELECT rowid, body FROM jobs WHERE json_extract(body, '$.parentSessionId')=? ORDER BY rowid DESC").all(parentSessionId).map(readJob);
+  }
+
+  /** Jobs of one session, newest first, without parsing every job in the table. */
+  listSessionJobs(sessionId: string): Job[] {
+    return this.prepare("SELECT rowid, body FROM jobs WHERE json_extract(body, '$.sessionId') = ? ORDER BY rowid DESC").all(sessionId).map(readJob);
   }
 
   subscribeJobs(listener: (job: Job) => void): () => void {
@@ -220,19 +329,76 @@ export class HubStore {
     if (child) this.upsertSession({ ...child, parentSessionId: parentId });
   }
 
+  recordCodexResultLink(job: string, parentId: string, tag?: string, nativeId?: string): void {
+    this.codexResultLinks.set(job, { job, parentId, tag, nativeId });
+  }
+
+  knownCodexResultLinks() { return [...this.codexResultLinks.values()]; }
+
+  codexResultHandled(job: string): boolean {
+    return !!this.prepare(`SELECT 1 FROM codex_result_actions a LEFT JOIN jobs d ON d.id=a.dispatch_id
+      WHERE a.job=? AND (a.accepted=1 OR d.state IN ('queued','running','completed'))`).get(job);
+  }
+
+  dismissCodexResults(jobs: string[]): void {
+    this.transaction(() => {
+      for (const job of jobs) this.prepare("INSERT OR REPLACE INTO codex_result_actions VALUES (?, NULL, 1)").run(job);
+    });
+  }
+
+  acceptCodexResultContinuation(id: string): void {
+    this.prepare("UPDATE codex_result_actions SET accepted=1 WHERE dispatch_id=? AND accepted=0").run(id);
+  }
+
+  setUncollectedCodexResults(sessionId: string, results: UncollectedCodexResult[]): void {
+    const meta = this.sessions.get(sessionId);
+    if (!meta || JSON.stringify(meta.uncollectedCodexResults ?? []) === JSON.stringify(results)) return;
+    if (results.length) this.codexResults.set(sessionId, results);
+    else this.codexResults.delete(sessionId);
+    this.upsertSession({ ...meta, uncollectedCodexResults: results.length ? results : undefined });
+  }
+
   upsertSession(meta: SessionMeta): void {
+    const previousStart = this.persistedTurnStarts.get(meta.sessionId);
+    const start = meta.lastTurnStartedAt ? Date.parse(meta.lastTurnStartedAt) : NaN;
+    if (Number.isFinite(start) && (!previousStart || start > Date.parse(previousStart))) {
+      this.persistedTurnStarts.set(meta.sessionId, new Date(start).toISOString());
+    }
+    const lastTurnStartedAt = this.persistedTurnStarts.get(meta.sessionId);
+    const uncollectedCodexResults = this.codexResults.get(meta.sessionId);
+    if (lastTurnStartedAt !== meta.lastTurnStartedAt || uncollectedCodexResults !== meta.uncollectedCodexResults) {
+      meta = { ...meta, lastTurnStartedAt, uncollectedCodexResults };
+    }
     if (this.sessionSettings.has(meta.sessionId)) meta = { ...meta, controlSettings: this.sessionSettings.get(meta.sessionId) };
+    // The first source snapshot replaces the restored row, including omitted optional fields.
+    const stored = this.sessions.get(meta.sessionId);
+    const previous = stored?.staleReason === "cached" && meta.staleReason !== "cached" ? undefined : stored;
+    if (!this.sources.get(meta.kind)?.durableHistory && previous?.updatedAt && meta.updatedAt && previous.updatedAt > meta.updatedAt) return;
+    if (meta.status === "running" || meta.status === "compacting" || meta.status === "waiting_approval") {
+      this.persistedTurnMarkers.delete(meta.sessionId);
+      meta = { ...meta, lastTurnMarker: undefined, lastTurnMarkerAt: undefined };
+    } else if (!meta.lastTurnMarker) {
+      const persistedMarker = this.persistedTurnMarkers.get(meta.sessionId);
+      if (persistedMarker && (!meta.lastPromptAt || persistedMarker.lastTurnMarkerAt! >= meta.lastPromptAt)) meta = { ...meta, ...persistedMarker };
+    }
     const parentSessionId = this.sessionParents.get(meta.sessionId);
     if (parentSessionId) meta = { ...meta, parentSessionId };
     const usage = this.mcpUsage.get(meta.sessionId);
     if (usage) meta = { ...meta, mcpUsage: { lastCall: usage.lastCall, count: usage.count, call: usage.call, seq: usage.seq } };
     if (meta.sessionId !== `${meta.machine}:${meta.kind}:${meta.nativeId}`) throw new Error("Invalid session identity");
-    const previous = this.sessions.get(meta.sessionId);
     const encoded = JSON.stringify(meta);
     if (this.metadataJson.get(meta.sessionId) === encoded) return;
-    const current = !this.sources.get(meta.kind)?.durableHistory && previous?.updatedAt && meta.updatedAt && previous.updatedAt > meta.updatedAt
-      ? previous
-      : { ...previous, ...structuredClone(meta), updatedAt: meta.updatedAt ?? previous?.updatedAt };
+    const current = { ...previous, ...structuredClone(meta), updatedAt: meta.updatedAt ?? previous?.updatedAt };
+    if (meta.status !== "error") current.lastError = undefined;
+    if (meta.status === "running" || meta.status === "compacting" || meta.status === "waiting_approval") {
+      current.lastTurnMarker = undefined;
+      current.lastTurnMarkerAt = undefined;
+    }
+    else if (!meta.lastTurnMarker && previous?.lastTurnMarker && previous.lastTurnMarkerAt &&
+      (!meta.lastPromptAt || previous.lastTurnMarkerAt >= meta.lastPromptAt)) {
+      current.lastTurnMarker = previous.lastTurnMarker;
+      current.lastTurnMarkerAt = previous.lastTurnMarkerAt;
+    }
     const state = this.states.get(meta.sessionId) ?? { seq: 0, ring: [], ringFloor: 0 };
     this.saveMeta(current, state.seq);
     this.sessions.set(meta.sessionId, current);
@@ -247,7 +413,8 @@ export class HubStore {
   }
 
   private saveMeta(meta: SessionMeta, seq: number): void {
-    const { mcpUsage: _transientUsage, parentSessionId: _recordedParent, ...persistentMeta } = meta;
+    if (meta.staleReason === "cached") return;
+    const { mcpUsage: _transientUsage, parentSessionId: _recordedParent, uncollectedCodexResults: _externalResults, ...persistentMeta } = meta;
     if (meta.subagentOf) Object.assign(persistentMeta, { parentSessionId: meta.parentSessionId });
     this.prepare("INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET meta=excluded.meta, seq=excluded.seq")
       .run(meta.sessionId, JSON.stringify(persistentMeta), seq);
@@ -264,7 +431,21 @@ export class HubStore {
     if (!Number.isSafeInteger(event.seq)) throw new Error("Invalid event sequence");
     this.observeMcp(event);
     const updatedMeta = { ...this.sessions.get(event.sessionId)!, updatedAt: meta.updatedAt && meta.updatedAt > event.ts ? meta.updatedAt : event.ts };
-    if (!durableSource && event.type === "status_changed") {
+    const currentTurnEvent = event.type === "status_changed" &&
+      (!meta.lastPromptAt || event.ts >= meta.lastPromptAt) &&
+      (!meta.lastTurnMarkerAt || event.ts >= meta.lastTurnMarkerAt);
+    if (currentTurnEvent) {
+      if (event.status === "running") {
+        updatedMeta.lastTurnMarker = undefined;
+        updatedMeta.lastTurnMarkerAt = undefined;
+        this.persistedTurnMarkers.delete(event.sessionId);
+      } else if (event.marker) {
+        updatedMeta.lastTurnMarker = event.marker;
+        updatedMeta.lastTurnMarkerAt = event.ts;
+        if (durableSource) this.persistedTurnMarkers.set(event.sessionId, { lastTurnMarker: event.marker, lastTurnMarkerAt: event.ts });
+      }
+    }
+    if (!durableSource && currentTurnEvent) {
       updatedMeta.status = event.status;
       if (event.status === "error") updatedMeta.lastError = { message: event.error || "Turn failed", at: event.ts };
       else if (event.status === "running" || event.status === "idle") updatedMeta.lastError = undefined;
@@ -303,9 +484,9 @@ export class HubStore {
     return event;
   }
 
-  private transaction(action: () => void): void {
+  private transaction<T>(action: () => T): T {
     this.db.exec("BEGIN");
-    try { action(); this.db.exec("COMMIT"); }
+    try { const result = action(); this.db.exec("COMMIT"); return result; }
     catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
 
@@ -316,14 +497,22 @@ export class HubStore {
 
   flush(): void {
     if (!this.pending.size) return;
-    this.transaction(() => {
-      for (const snapshot of this.pending.values()) {
-        if (snapshot.type !== "message") continue;
-        this.writeEvent(snapshot, snapshot.itemId);
-        this.saveMeta(this.sessions.get(snapshot.sessionId)!, this.states.get(snapshot.sessionId)!.seq);
-      }
-    });
-    this.pending.clear();
+    try {
+      this.transaction(() => {
+        for (const snapshot of this.pending.values()) {
+          if (snapshot.type !== "message") continue;
+          const meta = this.sessions.get(snapshot.sessionId);
+          const state = this.states.get(snapshot.sessionId);
+          if (!meta || !state) continue;
+          this.writeEvent(snapshot, snapshot.itemId);
+          this.saveMeta(meta, state.seq);
+        }
+      });
+    }
+    finally {
+      // A failing batch must not be retried every 250ms forever.
+      this.pending.clear();
+    }
   }
 
   async readEvents(sessionId: string, since = 0, requestedLimit = 100): Promise<Page<HubEvent>> {
@@ -358,7 +547,7 @@ export class HubStore {
     const rows = this.prepare("SELECT body FROM events WHERE session_id=? AND seq<? ORDER BY seq DESC LIMIT ?")
       .all(sessionId, before, limit + 1);
     if (rows.length > limit) {
-      const items = rows.slice(0, limit).reverse().map(row => JSON.parse(row.body as string) as HubEvent);
+      const items = rows.slice(0, limit).reverse().map(row => this.historyEvent(JSON.parse(row.body as string) as HubEvent));
       return { items, nextCursor: items[0]?.seq ?? before, hasMore: rows.length > limit };
     }
     let all: HubEvent[] = [];
@@ -377,13 +566,17 @@ export class HubStore {
       merged.set(event.seq, event);
     }
     const ordered = [...merged.values()].sort((a, b) => a.seq - b.seq);
-    const items = ordered.slice(-limit);
+    const items = ordered.slice(-limit).map(event => this.historyEvent(event));
     return { items, nextCursor: items[0]?.seq ?? before, hasMore: ordered.length > limit };
   }
 
   private page(events: HubEvent[], since: number, limit: number): Page<HubEvent> {
-    const items = events.slice(0, limit);
+    const items = events.slice(0, limit).map(event => this.historyEvent(event));
     return { items, nextCursor: items.at(-1)?.seq ?? since, hasMore: events.length > limit };
+  }
+
+  private historyEvent(event: HubEvent): HubEvent {
+    return this.sessions.get(event.sessionId)?.kind === "codex" ? storedSubagentMessage(event) : event;
   }
 
   subscribe(listener: (event: HubEvent) => void): () => void {
@@ -391,7 +584,8 @@ export class HubStore {
     return () => { this.listeners.delete(listener); };
   }
 
-  publicEvent(input: HubEvent): HubEvent {
+  publicEvent(input: HubEvent, registerImagePaths = true): HubEvent {
+    input = this.historyEvent(input);
     const paths = this.sessions.get(input.sessionId)?.tasks?.map(task => task.outputPath).filter((path): path is string => !!path) ?? [];
     const encoded = JSON.stringify(input, (key, value: unknown) => {
       if (["outputPath", "outputFile", "output_file", "output-file"].includes(key)) return undefined;
@@ -402,11 +596,27 @@ export class HubStore {
     input = JSON.parse(encoded) as HubEvent;
     if (input.type !== "message" || input.role !== "user") return input;
     const event = structuredClone(input);
-    const job = this.listJobs(undefined, Number.MAX_SAFE_INTEGER).find(job => job.sessionId === event.sessionId && job.items?.length && Date.parse(job.startedAt ?? job.createdAt) <= Date.parse(event.ts) + 1000 && (event.text === job.prompt || event.text === prefixedPrompt(job.prompt, job.items, job.kind === "claude")));
-    if (job?.items) {
-      event.files ??= job.items.filter(item => item.type === "file").map(item => ({ name: item.name, path: item.path }));
-      event.images ??= job.items.filter(item => item.type === "image").map(item => ({ src: item.path }));
+    const eligibleJobs = this.listSessionJobs(event.sessionId).filter(job =>
+      Date.parse(job.startedAt ?? job.createdAt) <= Date.parse(event.ts) + 1000);
+    const mergedJobs = new Map<string, Job[]>();
+    for (const job of [...eligibleJobs].reverse()) {
+      if (!job.mergedInto) continue;
+      const members = mergedJobs.get(job.mergedInto) ?? [];
+      members.push(job);
+      mergedJobs.set(job.mergedInto, members);
     }
+    for (const job of eligibleJobs) {
+      if (job.mergedInto) continue;
+      const members = [job, ...mergedJobs.get(job.id) ?? []];
+      const items = members.flatMap(member => member.items ?? []);
+      if (!items.length) continue;
+      const prompt = members.map(member => member.prompt).join("\n\n");
+      if (event.text !== prompt && event.text !== prefixedPrompt(prompt, items, job.kind === "claude")) continue;
+      event.files ??= items.filter(item => item.type === "file").map(item => ({ name: item.name, path: item.path }));
+      event.images ??= items.filter(item => item.type === "image").map(item => ({ src: item.path }));
+      break;
+    }
+    if (!registerImagePaths) return event;
     event.images = event.images?.map((image, slot) => {
       if (!isAbsolute(image.src) || image.src.startsWith("/api/")) return image;
       let row = this.prepare("SELECT idx FROM session_images WHERE session_id=? AND event_seq=? AND slot=?").get(event.sessionId, event.seq, slot);
@@ -437,11 +647,17 @@ export class HubStore {
     return () => { this.sessionListeners.delete(listener); };
   }
 
+  subscribeSessionRemovals(listener: (sessionId: string) => void): () => void {
+    this.sessionRemovalListeners.add(listener);
+    return () => { this.sessionRemovalListeners.delete(listener); };
+  }
+
   close(): void {
     clearInterval(this.flushTimer);
     this.flush();
     this.listeners.clear();
     this.sessionListeners.clear();
+    this.sessionRemovalListeners.clear();
     this.jobListeners.clear();
     this.db.close();
   }

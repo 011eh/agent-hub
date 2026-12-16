@@ -1,7 +1,9 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
-import { dirname, extname, resolve, sep } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { realpath, stat } from "node:fs/promises";
+import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import type { HubConfig } from "../config.ts";
 import { configDefaults, parseListen, validateConfig } from "../config.ts";
@@ -12,7 +14,7 @@ import { PeerManager, PeerUnavailable } from "../lan/peers.ts";
 import { EventStreams } from "./streams.ts";
 import type { SourceHealth } from "../core/runtime.ts";
 import { ListenerError } from "./listen-error.ts";
-import { listenerRejection } from "./origin.ts";
+import { listenerHostname, listenerRejection } from "./origin.ts";
 import { handleMcpRequest } from "../mcp/http.ts";
 import { hubLogger, McpCallLog, redact } from "../core/observability.ts";
 import { hostname } from "node:os";
@@ -20,10 +22,13 @@ import { mcpToolDescriptions } from "../mcp/server.ts";
 import { readFileSync } from "node:fs";
 import { clientSettings, saveSettings, settingsView, SettingsError } from "../core/settings.ts";
 import type { PeerTestResult } from "../model/system.ts";
-import { ControlError } from "../model/index.ts";
+import { ControlError, type Job } from "../model/index.ts";
 import { JobRunner } from "../core/jobs.ts";
+import { CodexResultNotices, defaultCodexResultCommand } from "../core/codex-results.ts";
+import { conversationMarkdown, exportContentHeader, exportFilename, formatExportEvent, sessionExportHeader, type ExportContent } from "../core/session-export.ts";
 import { ComposerService } from "../core/composer.ts";
 import { imageMime } from "../core/inputs.ts";
+import type { LifecycleAction, LifecycleController } from "../core/lifecycle.ts";
 const version = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
 const startedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
 
@@ -32,6 +37,28 @@ const mime: Record<string, string> = {
   ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png",
   ".ico": "image/x-icon", ".woff2": "font/woff2",
 };
+const previewImageMime: Record<string, string> = {
+  ...imageMime,
+  ".svg": "image/svg+xml", ".bmp": "image/bmp",
+};
+const imagePreviewLimit = 20 * 1024 * 1024;
+
+function insideDirectory(path: string, cwd: string): boolean {
+  const child = relative(cwd, path);
+  return child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+}
+
+function promptFilePaths(text: string): string[] {
+  const paths: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const standalone = /^@(.+)$/.exec(line.trim());
+    if (standalone) paths.push(standalone[1]!.replace(/^(?:"(.*)"|'(.*)')$/, "$1$2"));
+    for (const match of line.matchAll(/(?:^|\s)@(?:"([^"]+)"|'([^']+)'|([^\s]+))/g)) {
+      paths.push(match[1] ?? match[2] ?? match[3]!.replace(/[),.;!?\]}]+$/, ""));
+    }
+  }
+  return paths;
+}
 const placeholder = '<!doctype html><meta charset="utf-8"><title>AgentHub</title><h1>AgentHub</h1><p>Build the frontend in web/ to display the dashboard. The API is available under /api.</p>';
 
 function json(res: ServerResponse, value: unknown, status = 200): void {
@@ -43,9 +70,17 @@ function isLoopback(address = ""): boolean {
   return address === "::1" || /^(::ffff:)?127\./.test(address);
 }
 
-function tokenMatches(req: IncomingMessage, token: string): boolean {
-  const url = new URL(req.url ?? "/", "http://localhost");
-  const supplied = /^Bearer (.+)$/i.exec(req.headers.authorization ?? "")?.[1] ?? url.searchParams.get("token") ?? "";
+const peerSettingsPath = /^\/api\/machines\/([^/]+)\/settings(?:\/(peers\/test))?$/;
+
+function tokenMatches(req: IncomingMessage, url: URL, token: string): boolean {
+  const read = req.method === "GET" || req.method === "HEAD";
+  // Existing dispatch and composer clients can also supply their token in the query.
+  const queryControl = /^\/api\/(?:jobs(?:\/|$)|sessions\/|uploads$|paths\/(?:stat|list)$)/.test(url.pathname);
+  const allowQuery = (read || queryControl) && url.pathname !== "/mcp" && url.pathname !== "/api/system/settings" && !peerSettingsPath.test(url.pathname);
+  const supplied = req.headers.authorization === undefined && allowQuery
+    ? url.searchParams.get("token")
+    : /^Bearer (.+)$/i.exec(req.headers.authorization ?? "")?.[1];
+  if (!supplied) return false;
   const expected = Buffer.from(token);
   const actual = Buffer.from(supplied);
   return expected.length > 0 && actual.length === expected.length && timingSafeEqual(expected, actual);
@@ -56,13 +91,13 @@ class RequestError extends Error {
   constructor(status: number, message: string) { super(message); this.status = status; }
 }
 
-async function readJson(req: IncomingMessage, allowEmpty = false): Promise<unknown> {
+async function readJson(req: IncomingMessage, allowEmpty = false, maxBytes = 64 * 1024): Promise<unknown> {
   if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? "")) throw new RequestError(415, "JSON required");
   let size = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 64 * 1024) throw new RequestError(413, "payload too large");
+    if (size > maxBytes) throw new RequestError(413, "payload too large");
     chunks.push(Buffer.from(chunk));
   }
   if (allowEmpty && !size) return {};
@@ -72,6 +107,7 @@ async function readJson(req: IncomingMessage, allowEmpty = false): Promise<unkno
 
 export class HubHttpServer {
   readonly jobs: JobRunner;
+  readonly codexResults: CodexResultNotices;
   private composer: ComposerService;
   private ownsJobs: boolean;
   private local?: Server;
@@ -81,25 +117,27 @@ export class HubHttpServer {
   private config: HubConfig;
   private streams: EventStreams;
   private healthProvider?: () => SourceHealth[];
+  private lifecycle?: LifecycleController;
   private store: HubStore;
-  private unsubscribePeerJobs?: () => void;
   private settingsQueue: Promise<unknown> = Promise.resolve();
   private closed = false;
   readonly peers: PeerManager;
   readonly logger = hubLogger;
   readonly mcpCalls = new McpCallLog(500, this.logger);
 
-  constructor(store: HubStore, config: HubConfig, healthProvider?: () => SourceHealth[], jobs?: JobRunner) {
+  constructor(store: HubStore, config: HubConfig, healthProvider?: () => SourceHealth[], jobs?: JobRunner, lifecycle?: LifecycleController) {
     this.store = store;
     this.config = validateConfig(config);
-    this.peers = new PeerManager(config.peers);
     this.jobs = jobs ?? new JobRunner(store, config);
+    this.codexResults = new CodexResultNotices(store, config.machine, config.codexJobsDirectory, Date.now,
+      () => config.dispatch?.codexResultCommand ?? defaultCodexResultCommand);
     this.composer = new ComposerService(store, this.jobs, config.database === ":memory:" ? resolve("data") : dirname(resolve(config.database)));
+    this.peers = new PeerManager(config.peers, path => this.composer.readUpload(path));
     this.ownsJobs = !jobs;
     this.hub = new HubAggregator(store, this.peers, config.machine, config.machineLabel, this.jobs, config.machineColor, config.machineIcon);
     this.streams = new EventStreams(store, this.peers);
-    this.unsubscribePeerJobs = this.peers.subscribe(() => {}, () => {}, job => this.streams.broadcast("job", job));
     this.healthProvider = healthProvider;
+    this.lifecycle = lifecycle;
     this.configureSources();
   }
 
@@ -121,6 +159,7 @@ export class HubHttpServer {
         this.streams.broadcast("machine", this.hub.localMachine());
       });
       await this.peers.refresh();
+      await this.codexResults.start();
       if (this.ownsJobs) this.jobs.start();
       return { port, lanPort };
     } catch (error) {
@@ -156,8 +195,30 @@ export class HubHttpServer {
         return;
       }
       const url = new URL(req.url ?? "/", "http://localhost");
+      if (lan) res.setHeader("Referrer-Policy", "no-referrer");
+      if (url.pathname.startsWith("/api/") || url.pathname === "/mcp") {
+        if (lan && !tokenMatches(req, url, this.config.lan!.token)) {
+          res.setHeader("WWW-Authenticate", 'Bearer realm="AgentHub"');
+          json(res, { error: "unauthorized" }, 401);
+          return;
+        }
+        if (!lan && !isLoopback(req.socket.remoteAddress)) { json(res, { error: "forbidden" }, 403); return; }
+        // Forwarded requests use the destination peer's credentials.
+        url.searchParams.delete("token");
+      }
+      if (url.pathname === "/api/system/restart" || url.pathname === "/api/system/shutdown") {
+        await this.lifecycleRoute(req, res, url.pathname);
+        return;
+      }
+      if (url.pathname === "/api/system/codex/app-server/restart") {
+        if (req.method !== "POST") { res.setHeader("Allow", "POST"); json(res, { error: "POST required" }, 405); return; }
+        const source = this.store.source("codex");
+        if (!source?.restartAppServer) throw new ControlError("unavailable", "Codex app-server is unavailable");
+        await source.restartAppServer();
+        json(res, { state: "restarted" });
+        return;
+      }
       if (url.pathname === "/api/claude/statusline") {
-        if (lan || !isLoopback(req.socket.remoteAddress)) { json(res, { error: "not found" }, 404); return; }
         if (req.method !== "POST") { res.setHeader("Allow", "POST"); json(res, { error: "POST required" }, 405); return; }
         if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? "")) { json(res, { error: "JSON required" }, 415); return; }
         let size = 0;
@@ -174,15 +235,15 @@ export class HubHttpServer {
         res.writeHead(204); res.end(); return;
       }
       if (url.pathname === "/api/system/settings") {
-        await this.settings(req, res, lan);
+        await this.settings(req, res);
         return;
       }
       if (url.pathname === "/api/system/peers/test") {
-        await this.testPeer(req, res, lan);
+        await this.testPeer(req, res);
         return;
       }
+      if (await this.peerSettingsRoute(req, res, url)) return;
       if (url.pathname === "/mcp") {
-        if (lan) { json(res, { error: "not found" }, 404); return; }
         if (req.method !== "POST") {
           res.setHeader("Allow", "POST");
           json(res, { error: "MCP requires POST" }, 405);
@@ -191,13 +252,10 @@ export class HubHttpServer {
         await handleMcpRequest(req, res, this.hub, this.mcpCalls);
         return;
       }
-      if (await this.jobsRoute(req, res, url, lan)) return;
-      if (await this.composerRoute(req, res, url, lan)) return;
-      // Static frontend files carry no session data; only /api requires the LAN token.
-      if (lan && url.pathname.startsWith("/api/") && !isLoopback(req.socket.remoteAddress) && !tokenMatches(req, this.config.lan!.token)) {
-        json(res, { error: "unauthorized" }, 401);
-        return;
-      }
+      if (await this.peerConversationRoute(req, res, url)) return;
+      if (await this.jobsRoute(req, res, url)) return;
+      if (await this.fileImageRoute(req, res, url)) return;
+      if (await this.composerRoute(req, res, url)) return;
       if (req.method !== "GET" && req.method !== "HEAD") {
         res.setHeader("Allow", "GET, HEAD");
         json(res, { error: "read-only API" }, 405);
@@ -206,20 +264,27 @@ export class HubHttpServer {
       const localOnly = url.searchParams.get("local") === "1";
       switch (url.pathname) {
         case "/api/health":
-          // Mirrors the write rule in jobsRoute: LAN clients need control.lan (the token was already checked above).
-          json(res, { ok: true, controlAllowed: lan ? !!this.config.control?.lan : isLoopback(req.socket.remoteAddress), pid: process.pid, machine: this.config.machine, machineLabel: this.config.machineLabel, machineColor: this.config.machineColor, machineIcon: this.config.machineIcon, hostname: hostname(), os: this.hub.deviceInfo()?.os, device: this.hub.deviceInfo()?.device, limits: this.store.accountLimits(), version, startedAt, sources: (this.healthProvider?.() ?? []).map(source => ({ ...source, error: source.error ? redact(source.error) : undefined })), uptimeMs: Math.round(process.uptime() * 1000), rss: process.memoryUsage().rss, ...(!lan ? { peers: this.peers.machines(), codexAppServer: this.store.sourceDiagnostics(), ...clientSettings(this.config) } : {}) });
+          json(res, {
+            ok: true, controlAllowed: true, pid: process.pid, machine: this.config.machine,
+            machineLabel: this.config.machineLabel, machineColor: this.config.machineColor, machineIcon: this.config.machineIcon,
+            hostname: hostname(), os: this.hub.deviceInfo()?.os, device: this.hub.deviceInfo()?.device,
+            limits: this.store.accountLimits(), version, startedAt,
+            sources: (this.healthProvider?.() ?? []).map(source => ({ ...source, error: source.error ? redact(source.error) : undefined })),
+            uptimeMs: Math.round(process.uptime() * 1000), rss: process.memoryUsage().rss, peers: this.peers.machines(),
+            codexAppServer: this.store.sourceDiagnostics(), codex: this.store.codexDiagnostics(), claude: this.store.claudeDiagnostics(),
+            ...clientSettings(this.config),
+          });
           return;
         case "/api/system/mcp":
-          if (lan) { json(res, { error: "not found" }, 404); return; }
-          json(res, { url: `http://127.0.0.1:${(this.local!.address() as { port: number }).port}/mcp`, tools: Object.entries(mcpToolDescriptions).map(([name, description]) => ({ name, description })) }); return;
+          json(res, {
+            url: `http://${listenerHostname(req)}:${req.socket.localPort}/mcp`, ...(lan ? { requiresToken: true } : {}),
+            tools: Object.entries(mcpToolDescriptions).map(([name, description]) => ({ name, description })),
+          }); return;
         case "/api/system/mcp/calls":
-          if (lan) { json(res, { error: "not found" }, 404); return; }
           json(res, this.mcpCalls.list()); return;
         case "/api/system/mcp/sessions":
-          if (lan) { json(res, { error: "not found" }, 404); return; }
           json(res, [...this.store.sessions.values(), ...this.peers.sessions()].filter(meta => meta.mcpUsage).map(meta => ({ sessionId: meta.sessionId, ...meta.mcpUsage })).sort((a, b) => Date.parse(b.lastCall!) - Date.parse(a.lastCall!)).slice(0, 500)); return;
         case "/api/system/logs":
-          if (lan) { json(res, { error: "not found" }, 404); return; }
           json(res, this.logger.list()); return;
         case "/api/limits":
           json(res, await this.hub.limits(localOnly));
@@ -228,12 +293,12 @@ export class HubHttpServer {
           json(res, await this.hub.machines());
           return;
         case "/api/sessions":
-          json(res, await this.hub.sessions(url.searchParams, localOnly));
+          json(res, this.hub.sessionSnapshot(url.searchParams, localOnly));
           return;
         case "/api/stream":
         case "/api/sessions/stream":
           if (req.method === "HEAD") { res.writeHead(200, { "content-type": "text/event-stream" }); res.end(); return; }
-          if (url.pathname === "/api/sessions/stream" || url.searchParams.get("scope") === "sessions") this.streams.openSessions(req, res, localOnly, lan);
+          if (url.pathname === "/api/sessions/stream" || url.searchParams.get("scope") === "sessions") this.streams.openSessions(res, localOnly);
           else await this.streams.open(req, res, url.searchParams, localOnly);
           return;
       }
@@ -245,6 +310,13 @@ export class HubHttpServer {
           if (error instanceof PeerUnavailable && error.status === 404) json(res, { error: "Task output unavailable", code: "unavailable" }, 404);
           else throw error;
         }
+        return;
+      }
+      const exportMatch = /^\/api\/sessions\/([^/]+)\/export$/.exec(url.pathname);
+      if (exportMatch) {
+        const content = url.searchParams.get("content") ?? "full";
+        if (content !== "full" && content !== "messages" && content !== "compact") throw new RequestError(400, "Invalid session export content");
+        await this.sessionExport(req, res, decodeURIComponent(exportMatch[1]!), localOnly, content);
         return;
       }
       const match = /^\/api\/sessions\/([^/]+)(\/events)?$/.exec(url.pathname);
@@ -261,25 +333,91 @@ export class HubHttpServer {
     } catch (error) {
       this.logger.error("http", error instanceof Error ? error.message : String(error));
       if (res.headersSent) { res.end(); return; }
-      const status = error instanceof ControlError ? { unavailable: 503, not_controllable: 409, busy: 409, terminal_open: 409, not_queued: 409, not_found: 404, invalid: 400 }[error.code]
+      const status = error instanceof ControlError ? { unavailable: 503, not_controllable: 409, busy: 409, terminal_open: 409, not_queued: 409, input_consumed: 409, input_not_cancellable: 409, not_found: 404, invalid: 400 }[error.code]
         : error instanceof PeerUnavailable || error instanceof RequestError ? error.status : error instanceof RangeError || error instanceof URIError ? 400 : 500;
       json(res, { error: error instanceof Error ? error.message : "request failed", ...(error instanceof ControlError ? { code: error.code } : {}) }, status);
     }
   }
 
-  private async jobsRoute(req: IncomingMessage, res: ServerResponse, url: URL, lan: boolean): Promise<boolean> {
+  private async sessionExport(req: IncomingMessage, res: ServerResponse, id: string, localOnly: boolean, content: ExportContent): Promise<void> {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    res.once("close", abort);
+    try {
+      const result = await this.hub.sessionExport(id, localOnly, content, controller.signal);
+      const disposition = result instanceof Response
+        ? result.headers.get("content-disposition") ?? `attachment; filename="${content === "full" ? "session.md" : `session-${content}.md`}"`
+        : `attachment; filename="${exportFilename(result.meta, content)}"`;
+      res.writeHead(200, { "content-type": "text/markdown; charset=utf-8", "content-disposition": disposition,
+        ...(content !== "full" ? { [exportContentHeader]: content } : {}),
+        "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; sandbox" });
+      if (req.method === "HEAD") {
+        if (result instanceof Response) await result.body?.cancel();
+        res.end();
+        return;
+      }
+      res.flushHeaders();
+      async function* markdown(meta: import("../model/index.ts").SessionMeta, events: AsyncIterable<import("../model/index.ts").HubEvent>) {
+        yield sessionExportHeader(meta, content === "compact");
+        if (content !== "full") yield* conversationMarkdown(events, meta.kind, content === "compact");
+        else for await (const event of events) yield formatExportEvent(event);
+      }
+      const stream = result instanceof Response
+        ? Readable.fromWeb(result.body as import("node:stream/web").ReadableStream)
+        : Readable.from(markdown(result.meta, result.events));
+      await pipeline(stream, res, { signal: controller.signal });
+    } catch (error) {
+      if (res.headersSent) res.destroy();
+      else if (!controller.signal.aborted) throw error;
+    } finally {
+      res.off("close", abort);
+    }
+  }
+
+  private async lifecycleRoute(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
+    if (req.method !== "POST") {
+      res.setHeader("Allow", "POST");
+      json(res, { error: "POST required" }, 405);
+      return;
+    }
+    const action: LifecycleAction = pathname.endsWith("/restart") ? "restart" : "shutdown";
+    if (!this.lifecycle) {
+      json(res, { error: "This embedded hub cannot restart or shut down its host process", code: "unavailable" }, 503);
+      return;
+    }
+    if (action === "restart" && !this.lifecycle.restartAvailable) {
+      json(res, { error: "This hub was started without a restartable process entry point", code: "unavailable" }, 503);
+      return;
+    }
+    const result = this.lifecycle.request(action);
+    if (!result) {
+      json(res, { error: "A lifecycle request is already in progress", code: "in_progress" }, 409);
+      return;
+    }
+    res.once("finish", () => { void this.lifecycle!.execute(action); });
+    json(res, result, 202);
+  }
+
+  private async jobsRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
     const collection = url.pathname === "/api/jobs";
-    const job = /^\/api\/jobs\/([^/]+)(?:\/(cancel|unqueue))?$/.exec(url.pathname);
-    const session = /^\/api\/sessions\/([^/]+)\/(interrupt|close|approvals)$/.exec(url.pathname);
-    if (!collection && !job && !session) return false;
+    const job = /^\/api\/jobs\/([^/]+)(?:\/(cancel|unqueue|retry))?$/.exec(url.pathname);
+    const session = /^\/api\/sessions\/([^/]+)\/(interrupt|send-queued|steer|close|approvals)$/.exec(url.pathname);
+    const codexResults = /^\/api\/sessions\/([^/]+)\/codex-results\/(continue|dismiss)$/.exec(url.pathname);
+    if (!collection && !job && !session && !codexResults) return false;
     const read = req.method === "GET" || req.method === "HEAD";
     const edit = req.method === "PATCH" && job && !job[2];
     const allow = collection ? "GET, HEAD, POST" : job && !job[2] ? "GET, HEAD, PATCH" : "POST";
-    if (!read) {
-      if (lan ? !this.config.control?.lan || !tokenMatches(req, this.config.lan!.token) : !isLoopback(req.socket.remoteAddress)) throw new RequestError(403, "Control access denied");
-      if (req.method !== "POST" && !edit) { res.setHeader("Allow", allow); throw new RequestError(405, "Method not allowed"); }
-    } else if (lan && !isLoopback(req.socket.remoteAddress) && !tokenMatches(req, this.config.lan!.token)) throw new RequestError(401, "unauthorized");
-    if (read && collection) {
+    if (!read && req.method !== "POST" && !edit) { res.setHeader("Allow", allow); throw new RequestError(405, "Method not allowed"); }
+    if (!read && codexResults) {
+      const body = await readJson(req);
+      const id = decodeURIComponent(codexResults[1]!);
+      if (this.hub.isPeerSession(id)) {
+        this.writePeerResponse(res, await this.hub.forwardSession(id, `/api/sessions/{sessionId}/codex-results/${codexResults[2]}`, "POST", body));
+      } else {
+        const result = await this.codexResults.act(id, codexResults[2] as "continue" | "dismiss", body, this.jobs);
+        json(res, result, "id" in result ? 201 : 200);
+      }
+    } else if (read && collection) {
       const state = url.searchParams.get("state") ?? undefined;
       const limit = Number(url.searchParams.get("limit") ?? 100);
       const peers = url.searchParams.get("local") === "1" ? [] : this.hub.peerJobs(state);
@@ -303,21 +441,23 @@ export class HubHttpServer {
     } else if (!read && job?.[2]) {
       await readJson(req, true);
       const id = decodeURIComponent(job[1]!);
-      if (this.hub.ownsPeerJob(id)) this.writePeerResponse(res, await this.hub.forwardJob(id, `/${job[2]}` as "/cancel" | "/unqueue", "POST", {}));
-      else json(res, job[2] === "unqueue" ? this.jobs.unqueue(id) : await this.jobs.cancel(id));
+      if (this.hub.ownsPeerJob(id)) this.writePeerResponse(res, await this.hub.forwardJob(id, `/${job[2]}` as "/cancel" | "/unqueue" | "/retry", "POST", {}));
+      else if (job[2] === "retry") json(res, this.jobs.retry(id));
+      else json(res, job[2] === "unqueue" ? await this.jobs.unqueue(id) : await this.jobs.cancel(id));
     } else if (!read && session) {
-      const body = await readJson(req, session[2] !== "approvals");
+      const body = await readJson(req, session[2] !== "approvals" && session[2] !== "steer");
       const id = decodeURIComponent(session[1]!);
       if (this.hub.isPeerSession(id)) {
         this.writePeerResponse(res, await this.hub.forwardSession(id, `/api/sessions/{sessionId}/${session[2]}`, "POST", body));
         return true;
       }
-      if (session[2] === "interrupt") await this.jobs.interrupt(id);
+      if (session[2] === "interrupt" || session[2] === "send-queued") await this.jobs.interrupt(id, session[2] === "send-queued");
+      else if (session[2] === "steer") await this.jobs.steer(id, body);
       else if (session[2] === "close") await this.jobs.close(id);
       else {
         if (!body || typeof body !== "object" || Array.isArray(body)) throw new ControlError("invalid", "Approval response must be a JSON object");
         const approval = body as Record<string, unknown>;
-        await this.jobs.respond(id, approval.requestId, approval.decision, approval.answers);
+        await this.jobs.respond(id, approval.requestId, approval.decision, approval.answers, approval.notes);
       }
       res.writeHead(204); res.end();
     } else {
@@ -332,23 +472,126 @@ export class HubHttpServer {
     json(res, response.body ?? {}, response.status);
   }
 
-  private async composerRoute(req: IncomingMessage, res: ServerResponse, url: URL, lan: boolean): Promise<boolean> {
+  private async peerConversationRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+    const prefix = "/api/peer-conversation/";
+    if (!url.pathname.startsWith(prefix)) return false;
+    const path = url.pathname.slice(prefix.length);
+    const read = path === "models" || path === "composer/configuration";
+    if (!read && path !== "jobs" && path !== "paths/stat" && path !== "paths/list") throw new RequestError(404, "Not found");
+    if (read ? req.method !== "GET" && req.method !== "HEAD" : req.method !== "POST") throw new RequestError(405, "Method not allowed");
+    const machine = url.searchParams.get("machine");
+    if (!machine || url.searchParams.has("sessionId")) throw new RequestError(400, "A peer machine is required when starting a new conversation");
+    const body = read ? undefined : await readJson(req);
+    if (path === "jobs" && body && typeof body === "object" && "sessionId" in body) throw new RequestError(400, "Use the existing session endpoint for a follow-up");
+    url.searchParams.delete("machine");
+    this.writePeerResponse(res, await this.peers.forwardNewConversation(machine, `/api/${path}${read ? url.search : ""}`, req.method!, body));
+    return true;
+  }
+
+  private async previewJob(clientRequestId: string, res: ServerResponse): Promise<Job | undefined> {
+    const current = this.store.jobByClientRequestId(clientRequestId);
+    if (current || res.destroyed) return current;
+    return new Promise(done => {
+      const finish = (job?: Job) => {
+        clearTimeout(timeout);
+        unsubscribe();
+        res.off("close", closed);
+        done(job);
+      };
+      const closed = () => finish();
+      const unsubscribe = this.store.subscribeJobs(job => { if (job.clientRequestId === clientRequestId) finish(job); });
+      const timeout = setTimeout(() => finish(), 2000);
+      res.once("close", closed);
+    });
+  }
+
+  private async sessionReferencesImage(sessionId: string, cwd: string, path: string): Promise<boolean> {
+    const matches = (candidate: string) => !candidate.includes("\0") && resolve(cwd, candidate) === path;
+    for (const job of this.store.listSessionJobs(sessionId)) {
+      if (job.items?.some(item => (item.type === "image" || item.type === "file") && matches(item.path)) || promptFilePaths(job.prompt).some(matches)) return true;
+    }
+    let cursor = 0;
+    for (;;) {
+      const page = await this.store.readEvents(sessionId, cursor, 500);
+      for (const event of page.items) {
+        if (event.type !== "message" || event.role !== "user") continue;
+        if (event.files?.some(file => matches(file.path)) || event.images?.some(image => matches(image.src)) || promptFilePaths(event.text).some(matches)) return true;
+      }
+      if (!page.hasMore || page.nextCursor <= cursor) return false;
+      cursor = page.nextCursor;
+    }
+  }
+
+  private async fileImageRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+    if (url.pathname !== "/api/files/image") return false;
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.setHeader("Allow", "GET, HEAD");
+      throw new RequestError(405, "Method not allowed");
+    }
+    const requested = url.searchParams.get("path");
+    if (!requested?.trim() || requested.includes("\0")) throw new RequestError(400, "An image path is required");
+    const type = previewImageMime[extname(requested).toLowerCase()];
+    if (!type) throw new ControlError("not_found", "Unsupported image");
+    const sessionId = url.searchParams.get("sessionId") ?? undefined;
+    if (sessionId && this.hub.isPeerSession(sessionId)) {
+      await this.writePeerImage(req, res, await this.peers.sessionFileImage(sessionId, url.searchParams, req.method), imagePreviewLimit);
+      return true;
+    }
+    const machine = url.searchParams.get("machine");
+    if (machine && machine !== this.config.machine) throw new ControlError("not_found", "Image preview unavailable on this machine");
+    const session = sessionId ? this.store.sessions.get(sessionId) : undefined;
+    if (sessionId && !session) throw new ControlError("not_found", "Session not found");
+    const jobId = url.searchParams.get("jobId");
+    const clientRequestId = url.searchParams.get("clientRequestId");
+    let job = jobId ? this.store.getJob(jobId) : undefined;
+    if (jobId && !job) throw new ControlError("not_found", "Job not found");
+    if (!job && clientRequestId) job = this.store.jobByClientRequestId(clientRequestId);
+    if (job && sessionId && job.sessionId !== sessionId) throw new ControlError("not_found", "Job does not belong to this session");
+    let cwd = session?.cwd ?? (job?.sessionId ? this.store.sessions.get(job.sessionId)?.cwd : job?.cwd);
+    const requestedCwd = url.searchParams.get("cwd");
+    if (!cwd && !sessionId && !job && requestedCwd && isAbsolute(requestedCwd)) {
+      const known = [...this.store.sessions.values()].find(meta => meta.cwd && resolve(meta.cwd) === resolve(requestedCwd));
+      if (known || this.store.hasJobCwd(requestedCwd)) cwd = requestedCwd;
+    }
+    if (!cwd && clientRequestId) {
+      job = await this.previewJob(clientRequestId, res);
+      if (res.destroyed) return true;
+      if (job && sessionId && job.sessionId !== sessionId) throw new ControlError("not_found", "Job does not belong to this session");
+      cwd = job?.sessionId ? this.store.sessions.get(job.sessionId)?.cwd : job?.cwd;
+    }
+    if (!cwd || !isAbsolute(cwd)) throw new ControlError("not_found", "Image preview context not found");
+    const path = resolve(cwd, requested);
+    let actual: string, base: string;
+    try { [actual, base] = await Promise.all([realpath(path), realpath(cwd)]); }
+    catch { throw new ControlError("not_found", "Image not found"); }
+    const lexicalChild = insideDirectory(path, resolve(cwd));
+    if (lexicalChild && !insideDirectory(actual, base)) throw new RequestError(403, "Image is outside the session directory");
+    if (!insideDirectory(actual, base)) {
+      if (!job && clientRequestId) job = await this.previewJob(clientRequestId, res);
+      if (res.destroyed) return true;
+      if (job && sessionId && job.sessionId !== sessionId) throw new ControlError("not_found", "Job does not belong to this session");
+      const matches = (candidate: string) => !candidate.includes("\0") && resolve(cwd, candidate) === path;
+      const referenced = job?.items?.some(item => (item.type === "file" || item.type === "image") && matches(item.path)) ||
+        job && promptFilePaths(job.prompt).some(matches) || sessionId && await this.sessionReferencesImage(sessionId, cwd, path);
+      if (!referenced) throw new RequestError(403, "Image is outside the session directory");
+    }
+    await this.composerFile(req, res, actual, type, imagePreviewLimit);
+    return true;
+  }
+
+  private async composerRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
     const upload = /^\/api\/uploads(?:\/([^/]+))?$/.exec(url.pathname);
     const image = /^\/api\/sessions\/([^/]+)\/images\/(\d+)$/.exec(url.pathname);
     const action = /^\/api\/sessions\/([^/]+)\/actions$/.exec(url.pathname);
     const pathStat = url.pathname === "/api/paths/stat";
+    const pathList = url.pathname === "/api/paths/list";
+    const pathPick = url.pathname === "/api/paths/pick";
     const files = url.pathname === "/api/files/search";
     const commands = url.pathname === "/api/commands";
     const models = url.pathname === "/api/models";
     const configuration = url.pathname === "/api/composer/configuration";
-    if (!upload && !image && !action && !pathStat && !files && !commands && !models && !configuration) return false;
+    if (!upload && !image && !action && !pathStat && !pathList && !pathPick && !files && !commands && !models && !configuration) return false;
     const read = req.method === "GET" || req.method === "HEAD";
-    if (read) {
-      const peerComposerRead = models || configuration || commands && url.searchParams.has("sessionId");
-      if (lan && (!peerComposerRead || !isLoopback(req.socket.remoteAddress) && !tokenMatches(req, this.config.lan!.token))) throw new RequestError(403, "Local file access requires the local listener");
-    } else {
-      if (lan ? !this.config.control?.lan || !tokenMatches(req, this.config.lan!.token) : !isLoopback(req.socket.remoteAddress)) throw new RequestError(403, "Control access denied");
-    }
     if (upload && !upload[1] && req.method === "POST") {
       const chunks: Buffer[] = [];
       let size = 0;
@@ -363,7 +606,10 @@ export class HubHttpServer {
       await this.composerFile(req, res, file.path, file.mime);
     } else if (image && read) {
       const id = decodeURIComponent(image[1]!);
-      this.hub.assertLocalControl(id);
+      if (this.hub.isPeerSession(id)) {
+        await this.peerImage(req, res, id, Number(image[2]));
+        return true;
+      }
       if (!this.store.sessions.has(id)) throw new ControlError("not_found", "Session not found");
       const path = await this.store.imagePath(id, Number(image[2]));
       if (!path) throw new ControlError("not_found", "Image not found");
@@ -371,6 +617,12 @@ export class HubHttpServer {
       if (!mime) throw new ControlError("not_found", "Unsupported image");
       await this.composerFile(req, res, path, mime);
     } else if (pathStat && req.method === "POST") json(res, await this.composer.pathStat(await readJson(req)));
+    else if (pathList && req.method === "POST") json(res, await this.composer.pathList(await readJson(req)));
+    else if (pathPick && req.method === "POST") {
+      const abort = new AbortController();
+      res.once("close", () => abort.abort());
+      json(res, await this.composer.pathPick(await readJson(req), abort.signal));
+    }
     else if (files && read) json(res, await this.composer.files(url.searchParams.get("cwd") ?? "", url.searchParams.get("q") ?? "", Number(url.searchParams.get("limit") ?? 50)));
     else if (commands && read) {
       const sessionId = url.searchParams.get("sessionId") ?? undefined;
@@ -395,40 +647,67 @@ export class HubHttpServer {
     return true;
   }
 
-  private async composerFile(req: IncomingMessage, res: ServerResponse, path: string, type: string): Promise<void> {
-    let info;
-    try { info = await stat(path); } catch { throw new ControlError("not_found", "File not found"); }
-    if (!info.isFile()) throw new ControlError("not_found", "File not found");
-    res.writeHead(200, { "content-type": type, "content-length": info.size, "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; sandbox", ...(type.startsWith("image/") ? {} : { "content-disposition": "attachment" }) });
-    if (req.method === "HEAD") { res.end(); return; }
-    const stream = createReadStream(path);
+  private async peerImage(req: IncomingMessage, res: ServerResponse, id: string, index: number): Promise<void> {
+    const response = await this.peers.sessionImage(id, index, req.method === "HEAD" ? "HEAD" : "GET");
+    await this.writePeerImage(req, res, response);
+  }
+
+  private async writePeerImage(req: IncomingMessage, res: ServerResponse, response: Response, maxBytes?: number): Promise<void> {
+    const type = response.headers.get("content-type")?.split(";")[0]?.trim() ?? "";
+    if (!Object.values(previewImageMime).includes(type)) {
+      await response.body?.cancel();
+      throw new PeerUnavailable("Peer returned an unsupported image response");
+    }
+    const length = response.headers.get("content-length");
+    if (maxBytes !== undefined && length && Number(length) > maxBytes) {
+      await response.body?.cancel();
+      throw new RequestError(413, "Image exceeds 20 MiB");
+    }
+    res.writeHead(200, { "content-type": type, ...(length ? { "content-length": length } : {}), "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; sandbox" });
+    if (req.method === "HEAD" || !response.body) { res.end(); return; }
+    const stream = Readable.fromWeb(response.body as import("node:stream/web").ReadableStream);
+    if (maxBytes !== undefined) {
+      let bytes = 0;
+      stream.on("data", (chunk: Buffer) => {
+        bytes += chunk.length;
+        if (bytes > maxBytes) { stream.destroy(); res.destroy(); }
+      });
+    }
     stream.on("error", () => res.destroy());
     res.once("close", () => stream.destroy());
     stream.pipe(res);
   }
 
-  /** GET and PUT /api/system/settings. Only the loopback listener serves them. */
-  private async settings(req: IncomingMessage, res: ServerResponse, lan: boolean): Promise<void> {
-    if (lan) { json(res, { error: "settings are only available on the local listener" }, 403); return; }
-    if (req.method === "GET" || req.method === "HEAD") { json(res, settingsView(this.config, this.hub.deviceInfo()?.device)); return; }
-    if (req.method !== "PUT") { res.setHeader("Allow", "GET, HEAD, PUT"); json(res, { error: "GET or PUT required" }, 405); return; }
-    if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? "")) { json(res, { error: "JSON required" }, 415); return; }
-    let size = 0;
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > 256 * 1024) { json(res, { error: "payload too large" }, 413); return; }
-      chunks.push(Buffer.from(chunk));
+  private async composerFile(req: IncomingMessage, res: ServerResponse, path: string, type: string, maxBytes?: number): Promise<void> {
+    let info;
+    try { info = await stat(path); } catch { throw new ControlError("not_found", "File not found"); }
+    if (!info.isFile()) throw new ControlError("not_found", "File not found");
+    if (maxBytes !== undefined && info.size > maxBytes) throw new RequestError(413, "Image exceeds 20 MiB");
+    res.writeHead(200, { "content-type": type, "content-length": info.size, "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; sandbox", ...(type.startsWith("image/") ? {} : { "content-disposition": "attachment" }) });
+    if (req.method === "HEAD" || info.size === 0) { res.end(); return; }
+    const stream = createReadStream(path, maxBytes !== undefined && info.size > 0 ? { end: info.size - 1 } : {});
+    stream.on("error", () => res.destroy());
+    res.once("close", () => stream.destroy());
+    stream.pipe(res);
+  }
+
+  private async settings(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const method = req.method;
+    if (method !== "GET" && method !== "HEAD" && method !== "PUT") {
+      res.setHeader("Allow", "GET, HEAD, PUT");
+      throw new RequestError(405, "GET or PUT required");
     }
-    let body: unknown;
-    try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-    catch { json(res, { error: "invalid JSON" }, 400); return; }
+    const body = method === "PUT" ? await readJson(req, false, 256 * 1024) : undefined;
+    if (method !== "PUT") { json(res, settingsView(this.config, this.hub.deviceInfo()?.device)); return; }
     const path = this.config.configPath;
     if (!path) { json(res, { error: "this hub was started without a configuration file path" }, 409); return; }
-    const task = this.settingsQueue.then(() => saveSettings(path, body, process.env, this.config.envOverrides ?? {}, this.config));
+    const task = this.settingsQueue.then(async () => {
+      const next = await saveSettings(path, body, process.env, this.config.envOverrides ?? {}, this.config);
+      this.applySettings(next);
+    });
     this.settingsQueue = task.catch(() => undefined);
     try {
-      this.applySettings(await task);
+      await task;
     } catch (error) {
       if (error instanceof SettingsError) { json(res, { error: error.message, fields: error.fields }, 400); return; }
       throw error;
@@ -446,6 +725,7 @@ export class HubHttpServer {
     config.directoryFilters = next.directoryFilters;
     config.contextWindows = next.contextWindows;
     config.codexStalledMinutes = next.codexStalledMinutes;
+    config.codexSpinAction = next.codexSpinAction;
     config.recentWindowHours = next.recentWindowHours;
     config.olderAfterDays = next.olderAfterDays;
     config.directorySessionLimit = next.directorySessionLimit;
@@ -466,32 +746,39 @@ export class HubHttpServer {
     this.configureSources();
     this.streams.broadcast("machine", this.hub.localMachine());
     this.streams.broadcast("settings", clientSettings(config));
-    // Push the updated peer list to local web clients; removed peers disappear from their machine lists.
-    for (const machine of this.peers.machines()) this.streams.broadcast("machine", machine);
-    for (const name of removed) this.streams.broadcast("machine_removed", { name });
+    for (const machine of this.peers.machines()) this.streams.broadcast("machine", machine, true);
+    for (const name of removed) this.streams.broadcast("machine_removed", { name }, true);
     if (this.peerTimer) void this.peers.refresh();
   }
 
   private configureSources(): void {
     this.store.configureSources({ contextWindows: { ...this.config.contextWindows }, codexStalledMinutes: this.config.codexStalledMinutes ?? configDefaults.codexStalledMinutes,
+      codexSpinAction: this.config.codexSpinAction ?? configDefaults.codexSpinAction,
+      recentWindowHours: this.config.recentWindowHours ?? configDefaults.recentWindowHours,
       claudeIdleMinutes: this.config.dispatch?.claudeIdleMinutes ?? configDefaults.dispatch.claudeIdleMinutes });
   }
 
-  /** POST /api/system/peers/test — local-only endpoint to probe a peer's health endpoint. */
-  private async testPeer(req: IncomingMessage, res: ServerResponse, lan: boolean): Promise<void> {
-    if (lan || !isLoopback(req.socket.remoteAddress)) { json(res, { error: "not found" }, 404); return; }
-    if (req.method !== "POST") { res.setHeader("Allow", "POST"); json(res, { error: "POST required" }, 405); return; }
-    if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? "")) { json(res, { error: "JSON required" }, 415); return; }
-    let size = 0;
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > 64 * 1024) { json(res, { error: "payload too large" }, 413); return; }
-      chunks.push(Buffer.from(chunk));
+  private async peerSettingsRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+    const match = peerSettingsPath.exec(url.pathname);
+    if (!match) return false;
+    const method = req.method ?? "GET";
+    const testPeer = Boolean(match[2]);
+    const allowed = testPeer ? method === "POST" : method === "GET" || method === "HEAD" || method === "PUT";
+    if (!allowed) {
+      res.setHeader("Allow", testPeer ? "POST" : "GET, HEAD, PUT");
+      throw new RequestError(405, testPeer ? "POST required" : "GET or PUT required");
     }
-    let body: unknown;
-    try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-    catch { json(res, { error: "invalid JSON" }, 400); return; }
+    const write = method !== "GET" && method !== "HEAD";
+    const name = decodeURIComponent(match[1]!);
+    const path = testPeer ? "/api/system/peers/test" : "/api/system/settings";
+    const body = write ? await readJson(req, false, testPeer ? 64 * 1024 : 256 * 1024) : undefined;
+    this.writePeerResponse(res, await this.peers.forwardSettings(name, path, method, body));
+    return true;
+  }
+
+  private async testPeer(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== "POST") { res.setHeader("Allow", "POST"); json(res, { error: "POST required" }, 405); return; }
+    const body = await readJson(req);
     if (!body || typeof body !== "object" || Array.isArray(body)) { json(res, { error: "body must be a JSON object" }, 400); return; }
     const { url, token, name } = body as Record<string, unknown>;
     if (typeof url !== "string" || !url.trim()) { json(res, { error: "url is required" }, 400); return; }
@@ -528,7 +815,7 @@ export class HubHttpServer {
   async close(): Promise<void> {
     this.closed = true;
     clearInterval(this.peerTimer);
-    this.unsubscribePeerJobs?.();
+    await this.codexResults.stop();
     if (this.ownsJobs) await this.jobs.stop();
     this.streams.close();
     await Promise.all([this.closeServer(this.local), this.closeServer(this.lan)]);

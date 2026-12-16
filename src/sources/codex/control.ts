@@ -1,7 +1,8 @@
 import { ControlError, isApprovalPolicy, isSandboxMode } from "../../model/index.ts";
-import type { ApprovalDecision, ApprovalPolicy, ComposerCommand, ComposerModel, ControlStartRequest, PendingApproval, SandboxMode, SessionAction, SessionMeta, SourceControl, TerminalState, TurnHandle, TurnPolicy, TurnResult } from "../../model/index.ts";
+import type { ApprovalAnswers, ApprovalDecision, ApprovalPolicy, ComposerCommand, ComposerModel, ControlStartRequest, ForwardedInput, InputAdmission, InputItem, InputPromotion, PendingApproval, SandboxMode, SessionAction, SessionMeta, SourceControl, TerminalState, TurnHandle, TurnPolicy, TurnResult } from "../../model/index.ts";
+import { approvalQuestions } from "../../model/questions.ts";
 import { CodexObserver } from "./observer.ts";
-import { clip, object, string, type JsonObject } from "./mapping.ts";
+import { clip, mapItem, object, promptHookReply, statusFrom, string, type JsonObject } from "./mapping.ts";
 import type { JsonValue } from "./protocol/serde_json/JsonValue.ts";
 import type { AdditionalNetworkPermissions } from "./protocol/v2/AdditionalNetworkPermissions.ts";
 import type { FileChangeApprovalDecision } from "./protocol/v2/FileChangeApprovalDecision.ts";
@@ -11,7 +12,8 @@ import type { ThreadReadParams } from "./protocol/v2/ThreadReadParams.ts";
 import type { ToolRequestUserInputAnswer } from "./protocol/v2/ToolRequestUserInputAnswer.ts";
 import type { TurnInterruptParams } from "./protocol/v2/TurnInterruptParams.ts";
 import type { TurnStatus } from "./protocol/v2/TurnStatus.ts";
-import { codexInput, controlSettings } from "../../core/inputs.ts";
+import { codexInput, controlSettings, isPromptHookCommand } from "../../core/inputs.ts";
+import { CodexInputQueue, UnsupportedCodexQueue } from "./input-queue.ts";
 
 // Mirrors generated v2 ThreadStartParams, limited to fields sent by this driver.
 type ThreadStartParams = { cwd?: string | null; model?: string | null; config?: { [key: string]: JsonValue | undefined } | null; approvalPolicy?: ApprovalPolicy | null; sandbox?: SandboxMode | null; ephemeral?: boolean | null };
@@ -23,6 +25,8 @@ type SandboxPolicy = { type: "dangerFullAccess" } | { type: "readOnly"; networkA
 };
 // Mirrors generated v2 TurnStartParams fields sent by this driver.
 type TurnStartParams = { threadId: string; input: unknown[]; model?: string | null; effort?: string | null; approvalPolicy?: ApprovalPolicy | null; sandboxPolicy?: SandboxPolicy | null };
+// Mirrors generated v2 TurnSteerParams fields sent by this driver.
+type TurnSteerParams = { threadId: string; input: unknown[]; expectedTurnId: string };
 // Mirrors generated v2 ThreadItem, limited to discriminators and message text inspected by this driver.
 type ThreadItem = { type: "agentMessage" | "plan"; text: string } | {
   type: "userMessage" | "hookPrompt" | "functionCallOutput" | "reasoning" | "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" | "subAgentActivity" | "webSearch" | "imageView" | "sleep" | "imageGeneration" | "enteredReviewMode" | "exitedReviewMode" | "contextCompaction";
@@ -52,7 +56,16 @@ type ToolRequestUserInputResponse = { answers: { [key: string]: ToolRequestUserI
 // Mirrors generated v2 McpServerElicitationRequestResponse.
 type McpServerElicitationRequestResponse = { action: McpServerElicitationAction; content: JsonValue; _meta: JsonValue };
 
-interface RunningTurn { settings: TurnPolicy; turnId?: string; finalText?: string; resolve: (result: TurnResult) => void; orphaned?: ReturnType<typeof setTimeout>; interrupted?: boolean }
+interface RunningTurn extends Pick<PromiseWithResolvers<TurnResult>, "promise" | "resolve"> {
+  settings: TurnPolicy;
+  turnId?: string;
+  finalText?: string;
+  external?: boolean;
+  pendingAdmissions?: number;
+  orphaned?: ReturnType<typeof setTimeout>;
+  interrupted?: boolean;
+  input?: unknown[];
+}
 interface Approval { meta: PendingApproval; request: { method: string; id: string; params: JsonObject } }
 const approvalMethods = new Set(["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval", "item/tool/requestUserInput", "mcpServer/elicitation/request"]);
 
@@ -63,8 +76,8 @@ function sandboxPolicy(mode: SandboxMode): SandboxPolicy {
 }
 
 export function codexTurnResult(turn: Turn, finalText?: string): TurnResult {
-  const final = turn.items?.map(object).filter(item => item.type === "agentMessage").at(-1);
-  finalText = string(final?.text) || finalText;
+  const final = turn.items?.map(object).filter(item => mapItem(item, true).some(event => event.body.type === "message" && event.body.role === "assistant")).at(-1);
+  finalText = string(final?.text ?? final?.review) || finalText;
   if (turn.status === "interrupted") return { outcome: "interrupted", finalText };
   if (turn.status !== "failed" && !turn.error) return { outcome: "completed", finalText };
   const error: TurnError | null = turn.error;
@@ -77,19 +90,25 @@ export function codexTurnResult(turn: Turn, finalText?: string): TurnResult {
 }
 
 export class CodexControl implements SourceControl {
+  readonly checksTerminalOnSteer = true;
   private readonly observer?: CodexObserver;
   private readonly changed: (id: string) => void;
   private readonly running = new Map<string, RunningTurn>();
+  private readonly startingActions = new Set<string>();
   private readonly turnIds = new Map<string, string>();
   private readonly approvals = new Map<string, Map<string, Approval>>();
   private readonly threadPolicies = new Map<string, TurnPolicy>();
   private readonly owned = new Set<string>();
   private readonly known?: (id: string) => boolean;
-  private readonly refreshTerminal?: (id: string) => Promise<TerminalState | undefined>;
+  private readonly refreshTerminal?: (id: string, purpose?: "steer") => Promise<TerminalState | undefined>;
   private readonly lookup?: (id: string) => SessionMeta | undefined;
   private readonly defaultProbeCache = new Map<string, { value: TurnPolicy; expiresAt: number }>();
   private readonly defaultProbePending = new Map<string, Promise<TurnPolicy>>();
   private readonly ephemeralProbeThreads = new Set<string>();
+  private readonly inputQueue: CodexInputQueue;
+  private readonly queueAttachments = new Map<string, Promise<void>>();
+  private queueSupported = true;
+  private readonly queueUnsupportedThreads = new Set<string>();
 
   private readonly connectGraceMs: number;
 
@@ -99,22 +118,32 @@ export class CodexControl implements SourceControl {
    */
   private readonly recoverMs: number;
 
-  constructor(observer: CodexObserver | undefined, changed: (id: string) => void, connectGraceMs = 20_000, recoverMs = 60_000, known?: (id: string) => boolean, refreshTerminal?: (id: string) => Promise<TerminalState | undefined>, lookup?: (id: string) => SessionMeta | undefined) {
+  constructor(observer: CodexObserver | undefined, changed: (id: string) => void, connectGraceMs = 20_000, recoverMs = 60_000, known?: (id: string) => boolean, refreshTerminal?: CodexControl["refreshTerminal"], lookup?: (id: string) => SessionMeta | undefined) {
     this.observer = observer; this.changed = changed; this.connectGraceMs = connectGraceMs; this.recoverMs = recoverMs;
     this.known = known;
     this.refreshTerminal = refreshTerminal;
     this.lookup = lookup;
+    this.inputQueue = new CodexInputQueue((method, params) => this.rpc(method, params),
+      (turn, finalText) => codexTurnResult(turn as unknown as Turn, finalText), id => {
+        observer?.releaseIdleControlThread(id);
+        changed(id);
+      },
+      (id, turnId, input) => observer?.publishHookInput(id, turnId, input),
+      (id, force) => this.attachQueueThread(id, force));
     observer?.setControlSink({
+      hasTurn: id => this.running.has(id) || this.startingActions.has(id) || this.inputQueue.has(id),
       approval: (_url, id, requestId, method, params) => {
         if (!approvalMethods.has(method)) return;
-        const options: ApprovalDecision[] = /requestUserInput|elicitation/.test(method) ? ["decline", "cancel"] : ["accept", "accept_session", "decline", "cancel"];
-        const meta: PendingApproval = { requestId, text: clip(string(params.reason) || string(params.command) || string(params.message) || method), callId: string(params.itemId ?? params.callId) || undefined, options, at: new Date().toISOString() };
+        const questions = method === "item/tool/requestUserInput" ? approvalQuestions(params) : undefined;
+        const options: ApprovalDecision[] = questions ? ["accept", "decline", "cancel"] : /requestUserInput|elicitation/.test(method) ? ["decline", "cancel"] : ["accept", "accept_session", "decline", "cancel"];
+        const meta: PendingApproval = { requestId, text: questions?.map(question => question.question).join("\n") || clip(string(params.reason) || string(params.command) || string(params.message) || method), details: JSON.stringify(params, null, 2), callId: string(params.itemId ?? params.callId) || undefined, options, questions, at: new Date().toISOString() };
         const requests = this.approvals.get(id) ?? new Map<string, Approval>();
         requests.set(requestId, { meta, request: { method, id: requestId, params } }); this.approvals.set(id, requests); this.changed(id);
       },
       resolved: (_url, id, requestId) => { this.approvals.get(id)?.delete(requestId); this.changed(id); },
       notification: (method, params) => this.notification(method, params),
       disconnected: () => {
+        this.inputQueue.disconnect();
         for (const [id, turn] of this.running) {
           if (!this.recoverMs) { this.settle(id, { outcome: "failed", error: "Codex app-server disconnected", transient: true }); continue; }
           turn.orphaned ??= setTimeout(() => this.settle(id, { outcome: "failed", error: "Codex app-server disconnected", transient: true }), this.recoverMs);
@@ -123,7 +152,12 @@ export class CodexControl implements SourceControl {
         for (const id of this.turnIds.keys()) if (!this.running.has(id)) this.turnIds.delete(id);
         for (const id of this.approvals.keys()) { this.approvals.delete(id); this.changed(id); }
       },
-      reconnected: () => { for (const [id, turn] of this.running) if (turn.orphaned) void this.recover(id, turn); },
+      reconnected: () => {
+        this.queueSupported = true;
+        this.queueUnsupportedThreads.clear();
+        for (const [id, turn] of this.running) if (turn.orphaned) void this.recover(id, turn);
+        void this.inputQueue.recover();
+      },
     });
   }
 
@@ -173,20 +207,38 @@ export class CodexControl implements SourceControl {
     try { return await this.defaultSettings({ model: null, effort: null, approvalPolicy: null, sandbox: null }, cwd, undefined, false); }
     catch { return {}; }
   }
-  async action(nativeId: string, action: SessionAction, args?: unknown): Promise<{ nativeId?: string }> {
+  async action(nativeId: string, action: SessionAction, args?: unknown): Promise<{ nativeId?: string; done?: Promise<TurnResult> }> {
     const observer = this.session(nativeId);
-    if (this.running.has(nativeId) || observer.busy(nativeId)) throw new ControlError("busy", "Codex turn is already running");
-    if (!observer.attached(nativeId)) {
-      const thread = object((await this.rpc("thread/resume", this.resumeParams(nativeId, this.threadPolicies.get(nativeId) ?? {}))).thread);
-      if (object(thread.status).type === "active") throw new ControlError("busy", "Codex turn is already running");
-    }
-    observer.attachControlThread(nativeId);
+    if (this.startingActions.has(nativeId) || this.running.has(nativeId) || this.turnIds.has(nativeId) || observer.busy(nativeId)) throw new ControlError("busy", "Codex turn is already running");
+    this.startingActions.add(nativeId);
+    try {
+      const terminal = this.owns(nativeId) ? undefined : await this.refreshTerminal?.(nativeId);
+      if (terminal?.state === "open") throw new ControlError("terminal_open", "Terminal still holds this session");
+      if (!observer.attached(nativeId)) {
+        const thread = object((await this.rpc("thread/resume", this.resumeParams(nativeId, this.threadPolicies.get(nativeId) ?? {}))).thread);
+        if (object(thread.status).type === "active") throw new ControlError("busy", "Codex turn is already running");
+      }
+      if (observer.busy(nativeId)) throw new ControlError("busy", "Codex turn is already running");
+      observer.attachControlThread(nativeId);
+      return await this.performAction(nativeId, action, args);
+    } catch (error) {
+      this.startingActions.delete(nativeId);
+      observer.releaseIdleControlThread(nativeId);
+      throw error;
+    } finally { this.startingActions.delete(nativeId); }
+  }
+
+  private async performAction(nativeId: string, action: SessionAction, args: unknown): Promise<{ nativeId?: string; done?: Promise<TurnResult> }> {
+    const observer = this.observer!;
     const body = object(args);
-    if (action === "compact") await this.rpc("thread/compact/start", { threadId: nativeId });
-    else if (action === "review") await this.rpc("review/start", { threadId: nativeId, target: body.target ?? { type: "uncommittedChanges" } });
-    else if (action === "rename") {
-      const name = typeof args === "string" ? args : string(body.name);
-      if (!name.trim()) throw new ControlError("invalid", "rename requires a name");
+    if (action === "compact" || action === "review") {
+      const instructions = typeof args === "string" ? args.trim() : "";
+      const target = instructions ? { type: "custom", instructions } : body.target ?? { type: "uncommittedChanges" };
+      return this.startActionTurn(nativeId, action, target);
+    }
+    if (action === "rename") {
+      const name = (typeof args === "string" ? args : string(body.name)).trim();
+      if (!name) throw new ControlError("invalid", "rename requires a name");
       await this.rpc("thread/name/set", { threadId: nativeId, name });
     } else if (action === "fork") {
       const thread = object((await this.rpc("thread/fork", { threadId: nativeId, excludeTurns: true })).thread);
@@ -197,13 +249,41 @@ export class CodexControl implements SourceControl {
     } else if (action === "undo") {
       let beforeTurnId = string(body.beforeTurnId);
       if (!beforeTurnId) {
-        const thread = object((await this.rpc("thread/read", { threadId: nativeId, includeTurns: true })).thread);
-        beforeTurnId = string((Array.isArray(thread.turns) ? thread.turns.map(object) : []).at(-1)?.id);
+        const page = await this.rpc("thread/turns/list", { threadId: nativeId, limit: 1, sortDirection: "desc" });
+        beforeTurnId = string(Array.isArray(page.data) ? object(page.data[0]).id : undefined);
       }
       if (!beforeTurnId) throw new ControlError("invalid", "No turn to undo");
       await this.rpc("thread/revert", { threadId: nativeId, beforeTurnId });
     } else throw new ControlError("invalid", "Unsupported session action");
     return {};
+  }
+
+  private trackTurn(nativeId: string, externalTurnId?: string): RunningTurn {
+    const { promise, resolve } = Promise.withResolvers<TurnResult>();
+    const running: RunningTurn = { promise, resolve, settings: externalTurnId ? {} : structuredClone(this.threadPolicies.get(nativeId) ?? {}),
+      ...(externalTurnId ? { turnId: externalTurnId, external: true, pendingAdmissions: 0 } : {}) };
+    this.running.set(nativeId, running);
+    return running;
+  }
+
+  private async startActionTurn(nativeId: string, action: "compact" | "review", target: unknown): Promise<{ done: Promise<TurnResult> }> {
+    const running = this.trackTurn(nativeId);
+    try {
+      const result = action === "compact"
+        ? await this.rpc("thread/compact/start", { threadId: nativeId })
+        : await this.rpc("review/start", { threadId: nativeId, target });
+      const turn = object(result.turn);
+      const turnId = string(turn.id) || this.turnIds.get(nativeId);
+      if (this.running.get(nativeId) === running && turnId) {
+        running.turnId = turnId;
+        this.turnIds.set(nativeId, turnId);
+      }
+      if (turn.status && turn.status !== "inProgress" && this.running.get(nativeId) === running) this.finish(nativeId, turn);
+      return { done: running.promise };
+    } catch (error) {
+      if (this.running.get(nativeId) === running) this.running.delete(nativeId);
+      throw error;
+    }
   }
   pendingApprovals(nativeId: string): PendingApproval[] { return [...(this.approvals.get(nativeId)?.values() ?? [])].map(value => structuredClone(value.meta)); }
 
@@ -236,8 +316,8 @@ export class CodexControl implements SourceControl {
     await this.connected();
     if (!request.cwd?.trim() || !request.prompt?.trim() && !request.items?.length) throw new ControlError("invalid", "cwd and prompt or items are required");
     const params: ThreadStartParams = { cwd: request.cwd, ...(request.model ? { model: request.model } : {}), ...(request.effort ? { config: { model_reasoning_effort: request.effort } } : {}),
-      ...(request.approvalPolicy !== undefined ? { approvalPolicy: request.approvalPolicy } : {}),
-      ...(request.sandbox !== undefined ? { sandbox: request.sandbox } : {}) };
+      ...(request.approvalPolicy !== undefined && request.approvalPolicy !== null ? { approvalPolicy: request.approvalPolicy } : {}),
+      ...(request.sandbox !== undefined && request.sandbox !== null ? { sandbox: request.sandbox } : {}) };
     const thread = object((await this.rpc("thread/start", params)).thread);
     const nativeId = string(thread.id);
     if (!nativeId) throw new ControlError("unavailable", "Codex returned no thread id");
@@ -250,11 +330,11 @@ export class CodexControl implements SourceControl {
   async send(nativeId: string, text: string, policy?: TurnPolicy): Promise<TurnHandle> {
     const observer = this.session(nativeId);
     if (!text?.trim() && !policy?.items?.length) throw new ControlError("invalid", "prompt or items are required");
-    if (this.running.has(nativeId) || this.turnIds.has(nativeId) || observer.busy(nativeId)) throw new ControlError("busy", "Codex turn is already running");
+    if (this.startingActions.has(nativeId) || this.running.has(nativeId) || this.turnIds.has(nativeId) || observer.busy(nativeId)) throw new ControlError("busy", "Codex turn is already running");
     const terminal = this.owns(nativeId) ? undefined : await this.refreshTerminal?.(nativeId);
-    if (this.running.has(nativeId) || this.turnIds.has(nativeId) || observer.busy(nativeId)) throw new ControlError("busy", "Codex turn is already running");
-    if (terminal?.state === "open" && terminal.busy) throw new ControlError("busy", "Codex terminal turn is already running");
-    if (terminal?.state === "open" && !policy?.confirmTerminal) throw new ControlError("terminal_open", "Terminal still holds this session");
+    if (this.startingActions.has(nativeId) || this.running.has(nativeId) || this.turnIds.has(nativeId) || observer.busy(nativeId)) throw new ControlError("busy", "Codex turn is already running");
+    if (terminal?.state === "open" && terminal.busy) throw new ControlError("busy", "Another Codex process is using this session");
+    if (terminal?.state === "open" && !policy?.confirmTerminal) throw new ControlError("terminal_open", "Another Codex process is using this session");
     const settings = { ...this.threadPolicies.get(nativeId), ...controlSettings(policy ?? {}) };
     if (terminal?.state === "open" && terminal.holder === "other") {
       const thread = object((await this.rpc("thread/fork", this.resumeParams(nativeId, settings))).thread);
@@ -269,6 +349,114 @@ export class CodexControl implements SourceControl {
     // The job runner supplies persisted settings after a hub restart.
     this.threadPolicies.set(nativeId, settings);
     return this.launch(nativeId, text, policy);
+  }
+
+  async steer(nativeId: string, text: string, items?: InputItem[], expectedTurnId?: string, _priority?: "next" | "now" | "later", trackTurn = false): Promise<void | { turnId: string; done: Promise<TurnResult> }> {
+    const observer = this.session(nativeId);
+    if (!text?.trim() && !items?.length) throw new ControlError("invalid", "prompt or items are required");
+    if (expectedTurnId !== undefined && !expectedTurnId.trim()) throw new ControlError("invalid", "expectedTurnId must be nonempty");
+    const currentTurnId = this.turnIds.get(nativeId);
+    if (this.startingActions.has(nativeId)) throw new ControlError("busy", "Codex session action is starting");
+    const terminal = this.owns(nativeId) ? undefined : await this.refreshTerminal?.(nativeId, "steer");
+    if (terminal?.state === "open" && terminal.busy) throw new ControlError("busy", "Terminal turn is already running");
+    if (terminal?.state === "open") throw new ControlError("terminal_open", "Another Codex process is using this session");
+    let turnId = currentTurnId;
+    if (!turnId && observer.busy(nativeId)) {
+      const params: ThreadReadParams = { threadId: nativeId, includeTurns: true };
+      const thread = object((await this.rpc("thread/read", params)).thread);
+      if (statusFrom(thread.status) === "waiting_approval") throw new ControlError("busy", "Codex turn is waiting for approval");
+      turnId = string((Array.isArray(thread.turns) ? thread.turns.map(object) : []).find(turn => turn.status === "inProgress")?.id);
+    }
+    if (!turnId) throw new ControlError("not_found", "No running Codex turn");
+    const trackedTurnId = this.turnIds.get(nativeId);
+    if (expectedTurnId && turnId !== expectedTurnId ||
+      trackedTurnId !== currentTurnId) throw new ControlError("busy", "Codex running turn changed");
+    const running = this.running.get(nativeId);
+    const meta = this.lookup?.(nativeId);
+    if (running?.turnId && running.turnId !== turnId || running?.interrupted || running?.orphaned || this.pendingApprovals(nativeId).length || meta?.status === "waiting_approval" && !meta.pendingAsyncQuestion?.turnActive) throw new ControlError("busy", "Codex turn changed, is interrupted, recovering or waiting for approval");
+    const params: TurnSteerParams = { threadId: nativeId, input: codexInput(text, items), expectedTurnId: turnId };
+    // Completion and item notifications can arrive before the admission RPC replies.
+    const tracked = trackTurn ? running ?? this.trackTurn(nativeId, turnId) : undefined;
+    if (tracked?.pendingAdmissions !== undefined) tracked.pendingAdmissions++;
+    try {
+      await this.rpc("turn/steer", params);
+      if (tracked) {
+        tracked.pendingAdmissions = undefined;
+        return { turnId, done: tracked.promise };
+      }
+    } catch (error) {
+      if (tracked?.pendingAdmissions !== undefined && --tracked.pendingAdmissions === 0 && this.running.get(nativeId) === tracked) {
+        clearTimeout(tracked.orphaned);
+        this.running.delete(nativeId);
+      }
+      if (error instanceof ControlError && error.code === "invalid" && /expectedTurnId|expected.*turn|turn.*(?:mismatch|changed)/i.test(error.message)) throw new ControlError("busy", error.message);
+      throw error;
+    }
+  }
+
+  async queueInput(nativeId: string, text: string, items: InputItem[], clientId: string): Promise<InputAdmission> {
+    const observer = this.session(nativeId);
+    if (!text?.trim() && !items.length) throw new ControlError("invalid", "prompt or items are required");
+    await this.checkInputAccess(nativeId);
+    const running = this.running.get(nativeId);
+    if (this.startingActions.has(nativeId) || running?.interrupted || running?.orphaned || this.pendingApprovals(nativeId).length) {
+      throw new ControlError("busy", "Codex cannot accept queued input while changing turns or waiting for approval");
+    }
+    if (!observer.busy(nativeId) && !this.turnIds.has(nativeId) && !this.inputQueue.has(nativeId)) throw new ControlError("not_found", "No running Codex turn");
+    if (this.queueSupported && !this.queueUnsupportedThreads.has(nativeId)) {
+      try {
+        return await this.inputQueue.add(nativeId, codexInput(text, items), clientId);
+      } catch (error) {
+        if (!(error instanceof UnsupportedCodexQueue)) throw error;
+        if (error.threadOnly) this.queueUnsupportedThreads.add(nativeId);
+        else this.queueSupported = false;
+      }
+    }
+    // A steered hook reply shares the active turn's identity. Keep the command in the hub queue for its own turn.
+    if (isPromptHookCommand("codex", text)) throw new ControlError("busy", "Codex needs a new turn for this prompt hook command");
+    return await this.steer(nativeId, text, items, undefined, undefined, true) ?? {};
+  }
+
+  async resumeInput(nativeId: string, input: ForwardedInput): Promise<InputAdmission> {
+    return this.inputQueue.restore(nativeId, input);
+  }
+
+  async cancelInput(nativeId: string, uuid: string): Promise<boolean> {
+    this.session(nativeId);
+    await this.checkInputAccess(nativeId);
+    return this.inputQueue.cancel(nativeId, uuid);
+  }
+
+  async stopInput(nativeId: string, input: ForwardedInput): Promise<void> {
+    this.session(nativeId);
+    await this.checkInputAccess(nativeId);
+    return this.inputQueue.stop(nativeId, input);
+  }
+
+  async promoteInput(nativeId: string, uuid: string): Promise<InputPromotion> {
+    this.session(nativeId);
+    await this.checkInputAccess(nativeId);
+    return this.inputQueue.promote(nativeId, uuid);
+  }
+
+  private attachQueueThread(nativeId: string, force = false): Promise<void> {
+    const pending = this.queueAttachments.get(nativeId);
+    if (pending) return pending;
+    const attach = (async () => {
+      const observer = this.available();
+      if (force || !observer.attached(nativeId)) {
+        await this.checkInputAccess(nativeId);
+        await this.rpc("thread/resume", this.resumeParams(nativeId, this.threadPolicies.get(nativeId) ?? {}));
+      }
+      if (!observer.controlAttached(nativeId)) observer.attachControlThread(nativeId);
+    })().finally(() => this.queueAttachments.delete(nativeId));
+    this.queueAttachments.set(nativeId, attach);
+    return attach;
+  }
+
+  private async checkInputAccess(nativeId: string): Promise<void> {
+    const terminal = this.owns(nativeId) ? undefined : await this.refreshTerminal?.(nativeId);
+    if (terminal?.state === "open") throw new ControlError("terminal_open", "Another Codex process is using this session");
   }
 
   private resumeParams(nativeId: string, settings: TurnPolicy): ThreadResumeParams {
@@ -378,10 +566,8 @@ export class CodexControl implements SourceControl {
     return resolved;
   }
   private async launch(nativeId: string, text: string, request?: TurnPolicy, cwd = this.lookup?.(nativeId)?.cwd, currentModel = this.lookup?.(nativeId)?.details?.model?.id): Promise<TurnHandle> {
-    let resolve!: (result: TurnResult) => void;
-    const done = new Promise<TurnResult>(complete => { resolve = complete; });
-    const running: RunningTurn = { resolve, settings: structuredClone(this.threadPolicies.get(nativeId) ?? {}) };
-    this.running.set(nativeId, running);
+    const running = this.trackTurn(nativeId);
+    running.input = codexInput(text, request?.items);
     try {
       running.settings = await this.defaultSettings(running.settings, cwd, currentModel);
       const policy = running.settings;
@@ -392,29 +578,36 @@ export class CodexControl implements SourceControl {
         if (object(thread.status).type === "active") throw new ControlError("busy", "Codex turn is already running");
       }
       this.observer!.attachControlThread(nativeId);
-      const params: TurnStartParams = { threadId: nativeId, input: codexInput(text, request?.items), ...(policy.model !== undefined ? { model: policy.model } : {}), ...(policy.effort !== undefined ? { effort: policy.effort } : {}), ...approvalParams,
+      const params: TurnStartParams = { threadId: nativeId, input: running.input, ...(policy.model !== undefined ? { model: policy.model } : {}), ...(policy.effort !== undefined ? { effort: policy.effort } : {}), ...approvalParams,
         ...(policy?.sandbox !== undefined ? { sandboxPolicy: policy.sandbox === null ? null : sandboxPolicy(policy.sandbox) } : {}) };
       const turn = object((await this.rpc("turn/start", params)).turn);
       running.turnId = string(turn.id);
       if (this.running.get(nativeId) === running && running.turnId) this.turnIds.set(nativeId, running.turnId);
       if (turn.status && turn.status !== "inProgress" && this.running.get(nativeId) === running) this.finish(nativeId, turn);
-      return { nativeId, done };
-    } catch (error) { if (this.running.get(nativeId) === running) this.running.delete(nativeId); throw error; }
+      return { nativeId, done: running.promise };
+    } catch (error) {
+      if (this.running.get(nativeId) === running) this.running.delete(nativeId);
+      this.observer?.releaseIdleControlThread(nativeId);
+      throw error;
+    }
   }
 
-  async interrupt(nativeId: string): Promise<void> {
+  async interrupt(nativeId: string, expectedTurnId?: string): Promise<void> {
     this.session(nativeId);
     let turnId = this.turnIds.get(nativeId);
-    if (!turnId && this.observer!.busy(nativeId)) {
+    if (expectedTurnId || !turnId && this.observer!.busy(nativeId)) {
       const params: ThreadReadParams = { threadId: nativeId, includeTurns: true };
       const thread = object((await this.rpc("thread/read", params)).thread);
+      if (expectedTurnId && statusFrom(thread.status) === "waiting_approval") throw new ControlError("busy", "Codex turn is waiting for approval");
       turnId = (Array.isArray(thread.turns) ? thread.turns.map(object) : []).find(turn => turn.status === "inProgress")?.id as string | undefined;
     }
     if (!turnId) throw new ControlError("not_found", "No running Codex turn");
+    if (expectedTurnId && (turnId !== expectedTurnId || this.turnIds.has(nativeId) && this.turnIds.get(nativeId) !== expectedTurnId)) throw new ControlError("busy", "Codex running turn changed");
+    if (expectedTurnId && (this.pendingApprovals(nativeId).length || this.lookup?.(nativeId)?.staleReason !== "spinning")) throw new ControlError("busy", "Codex turn is no longer spinning or is waiting for approval");
     const params: TurnInterruptParams = { threadId: nativeId, turnId };
-    await this.rpc("turn/interrupt", params);
     const running = this.running.get(nativeId);
-    if (running) running.interrupted = true;
+    await this.rpc("turn/interrupt", params);
+    if (running && this.running.get(nativeId) === running && (!running.turnId || running.turnId === turnId)) running.interrupted = true;
   }
 
   async close(nativeId: string): Promise<void> {
@@ -430,23 +623,36 @@ export class CodexControl implements SourceControl {
     this.turnIds.delete(nativeId); this.approvals.delete(nativeId); this.changed(nativeId);
   }
 
-  async respond(nativeId: string, requestId: string, decision: ApprovalDecision): Promise<void> {
+  async respond(nativeId: string, requestId: string, decision: ApprovalDecision, answers?: ApprovalAnswers, notes?: ApprovalAnswers): Promise<void> {
     const observer = this.session(nativeId);
     const approval = this.approvals.get(nativeId)?.get(requestId);
     if (!approval) throw new ControlError("not_found", "Approval request is no longer pending");
     if (!approval.meta.options.includes(decision)) throw new ControlError("invalid", "Decision is not supported by this request");
     const request = approval.request;
     let result: unknown;
+    const chosenAnswers = Object.create(null) as ApprovalAnswers;
+    const chosenNotes = Object.create(null) as ApprovalAnswers;
     if (request.method === "item/commandExecution/requestApproval") result = { decision: decision === "accept_session" ? "acceptForSession" : decision } satisfies CommandExecutionRequestApprovalResponse;
     else if (request.method === "item/fileChange/requestApproval") result = { decision: decision === "accept_session" ? "acceptForSession" : decision } satisfies FileChangeRequestApprovalResponse;
     else if (request.method === "item/permissions/requestApproval") {
       const permissions = (request.params as unknown as PermissionsRequestApprovalParams).permissions;
       result = { permissions: decision === "accept" || decision === "accept_session" ? { ...(permissions.network ? { network: permissions.network } : {}), ...(permissions.fileSystem ? { fileSystem: permissions.fileSystem } : {}) } : {}, scope: decision === "accept_session" ? "session" : "turn" } satisfies PermissionsRequestApprovalResponse;
-    } else if (request.method === "item/tool/requestUserInput") result = { answers: {} } satisfies ToolRequestUserInputResponse;
+    } else if (request.method === "item/tool/requestUserInput") {
+      const chosen = Object.create(null) as ToolRequestUserInputResponse["answers"];
+      if (decision === "accept") for (const question of approval.meta.questions ?? []) {
+        const answer = answers?.[question.id ?? question.question]?.trim() ?? answers?.[question.question]?.trim();
+        if (!answer) throw new ControlError("invalid", `Missing answer for question: ${question.question}`);
+        const note = notes?.[question.id ?? question.question]?.trim() ?? notes?.[question.question]?.trim();
+        chosenAnswers[question.question] = answer;
+        if (note) chosenNotes[question.question] = note;
+        chosen[question.id ?? question.question] = { answers: [answer, ...(note ? [`user_note: ${note}`] : [])] };
+      }
+      result = { answers: chosen } satisfies ToolRequestUserInputResponse;
+    }
     else if (request.method === "mcpServer/elicitation/request") result = { action: decision === "cancel" ? "cancel" : "decline", content: null, _meta: null } satisfies McpServerElicitationRequestResponse;
     else throw new ControlError("invalid", "Unsupported approval request");
     this.approvals.get(nativeId)?.delete(requestId); this.changed(nativeId);
-    try { observer.response(requestId, result, decision); }
+    try { observer.response(requestId, result, decision, Object.keys(chosenAnswers).length ? chosenAnswers : undefined, Object.keys(chosenNotes).length ? chosenNotes : undefined); }
     catch (error) {
       this.approvals.get(nativeId)?.set(requestId, approval);
       this.changed(nativeId);
@@ -455,6 +661,7 @@ export class CodexControl implements SourceControl {
   }
 
   private notification(method: string, params: JsonObject): void {
+    this.inputQueue.notification(method, params);
     if (method === "thread/started") {
       const thread = object(params.thread);
       if (thread.ephemeral === true) {
@@ -470,6 +677,15 @@ export class CodexControl implements SourceControl {
     const id = string(params.threadId);
     if (!id) return;
     if (this.ephemeralProbeThreads.has(id)) return;
+    if (method === "hook/completed") {
+      const feedback = promptHookReply(params).flatMap(event => event.body.type === "message" ? [event.body.text] : []).join("\n");
+      if (feedback) {
+        const turnId = string(params.turnId), running = this.running.get(id);
+        const submitted = this.inputQueue.hookInput(id, turnId, feedback) ?? (running?.turnId === turnId ? running.input : undefined);
+        if (running?.turnId === turnId) running.finalText = feedback;
+        if (submitted) this.observer?.publishHookInput(id, turnId, submitted);
+      }
+    }
     if (method === "turn/started") {
       const turnId = string(object(params.turn).id);
       if (turnId) {
@@ -480,7 +696,18 @@ export class CodexControl implements SourceControl {
     }
     if (method === "item/completed") {
       const item = object(params.item), running = this.running.get(id);
-      if (running && item.type === "agentMessage" && (!running.turnId || !params.turnId || params.turnId === running.turnId)) running.finalText = string(item.text);
+      if (running && mapItem(item, true).some(event => event.body.type === "message" && event.body.role === "assistant") && (!running.turnId || !params.turnId || params.turnId === running.turnId)) running.finalText = string(item.text ?? item.review);
+    }
+    if (method === "thread/status/changed") {
+      const running = this.running.get(id), status = statusFrom(params.status);
+      if (running?.external && (status === "idle" || status === "error")) {
+        // A passive observer can see the thread return to idle before it gets turn/completed.
+        void this.recordedTurn(id, running.turnId).then(recorded => {
+          if (this.running.get(id) === running && recorded && recorded.status !== "inProgress") {
+            this.settle(id, codexTurnResult(recorded as unknown as Turn, running.finalText));
+          }
+        }, () => { /* the turn notification or reconnect recovery can still settle it */ });
+      }
     }
     if (method === "turn/completed") this.finish(id, object(params.turn));
     if (method === "thread/closed") this.finish(id, { status: "failed", error: { message: "Codex thread closed", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } });
@@ -490,8 +717,14 @@ export class CodexControl implements SourceControl {
     const running = this.running.get(id);
     if (!running) return;
     clearTimeout(running.orphaned);
-    this.running.delete(id); this.turnIds.delete(id);
+    this.running.delete(id);
+    if (!running.turnId || this.turnIds.get(id) === running.turnId) this.turnIds.delete(id);
     running.resolve(result); this.changed(id);
+  }
+
+  private async recordedTurn(id: string, turnId?: string): Promise<JsonObject | undefined> {
+    const turns = object((await this.rpc("thread/read", { threadId: id, includeTurns: true })).thread).turns;
+    return (Array.isArray(turns) ? turns : []).map(object).findLast(item => !turnId || item.id === turnId);
   }
 
   /**
@@ -502,17 +735,16 @@ export class CodexControl implements SourceControl {
     try {
       const thread = object((await this.rpc("thread/resume", this.resumeParams(id, turn.settings))).thread);
       if (this.running.get(id) !== turn) return;
-      if (object(thread.status).type === "active") {
+      const active = object(thread.status).type === "active";
+      // A different external turn may already be active after the connection returns.
+      const recorded = !active || turn.external ? await this.recordedTurn(id, turn.turnId) : undefined;
+      if (this.running.get(id) !== turn) return;
+      if (recorded && recorded.status !== "inProgress") this.settle(id, codexTurnResult(recorded as unknown as Turn, turn.finalText));
+      else if (active && (!turn.external || recorded)) {
         this.observer!.attachControlThread(id);
         clearTimeout(turn.orphaned); turn.orphaned = undefined;
         if (turn.turnId) this.turnIds.set(id, turn.turnId);
-        return;
-      }
-      const turns = object((await this.rpc("thread/read", { threadId: id, includeTurns: true })).thread).turns;
-      const recorded = (Array.isArray(turns) ? turns : []).map(object).filter(item => !turn.turnId || item.id === turn.turnId).at(-1);
-      if (this.running.get(id) !== turn) return;
-      if (recorded && recorded.status !== "inProgress") this.settle(id, codexTurnResult(recorded as unknown as Turn, turn.finalText));
-      else this.settle(id, { outcome: "failed", error: "Codex turn was lost while the app-server was disconnected", transient: true });
+      } else this.settle(id, { outcome: "failed", error: "Codex turn was lost while the app-server was disconnected", transient: true });
     } catch {
       // A failed recovery leaves the orphan timer to settle the turn.
     }
@@ -524,8 +756,17 @@ export class CodexControl implements SourceControl {
     if (turn.id && turnId && turn.id !== turnId) return;
     if (running && (!running.turnId || !turn.id || turn.id === running.turnId)) {
       clearTimeout(running.orphaned);
-      running.resolve(codexTurnResult(turn as unknown as Turn, running.finalText)); this.running.delete(id);
+      const result = codexTurnResult(turn as unknown as Turn, running.finalText);
+      // The final item may have been emitted before the hub attached to this turn.
+      if (running.external && running.turnId && turn.id && result.finalText === undefined) {
+        running.resolve(this.recordedTurn(id, running.turnId).then(recorded =>
+          recorded ? { ...result, finalText: codexTurnResult(recorded as unknown as Turn).finalText } : result, () => result));
+      } else running.resolve(result);
+      this.running.delete(id);
     }
-    this.turnIds.delete(id); this.approvals.delete(id); this.changed(id);
+    if (!turn.id || !this.turnIds.has(id) || this.turnIds.get(id) === turn.id) {
+      this.turnIds.delete(id); this.approvals.delete(id);
+    }
+    this.changed(id);
   }
 }

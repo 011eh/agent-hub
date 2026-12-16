@@ -12,8 +12,13 @@ export function classifyUserMessage(value: string): UserMessagePart[] {
     collaboration_mode: { kind: "other", label: "协作模式" },
     system_reminder: { kind: "system_reminder", label: "系统提醒" },
     "system-reminder": { kind: "system_reminder", label: "系统提醒" },
+    skill: { kind: "skill", label: "技能内容" },
   });
   return parts.flatMap(part => {
+    if (part.injected?.kind === "skill") {
+      const name = /<name>\s*([^<\r\n]+?)\s*<\/name>/i.exec(part.text)?.[1];
+      return [name ? { ...part, injected: { kind: "skill" as const, label: `使用技能：${name}` } } : part];
+    }
     if (part.injected) return [part];
     // Plain permission preambles have no XML delimiter. Only their recognized
     // configuration lines are separable. Additional prose stays a user message.

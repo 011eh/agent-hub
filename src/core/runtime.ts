@@ -15,6 +15,7 @@ export class SourceRuntime {
   private pending = Promise.resolve();
   private starting?: Promise<void>;
   private refreshTimer?: ReturnType<typeof setInterval>;
+  private stopping = false;
   private onError: (error: unknown) => void;
   private states = new Map<string, SourceHealth>();
   private discovered = new Map<string, Set<string>>();
@@ -46,8 +47,12 @@ export class SourceRuntime {
   }
 
   private async refresh(source: AgentSource): Promise<void> {
+    if (this.stopping) return;
     const sessions = await source.listSessions();
     for (const meta of sessions) this.upsert(meta);
+    const discovered = new Set(sessions.map(meta => meta.sessionId));
+    if (source.durableHistory) this.store.reconcileSource(source.kind, discovered);
+    this.discovered.set(source.kind, discovered);
     this.states.get(source.kind)!.sessions = sessions.length;
   }
 
@@ -109,6 +114,9 @@ export class SourceRuntime {
   async stop(): Promise<void> {
     await this.starting;
     clearInterval(this.refreshTimer);
+    // Let in-flight refreshes finish before sources close their databases, then block new ones.
+    await this.pending;
+    this.stopping = true;
     const results = await Promise.allSettled(this.sources.map(source => source.stop()));
     await this.pending;
     for (const result of results) if (result.status === "rejected") this.report(result.reason);

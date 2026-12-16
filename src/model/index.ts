@@ -2,7 +2,7 @@ export type Cursor = number;
 
 export const machineColorPresets = ["neutral", "blue", "teal", "purple", "orange", "green", "pink", "indigo"] as const;
 export type MachineColorPreset = typeof machineColorPresets[number];
-export const builtInMachineIcons = ["desktop", "laptop", "server", "cloud"] as const;
+export const builtInMachineIcons = ["desktop", "portable", "server", "cloud"] as const;
 export type BuiltInMachineIcon = typeof builtInMachineIcons[number];
 export type MachineIcon = string;
 export type MachineColor = MachineColorPreset | `#${string}`;
@@ -36,7 +36,7 @@ export function defaultMachineColor(name: string, local = false): MachineColor {
 
 export const machineOperatingSystems = ["windows", "macos", "linux", "other"] as const;
 export type MachineOs = typeof machineOperatingSystems[number];
-export const machineDeviceTypes = ["desktop", "laptop", "server"] as const;
+export const machineDeviceTypes = ["desktop", "portable", "server"] as const;
 export type MachineDevice = typeof machineDeviceTypes[number];
 
 export interface MachineMeta {
@@ -49,6 +49,8 @@ export interface MachineMeta {
   /** Detected form factor; the default icon when none is configured. */
   device?: MachineDevice;
   online: boolean;
+  /** Whether this machine accepts control requests from the current hub. */
+  controlAllowed?: boolean;
   local?: boolean;
   url?: string;
   failures?: number;
@@ -94,6 +96,9 @@ export interface TaskOutput { text: string; offset: number; size: number; trunca
 export interface SessionError {
   message: string;
   at: string;
+  /** Earlier source timestamp accepted by existing acknowledgments of this failure. */
+  acknowledgmentAt?: string;
+  kind?: "context_overflow";
 }
 
 export interface SessionContext {
@@ -101,6 +106,8 @@ export interface SessionContext {
   window?: number;
   /** Latest request token categories reported by the source. */
   usage?: TokenUsage;
+  /** Estimated Claude prompt-cache lifetime, anchored to the request rather than statusline refreshes. */
+  cache?: { updatedAt: string; ttlMs: number; requestId?: string };
   /** Local estimate of conversation/tool text since the latest compaction. */
   messageTokens?: number;
   /** Remaining used tokens after the local message estimate. */
@@ -166,51 +173,90 @@ export interface InjectedContext {
   label: string;
 }
 
+/** Public facts reported by the agent for one context compaction. */
+export interface ContextCompaction {
+  /** Earlier provisional tool identities proven to describe this compaction. */
+  mergedCallIds?: string[];
+  trigger?: "manual" | "auto";
+  beforeTokens?: number;
+  afterTokens?: number;
+  durationMs?: number;
+  summary?: string;
+}
+
 export type HubEvent = {
   sessionId: string;
   seq: number;
   ts: string;
   raw?: unknown;
 } & (
-  | { type: "message"; role: "user" | "assistant" | "system"; text: string; itemId?: string; injected?: InjectedContext; images?: { src: string }[]; files?: { name: string; path: string }[] }
+  | { type: "message"; role: "user" | "assistant" | "system"; text: string; itemId?: string; injected?: InjectedContext; images?: { src: string }[]; files?: { name: string; path: string }[]; questions?: ApprovalQuestion[]; delivery?: "async" }
+  | { type: "subagent_message"; sender: string; recipient: string; messageType?: string; text: string; encrypted?: boolean; itemId?: string }
   | { type: "message_delta"; itemId: string; text: string }
   | { type: "reasoning"; text: string; itemId?: string }
-  | { type: "tool_call"; callId: string; name: string; server?: string; title?: string; input?: unknown }
-  | { type: "tool_call_update"; callId: string; status?: TaskStatus; outputDelta?: string; output?: string; exitCode?: number; taskId?: string; background?: boolean }
+  | { type: "tool_call"; callId: string; name: string; server?: string; title?: string; input?: unknown; compaction?: ContextCompaction; questions?: ApprovalQuestion[] }
+  | { type: "tool_call_update"; callId: string; status?: TaskStatus; outputDelta?: string; output?: string; exitCode?: number; taskId?: string; background?: boolean; compaction?: ContextCompaction; questionResponse?: QuestionResponse }
   | { type: "plan"; entries: { text: string; status: "pending" | "in_progress" | "completed" }[] }
-  | { type: "approval_request"; callId?: string; text: string; requestId?: string; options?: ApprovalDecision[] }
+  | { type: "approval_request"; callId?: string; text: string; details?: string; requestId?: string; options?: ApprovalDecision[]; questions?: ApprovalQuestion[] }
   /** A hub-answerable approval left the pending list; decision is absent when it was answered or withdrawn elsewhere. */
-  | { type: "approval_resolved"; requestId: string; decision?: ApprovalDecision }
-  | { type: "status_changed"; status: SessionStatus; marker?: TurnMarker; error?: string }
+  | ({ type: "approval_resolved"; requestId: string } & QuestionResponse)
+  | { type: "status_changed"; status: SessionStatus; marker?: TurnMarker; error?: string; turnId?: string }
   | { type: "other"; label: string }
 );
 
+export interface UncollectedCodexResult {
+  job: string;
+  source?: "wrapper" | "hub";
+  state?: JobState;
+  sessionId?: string;
+  /** Native Codex thread ID from the explicit session link, when available. */
+  nativeId?: string;
+  tag?: string;
+  code: number;
+  finished: number;
+}
+
 export interface SessionMeta {
   sessionId: string;
+  /** Previous local identity when a persisted adapter cache moves to a renamed machine. */
+  previousSessionId?: string;
   machine: string;
   kind: string;
   nativeId: string;
   title?: string;
   cwd?: string;
   status: SessionStatus;
+  /** The most recent turn result. Cleared when a new turn starts. */
+  lastTurnMarker?: TurnMarker;
+  /** Timestamp of the most recent turn marker, retained while a new turn runs. */
+  lastTurnMarkerAt?: string;
   startedAt?: string;
   updatedAt?: string;
   /** ISO timestamp of the latest real user prompt that started a turn. */
   lastPromptAt?: string;
+  /** Timestamp when the most recent turn started, including autonomous task notifications. */
+  lastTurnStartedAt?: string;
   /** True while no real prompt, assistant content, reasoning, or tool call exists. */
   empty?: boolean;
   parentSessionId?: string;
   subagentOf?: string;
+  /** Session this one continues after a conversation rewind. The UI shows both as one conversation. */
+  rewoundFrom?: string;
   tasks?: SessionTask[];
   context?: SessionContext;
   details?: SessionDetails;
   stale?: boolean;
+  staleReason?: "inactive" | "spinning" | "cached";
   lastError?: SessionError;
   /** Latest compaction failure reported by the agent; cleared by a later success. */
   compactError?: string;
   mcpUsage?: { lastCall: string; count: number; call?: string; seq?: number };
   /** Unanswered approval requests the hub can answer. Present only on controllable sessions. */
   pendingApprovals?: PendingApproval[];
+  /** Unanswered Codex questions, retained after the turn ends. Active turns accept answers via steer. */
+  pendingAsyncQuestion?: { questions: ApprovalQuestion[]; turnActive: boolean };
+  /** Finished external Codex jobs awaiting the parent's explicit continuation or dismissal. */
+  uncollectedCodexResults?: UncollectedCodexResult[];
   terminal?: TerminalState;
   /** True while the hub control driver holds a live Claude child or attached Codex thread. */
   loaded?: boolean;
@@ -249,21 +295,29 @@ export function isSandboxMode(value: unknown): value is SandboxMode {
 }
 
 export interface ApprovalQuestion {
+  id?: string;
   question: string;
   header?: string;
   multiSelect?: boolean;
   options: { label: string; description?: string }[];
 }
 
-/** Answers to ApprovalQuestion entries, keyed by question text; multi-select labels are joined with ", ". */
+/** Answers keyed by question text. Adapters also accept native question IDs. */
 export type ApprovalAnswers = Record<string, string>;
+
+export interface QuestionResponse {
+  decision?: ApprovalDecision;
+  answers?: ApprovalAnswers;
+  notes?: ApprovalAnswers;
+}
 
 export interface PendingApproval {
   requestId: string;
   text: string;
+  details?: string;
   callId?: string;
   options: ApprovalDecision[];
-  /** Present when the request asks the user to choose answers (Claude AskUserQuestion); accept then requires answers. */
+  /** Present for agent questions. Accepting requires answers. */
   questions?: ApprovalQuestion[];
   at: string;
 }
@@ -274,6 +328,7 @@ export interface TerminalState {
   pid?: number;
   busy?: boolean;
   holder?: "terminal" | "app-server" | "other";
+  codexSource?: "cli" | "exec" | "subagent";
 }
 export type InputItem = { type: "image"; path: string } | { type: "file"; path: string; name: string } | { type: "skill"; name: string; path: string } | { type: "command"; name: string };
 export interface ControlSettings {
@@ -292,12 +347,13 @@ export interface ComposerCommand {
   path?: string;
 }
 export interface ComposerModel { id: string; label: string; efforts?: string[]; defaultEffort?: string }
-/** defaultModel names the model the agent picks when none is configured; display only, never sent. */
-export interface ComposerConfiguration { defaults: ControlSettings; effective: ControlSettings; defaultModel?: string }
+export interface ComposerConfiguration { defaults: ControlSettings; effective: ControlSettings }
 export type SessionAction = "compact" | "review" | "fork" | "rename" | "undo" | "rewind";
 /** Claude `rewind_files` control response: a dry run lists the files a rewind would restore or delete. */
 export interface RewindFilesResult {
   canRewind: boolean;
+  /** Prompt text from the rewound user message, ready for the new draft. */
+  draft?: string;
   error?: string;
   filesChanged?: string[];
   insertions?: number;
@@ -329,6 +385,28 @@ export interface TurnHandle {
   done: Promise<TurnResult>;
 }
 
+export interface ForwardedInput {
+  uuid?: string;
+  consumed?: boolean;
+  priority?: "later" | "now";
+  batchId?: string;
+  /** Durable native queue ownership, also recorded before admission is acknowledged. */
+  nativeQueue?: boolean;
+  clientId?: string;
+  turnId?: string;
+  uncertain?: boolean;
+}
+
+export interface InputAdmission extends ForwardedInput {
+  done?: Promise<TurnResult>;
+  onState?: (listener: (state: ForwardedInput) => void) => void;
+}
+
+export type InputPromotion =
+  | { status: "promoted"; uuid: string; pending?: boolean }
+  | { status: "consumed" }
+  | { status: "withdrawn" | "unconfirmed"; reason: string };
+
 /** Optional write side of a source. Core reaches it only through AgentSource.control. */
 export interface SourceControl {
   /** Starts a new session with its first turn. Resolves once the native session id is known. */
@@ -338,9 +416,23 @@ export interface SourceControl {
    * policy carries effective settings from the persisted job, including per-turn overrides after a hub restart.
    */
   send(nativeId: string, text: string, policy?: TurnPolicy): Promise<TurnHandle>;
+  /** The driver checks terminal ownership inside steer, including direct calls without a job. */
+  readonly checksTerminalOnSteer?: boolean;
+  /** Appends input to the active turn. trackTurn requests the result of the exact turn accepting the input. */
+  steer?(nativeId: string, text: string, items?: InputItem[], expectedTurnId?: string, priority?: "next" | "now" | "later", trackTurn?: boolean): Promise<void | { uuid?: string; turnId?: string; done?: Promise<TurnResult> }>;
+  /** Durable follow-up input whose result can belong to a subsequent native turn. */
+  queueInput?(nativeId: string, text: string, items: InputItem[], clientId: string): Promise<InputAdmission>;
+  /** Reattaches an already handed-off input by identity without submitting text again. */
+  resumeInput?(nativeId: string, input: ForwardedInput): Promise<InputAdmission>;
+  /** Stops the exact turn that consumed an already handed-off input. */
+  stopInput?(nativeId: string, input: ForwardedInput): Promise<void>;
+  /** Withdraws a native queued input. False means the agent already consumed it. */
+  cancelInput?(nativeId: string, uuid: string): Promise<boolean>;
+  /** Expedites a deferred input. Only a confirmed withdrawal without a replacement write is safe to replay. */
+  promoteInput?(nativeId: string, uuid: string): Promise<InputPromotion>;
   interrupt(nativeId: string): Promise<void>;
   close?(nativeId: string): Promise<void>;
-  respond(nativeId: string, requestId: string, decision: ApprovalDecision, answers?: ApprovalAnswers): Promise<void>;
+  respond(nativeId: string, requestId: string, decision: ApprovalDecision, answers?: ApprovalAnswers, notes?: ApprovalAnswers): Promise<void>;
   controllable(nativeId: string): boolean;
   /** Waits for a (re)connecting backend for a short grace period; resolves either way, callers recheck controllable. */
   ready?(): Promise<void>;
@@ -349,14 +441,13 @@ export interface SourceControl {
   /** Effective read-only defaults used by the composer before a turn starts. */
   defaults?(cwd?: string, nativeId?: string): Promise<ControlSettings>;
   /** Model the agent uses when no model is configured, for display only. */
-  defaultModel?(): Promise<string | undefined>;
-  action?(nativeId: string, action: SessionAction, args?: unknown): Promise<{ nativeId?: string; rewind?: RewindFilesResult }>;
+  action?(nativeId: string, action: SessionAction, args?: unknown): Promise<{ nativeId?: string; rewind?: RewindFilesResult; done?: Promise<TurnResult> }>;
   /** Applies control-driver settings that can change at runtime. */
   configure?(settings: { idleMinutes: number }): void;
   stop?(): Promise<void>;
 }
 
-export type ControlErrorCode = "unavailable" | "not_controllable" | "busy" | "terminal_open" | "not_found" | "invalid" | "not_queued";
+export type ControlErrorCode = "unavailable" | "not_controllable" | "busy" | "terminal_open" | "not_found" | "invalid" | "not_queued" | "input_consumed" | "input_not_cancellable";
 
 export class ControlError extends Error {
   readonly code: ControlErrorCode;
@@ -369,20 +460,46 @@ export type TurnPolicy = ControlSettings & { items?: InputItem[]; confirmTermina
 export type JobKind = "codex" | "claude" | "agy";
 export type JobState = "queued" | "running" | "completed" | "failed" | "cancelled";
 
+export interface JobRetry {
+  /** One-based upcoming retry. The original attempt is excluded. */
+  attempt: number;
+  maxAttempts: number;
+  nextRetryAt: string;
+  lastError: string;
+}
+
 /** One unit of dispatched work: a new session (cwd + prompt) or a follow-up turn (sessionId + prompt). */
 export interface Job extends ControlSettings {
   id: string;
+  clientRequestId?: string;
+  /** This job was delivered in the same turn as the referenced leading job. */
+  mergedInto?: string;
+  /** Input handed to the native agent, possibly awaiting its own subsequent turn. */
+  forwardedInput?: ForwardedInput;
+  /** Recorded before sending a durable native queue admission so recovery never resubmits it. */
+  nativeAdmission?: { clientId: string };
   kind: JobKind;
   state: JobState;
   prompt: string;
+  /** A hub session action parsed from a direct slash command. */
+  action?: SessionAction;
+  actionArgs?: unknown;
   cwd?: string;
   /** Hub session id of the controlled session; set once known. Absent for agy, which has no source. */
   sessionId?: string;
   parentSessionId?: string;
+  /** How completion was surfaced to the dispatching parent, persisted for restart idempotency. */
+  parentReportState?: "pending" | "direct" | "reminder" | "read" | "dismissed" | "handled";
+  parentReportJobId?: string;
+  parentReportWaitForTerminalClose?: boolean;
+  parentResultReadAt?: string;
+  /** The source job whose completion this parent follow-up reports. */
+  reportForJobId?: string;
   tag?: string;
   items?: InputItem[];
   confirmTerminal?: boolean;
   attempts: number;
+  retry?: JobRetry;
   createdAt: string;
   /** Order of insertion in the hub's job store, including jobs created in the same millisecond. */
   queueOrder?: number;
@@ -403,10 +520,14 @@ export interface AgentSource {
   stop(): Promise<void>;
   listSessions(): Promise<SessionMeta[]>;
   readEvents(nativeSessionId: string, since?: Cursor, limit?: number): Promise<Page<HubEvent>>;
+  /** Reads a finite snapshot of the full session for export, rehydrating bounded fields. */
+  exportEvents?(nativeSessionId: string, signal: AbortSignal): AsyncIterable<HubEvent>;
   readBefore?(nativeSessionId: string, before: Cursor, limit: number): Promise<Page<HubEvent>>;
   reportContext?(payload: unknown): Promise<SessionMeta | undefined>;
   accountLimits?(): AccountLimits | undefined;
-  diagnostics?(): AppServerHealth[];
+  diagnostics?(): AppServerHealth[] | ClaudeHealth | CodexHealth;
+  restartAppServer?(): Promise<void>;
+  codexHealth?(): CodexHealth;
   observeEvents?(listener: (event: HubEvent) => void): void;
   /** Applies hub settings changed at runtime. */
   configure?(settings: SourceSettings): void;
@@ -419,6 +540,8 @@ export interface AgentSource {
 export interface SourceSettings {
   contextWindows: Record<string, number>;
   codexStalledMinutes: number;
+  codexSpinAction?: "flag" | "interrupt";
+  recentWindowHours?: number;
   claudeIdleMinutes?: number;
 }
 
@@ -426,7 +549,31 @@ export interface AppServerHealth {
   url: string;
   connected: boolean;
   managed?: boolean;
+  canRestart?: boolean;
+  restarting?: boolean;
   pid?: number;
   lastError?: string;
   threads: string[];
+}
+
+export interface CodexHealth {
+  hooks: {
+    state: "installed" | "not_installed" | "untrusted" | "disabled" | "unknown";
+    trusted?: number;
+    untrusted?: number;
+    disabled?: number;
+    lastReceivedAt?: string;
+  };
+}
+
+export interface ClaudeHealth {
+  /** Installation is checked once when the source starts. Undefined means settings could not be read. */
+  hooks: { installed?: boolean; lastReceivedAt?: string };
+  sessions: {
+    sessionId: string;
+    title?: string;
+    status: SessionStatus;
+    terminalOpen: boolean;
+    loaded: boolean;
+  }[];
 }

@@ -1,7 +1,7 @@
-import type { AccountLimits, AppServerHealth, MachineDevice, MachineMeta, MachineOs } from "./index.ts";
+import type { AccountLimits, AppServerHealth, ClaudeHealth, CodexHealth, MachineDevice, MachineMeta, MachineOs } from "./index.ts";
 
 export type LogLevel = "info" | "warn" | "error";
-export type LogComponent = "core" | "claude" | "codex" | "peers" | "http" | "mcp";
+export type LogComponent = "core" | "claude" | "codex" | "peers" | "http" | "mcp" | "browser";
 export interface HubLogEntry { time: string; level: LogLevel; component: LogComponent; message: string }
 export interface McpCallEntry {
   id: number;
@@ -35,6 +35,8 @@ export interface SystemHealth {
   rss: number;
   peers: MachineMeta[];
   codexAppServer: AppServerHealth[];
+  claude?: ClaudeHealth;
+  codex?: CodexHealth;
   limits?: AccountLimits[];
   directoryFilters?: { collapse: string[]; hide: string[] };
   recentWindowHours?: number;
@@ -53,6 +55,9 @@ export interface EditableSettings extends ClientSettings {
   peers: { name: string; label: string; color: string; icon: string; enabled: boolean }[];
   contextWindows: Record<string, number>;
   codexStalledMinutes: number;
+  codexSpinAction: "flag" | "interrupt";
+  /** Present in settings returned by older hubs with a separate LAN control switch. */
+  control?: { lan: boolean };
 }
 
 /** A peer entry as shown in the settings view (URL shown redacted, token never sent). */
@@ -73,7 +78,7 @@ export interface SettingsView {
   editable: EditableSettings;
   readOnly: {
     machine: string;
-    /** OS hostname; the sidebar shows it while machineLabel is empty. */
+    /** OS hostname; the sidebar and empty machine-label field use it by default. */
     hostname: string;
     /** Detected form factor; the icon used while machineIcon is empty. */
     device: MachineDevice;
@@ -103,7 +108,7 @@ export interface ClientSettings {
 }
 /** 400 response of PUT /api/system/settings. */
 export interface SettingsErrorResponse { error: string; fields: Record<string, string> }
-export interface McpInfo { url: string; tools: { name: string; description: string }[] }
+export interface McpInfo { url: string; requiresToken?: boolean; tools: { name: string; description: string }[] }
 
 /** Categories for peer connection test results. */
 export type PeerErrorCategory = "timeout" | "refused" | "unauthorized" | "bad_response" | "ok";

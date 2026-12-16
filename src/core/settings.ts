@@ -11,11 +11,10 @@ export type { ClientSettings, PeerSettingsEntry } from "../model/system.ts";
 
 export type EditableSettings = BaseEditableSettings & {
   dispatch: Required<NonNullable<HubConfig["dispatch"]>>;
-  control: { lan: boolean };
 };
 export type SettingsView = Omit<BaseSettingsView, "editable"> & { editable: EditableSettings };
 
-export const editableFields = ["machineLabel", "machineColor", "machineIcon", "peers", "directoryFilters", "contextWindows", "codexStalledMinutes", "recentWindowHours", "olderAfterDays", "directorySessionLimit", "collapseInactiveDirectories", "dispatch", "control"] as const;
+export const editableFields = ["machineLabel", "machineColor", "machineIcon", "peers", "directoryFilters", "contextWindows", "codexStalledMinutes", "codexSpinAction", "recentWindowHours", "olderAfterDays", "directorySessionLimit", "collapseInactiveDirectories", "dispatch", "control"] as const;
 export const restartRequiredFields = ["ringSize", "logRetention", "mcpCallRetention", "port", "database", "lan", "sources", "webRoot"];
 
 // Peer mutation operations sent as part of the peers array — peers are now full objects, not label-only.
@@ -70,7 +69,8 @@ function peerEntry(peer: PeerConfig, envOverridden = false): PeerSettingsEntry {
     name: peer.name,
     label: peer.label ?? "",
     color: peer.color ?? "",
-    icon: peer.icon ?? "server",
+    // Empty means the peer's own icon applies.
+    icon: peer.icon ?? "",
     url: redactUrl(peer.url),
     tokenSet: Boolean(peer.token?.trim()),
     enabled: peer.enabled !== false,
@@ -89,16 +89,18 @@ export function settingsView(config: HubConfig, device?: MachineDevice): Setting
       machineLabel: config.machineLabel ?? "",
       machineColor: config.machineColor ?? "",
       machineIcon: config.machineIcon ?? "",
-      peers: config.peers.map(peer => ({ name: peer.name, label: peer.label ?? "", color: peer.color ?? "", icon: peer.icon ?? "server", enabled: peer.enabled !== false })),
+      peers: config.peers.map(peer => ({ name: peer.name, label: peer.label ?? "", color: peer.color ?? "", icon: peer.icon ?? "", enabled: peer.enabled !== false })),
       contextWindows: { ...config.contextWindows },
       codexStalledMinutes: config.codexStalledMinutes ?? configDefaults.codexStalledMinutes,
+      codexSpinAction: config.codexSpinAction ?? configDefaults.codexSpinAction,
       dispatch: {
         maxConcurrent: config.dispatch?.maxConcurrent ?? configDefaults.dispatch.maxConcurrent,
         retry: config.dispatch?.retry ?? configDefaults.dispatch.retry,
         claudeIdleMinutes: config.dispatch?.claudeIdleMinutes ?? configDefaults.dispatch.claudeIdleMinutes,
+        directReportMinutes: config.dispatch?.directReportMinutes ?? configDefaults.dispatch.directReportMinutes,
+        codexResultCommand: config.dispatch?.codexResultCommand ?? configDefaults.dispatch.codexResultCommand,
         codex: structuredClone(config.dispatch?.codex ?? {}),
       },
-      control: { lan: config.control?.lan ?? configDefaults.control.lan },
       ...clientSettings(config),
     },
     peers: config.peers.map(peer => peerEntry(peer, peersEnvOverridden)),
@@ -161,13 +163,16 @@ function patchIssues(body: unknown, envOverrides: Record<string, string>): Confi
   }
   if ("contextWindows" in body && !isObject(body.contextWindows)) issues.push({ field: "contextWindows", message: "contextWindows must be an object" });
   for (const key of ["codexStalledMinutes", "recentWindowHours", "olderAfterDays", "directorySessionLimit"]) if (key in body && typeof body[key] !== "number") issues.push({ field: key, message: `${key} must be a number` });
+  if ("codexSpinAction" in body && typeof body.codexSpinAction !== "string") issues.push({ field: "codexSpinAction", message: "codexSpinAction must be a string" });
   if ("collapseInactiveDirectories" in body && typeof body.collapseInactiveDirectories !== "boolean") issues.push({ field: "collapseInactiveDirectories", message: "collapseInactiveDirectories must be a boolean" });
   for (const key of ["dispatch", "control"] as const) {
     if (!(key in body)) continue;
     const value = body[key];
     if (!isObject(value)) { issues.push({ field: key, message: `${key} must be an object` }); continue; }
-    const allowed = key === "dispatch" ? ["maxConcurrent", "retry", "claudeIdleMinutes", "codex"] : ["lan"];
+    const allowed = key === "dispatch" ? ["maxConcurrent", "retry", "claudeIdleMinutes", "directReportMinutes", "codexResultCommand", "codex"] : ["lan"];
     for (const field of Object.keys(value)) if (!allowed.includes(field)) issues.push({ field: `${key}.${field}`, message: `Unknown ${key} setting` });
+    if (key === "dispatch" && "directReportMinutes" in value && typeof value.directReportMinutes !== "number") issues.push({ field: "dispatch.directReportMinutes", message: "dispatch.directReportMinutes must be a number" });
+    if (key === "dispatch" && "codexResultCommand" in value && typeof value.codexResultCommand !== "string") issues.push({ field: "dispatch.codexResultCommand", message: "dispatch.codexResultCommand must be a string" });
     if (key === "dispatch" && "codex" in value) {
       if (!isObject(value.codex)) issues.push({ field: "dispatch.codex", message: "dispatch.codex must be an object" });
       else for (const field of Object.keys(value.codex)) if (!["approvalPolicy", "sandbox"].includes(field)) issues.push({ field: `dispatch.codex.${field}`, message: "Unknown dispatch.codex setting" });
@@ -278,6 +283,7 @@ function merge(file: Record<string, unknown>, patch: Partial<EditableSettings>, 
   }
   if (patch.contextWindows) merged.contextWindows = Object.fromEntries(Object.entries(patch.contextWindows).map(([key, value]) => [key.trim(), value]));
   if (patch.codexStalledMinutes !== undefined) merged.codexStalledMinutes = patch.codexStalledMinutes;
+  if (patch.codexSpinAction !== undefined) merged.codexSpinAction = patch.codexSpinAction;
   if (patch.recentWindowHours !== undefined) merged.recentWindowHours = patch.recentWindowHours;
   if (patch.olderAfterDays !== undefined) merged.olderAfterDays = patch.olderAfterDays;
   if (patch.directorySessionLimit !== undefined) merged.directorySessionLimit = patch.directorySessionLimit;
@@ -289,6 +295,7 @@ function merge(file: Record<string, unknown>, patch: Partial<EditableSettings>, 
     if (codex && Object.keys(codex).length) dispatch.codex = { ...(isObject(previous.codex) ? previous.codex : {}), ...codex };
     merged.dispatch = dispatch;
   }
+  // Older clients still submit control.lan when saving other settings.
   if (patch.control) merged.control = { ...(isObject(merged.control) ? merged.control : {}), ...patch.control };
   return { merged, issues };
 }

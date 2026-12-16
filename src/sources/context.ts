@@ -16,6 +16,9 @@ export function contextText(since?: string): ContextText {
 /** Replace complete items and accumulate deltas without recounting tool snapshots. */
 export function addContextText(state: ContextText, event: EventBody, at: string): void {
   if (state.since && at < state.since) return;
+  // Compaction activity describes the context boundary itself, outside the new
+  // conversation's text. Counting its presentation would inflate the estimate.
+  if ((event.type === "tool_call" || event.type === "tool_call_update") && event.compaction !== undefined) return;
   let key: string;
   let value: string;
   let delta = false;
@@ -75,6 +78,24 @@ export function claudeUsage(value: unknown): number | undefined {
   if (!tokens(creation) || !tokens(read)) return undefined;
   const used = usage.input_tokens + creation + read;
   return tokens(used) ? used : undefined;
+}
+
+export function sameClaudeInput(left?: TokenUsage, right?: TokenUsage): boolean {
+  return !!left && !!right && (["input", "cachedInput", "cacheWriteInput"] as const).every(key => left[key] === right[key]);
+}
+
+export function claudeCache(value: unknown, updatedAt: string, previous?: SessionContext["cache"], requestId?: string): SessionContext["cache"] {
+  const usage = record(value);
+  const created = usage.cache_creation_input_tokens;
+  const read = usage.cache_read_input_tokens;
+  if (!(tokens(created) && created > 0 || tokens(read) && read > 0) || !Number.isFinite(Date.parse(updatedAt))) return undefined;
+  const creation = record(usage.cache_creation);
+  const hour = creation.ephemeral_1h_input_tokens;
+  const short = creation.ephemeral_5m_input_tokens;
+  const ttlMs = tokens(hour) && hour > 0 && short === 0 ? 3_600_000
+    : tokens(created) && created > 0 ? 300_000 : previous?.ttlMs ?? 300_000;
+  const at = requestId && previous?.requestId === requestId && previous.updatedAt < updatedAt ? previous.updatedAt : updatedAt;
+  return { updatedAt: at, ttlMs, ...(requestId ? { requestId } : {}) };
 }
 
 export function codexContext(value: unknown, updatedAt: string, observer = false): SessionContext | undefined {

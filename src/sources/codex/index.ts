@@ -1,15 +1,16 @@
-import { mkdir, stat, access } from "node:fs/promises";
+import { mkdir, stat, access, realpath } from "node:fs/promises";
 import { watch, type FSWatcher } from "node:fs";
 import { homedir } from "node:os";
 import { agenthubHome } from "../../home.ts";
 import { dirname, join, relative, resolve, isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
 import { backup, DatabaseSync } from "node:sqlite";
-import type { AgentSource, HubEvent, Page, AccountLimits, SessionMeta, SessionStatus, SourceCapabilities, SourceSettings } from "../../model/index.ts";
+import { ControlError, type AgentSource, type CodexHealth, type HubEvent, type Page, type AccountLimits, type SessionMeta, type SessionError, type SessionStatus, type SourceCapabilities, type SourceSettings } from "../../model/index.ts";
 import type { SourceContext } from "../index.ts";
 import { CursorIndex, type EventRow } from "./cursors.ts";
-import { ByteTail, readRange, rolloutPaths, summarize, updateSummary, type Summary } from "./rollout.ts";
-import { digest, mapRecord, object, storedEvent, string, text, title, type JsonObject, type MappedEvent, type EventBody } from "./mapping.ts";
+import { appliesTo } from "./tasks.ts";
+import { appendedStamp, ByteTail, inheritedRecord, MAX_LINE_BYTES, NO_PROGRESS_RUN_LIMIT, readRange, readRolloutSummary, rolloutPaths, updateSummary, type Summary, type SummaryStamp } from "./rollout.ts";
+import { digest, mapRecord, object, storedEvent, string, text, threadSpawn, title, type JsonObject, type MappedEvent, type EventBody } from "./mapping.ts";
 import { CodexObserver, type ObserverSink } from "./observer.ts";
 import { log } from "../../core/observability.ts";
 import { hasSessionContent } from "../../model/session.ts";
@@ -17,19 +18,25 @@ import { markdownCommands } from "../claude/commands.ts";
 import { codexProviders, codexDetails, accountLimits, mergeDetails, type ProviderConfig } from "../details.ts";
 import { estimateContext } from "../context.ts";
 import { CodexControl } from "./control.ts";
-import { codexTerminals, lockStates } from "../terminal.ts";
+import { codexLockProcesses, codexTerminals, lockStates, type CodexLockProcess } from "../terminal.ts";
 import { updateTask } from "../../model/tasks.ts";
 import { CodexAppServerManager } from "./appServer.ts";
+import { contextOverflowFailure } from "../../model/failures.ts";
+import { CodexHookSpool, codexHookHealth } from "./hooks.ts";
+import { readEnv } from "../../env.ts";
 
 export interface CodexSourceOptions {
   homeDir?: string;
   lockStates?: typeof lockStates;
+  lockProcesses?: typeof codexLockProcesses;
   terminalPlatform?: NodeJS.Platform;
   sessionsDir?: string;
   configPath?: string;
   discoveryWindowDays?: number;
   pollMs?: number;
   runningWindowMs?: number;
+  spoolPath?: string;
+  maxSpoolBytes?: number;
   appServerUrls?: string[];
   appServer?: {
     autoStart?: boolean;
@@ -44,6 +51,10 @@ export interface CodexSourceOptions {
   statePath?: string;
   /** Minutes without activity before an open turn is reported as possibly stalled. */
   stalledMinutes?: number;
+  /** Automatically interrupt controllable spinning turns when explicitly enabled. */
+  spinAction?: "flag" | "interrupt";
+  /** Hours an unanswered question keeps a session waiting once no turn is active. */
+  recentWindowHours?: number;
   debug?: (message: string) => void;
 }
 interface Rollout {
@@ -51,6 +62,7 @@ interface Rollout {
   summary: Summary;
   tail: ByteTail;
   initialEnd: number;
+  stamp?: SummaryStamp;
 }
 
 function positive(value: number | undefined, fallback: number, key: string): number {
@@ -67,6 +79,7 @@ export class CodexSource implements AgentSource {
   private readonly machine: string;
   private readonly homeDir: string;
   private readonly lockProbe: typeof lockStates;
+  private readonly lockProcesses: typeof codexLockProcesses;
   private readonly terminalPlatform: NodeJS.Platform;
   private terminalPollAt = 0;
   private readonly sessionsDir: string;
@@ -81,8 +94,14 @@ export class CodexSource implements AgentSource {
   private readonly windowMs: number;
   private readonly runningWindowMs: number;
   private stalledMs: number;
+  private spinAction: "flag" | "interrupt";
+  private questionWindowMs: number;
+  private readonly spinInterrupts = new Set<string>();
   private readonly pollMs: number;
   private readonly debug: (message: string) => void;
+  private readonly spoolPath: string;
+  private readonly maxSpoolBytes: number;
+  private hookSpool?: CodexHookSpool;
   private readonly observers: CodexObserver[];
   private readonly metas = new Map<string, SessionMeta>();
   private readonly files = new Map<string, Rollout>();
@@ -91,6 +110,7 @@ export class CodexSource implements AgentSource {
   private readonly liveTurns = new Map<string, { body: Extract<EventBody, { type: "status_changed" }>; at: string }>();
   // When an app-server last reported the thread as active; newer than a rollout terminal marker means a new turn.
   private readonly activeAt = new Map<string, string>();
+  private readonly asyncQuestions = new Map<string, { questions?: import("../../model/index.ts").ApprovalQuestion[]; at: string }>();
   private readonly attachments = new Map<string, Set<string>>();
   private readonly streamOwners = new Map<string, string>();
   private readonly epoch = randomUUID();
@@ -100,17 +120,33 @@ export class CodexSource implements AgentSource {
   private timer?: ReturnType<typeof setInterval>;
   private debounce?: ReturnType<typeof setTimeout>;
   private pending: Promise<unknown> = Promise.resolve();
+  private pendingTerminalPoll = Promise.resolve();
   private emit?: (event: HubEvent) => void;
   private upsert?: (meta: SessionMeta) => void;
   private active = false;
   private refreshQueued = false;
   private observed?: (event: HubEvent) => void;
   observeEvents(listener: (event: HubEvent) => void): void { this.observed = listener; }
+  private hookHealth: CodexHealth = { hooks: { state: "unknown" } };
+  private hookHealthAt = 0;
+  private hookHealthRefreshing = false;
   diagnostics() { return this.observers.map(observer => observer.health()); }
+  async restartAppServer(): Promise<void> {
+    const primary = this.observers[0];
+    if (!this.active || !primary) throw new ControlError("unavailable", "Codex app-server is unavailable");
+    await primary.restartAppServer();
+    this.hookHealthAt = 0;
+    void this.refreshHookHealth();
+  }
+  codexHealth(): CodexHealth { return structuredClone(this.hookHealth); }
   configure(settings: SourceSettings): void {
     const stalledMs = positive(settings.codexStalledMinutes, 10, "stalledMinutes") * 60_000;
-    if (stalledMs === this.stalledMs) return;
+    const spinAction = settings.codexSpinAction ?? "flag";
+    const questionWindowMs = positive(settings.recentWindowHours, 24, "recentWindowHours") * 3_600_000;
+    if (stalledMs === this.stalledMs && spinAction === this.spinAction && questionWindowMs === this.questionWindowMs) return;
     this.stalledMs = stalledMs;
+    this.spinAction = spinAction;
+    this.questionWindowMs = questionWindowMs;
     if (this.active) void this.serial(async () => { for (const id of this.metas.keys()) this.refreshMeta(id); });
   }
 
@@ -118,6 +154,7 @@ export class CodexSource implements AgentSource {
     this.machine = machine;
     this.homeDir = resolve(options.homeDir ?? join(homedir(), ".codex"));
     this.lockProbe = options.lockStates ?? lockStates;
+    this.lockProcesses = options.lockProcesses ?? codexLockProcesses;
     this.terminalPlatform = options.terminalPlatform ?? process.platform;
     this.configPath = resolve(options.configPath ?? join(this.homeDir, "config.toml"));
     this.sessionsDir = resolve(options.sessionsDir ?? join(this.homeDir, "sessions"));
@@ -128,51 +165,71 @@ export class CodexSource implements AgentSource {
     this.pollMs = positive(options.pollMs, 2_000, "pollMs");
     this.runningWindowMs = positive(options.runningWindowMs, 30_000, "runningWindowMs");
     this.stalledMs = positive(options.stalledMinutes, 10, "stalledMinutes") * 60_000;
+    this.spinAction = options.spinAction ?? "flag";
+    this.questionWindowMs = positive(options.recentWindowHours, 24, "recentWindowHours") * 3_600_000;
+    if (this.spinAction !== "flag" && this.spinAction !== "interrupt") throw new Error("codex.spinAction must be flag or interrupt");
     this.debug = options.debug ?? (message => log.info("codex", message));
+    this.spoolPath = resolve(options.spoolPath ?? readEnv("AGENTHUB_CODEX_SPOOL").value ?? join(agenthubHome(), "spool", "codex-hooks.jsonl"));
+    this.maxSpoolBytes = positive(options.maxSpoolBytes, 8 * 1024 * 1024, "maxSpoolBytes");
     const urls = options.appServerUrls ?? ["ws://127.0.0.1:4500"];
     if (!Array.isArray(urls) || urls.some(url => typeof url !== "string" || !["ws:", "wss:"].includes(new URL(url).protocol))) throw new Error("codex.appServerUrls must contain WebSocket URLs");
     this.capabilities = { liveDelta: urls.length > 0, status: true, control: urls.length > 0 };
     const sink: ObserverSink = {
-      prompt: (url, id, at) => { void this.serial(async () => {
+      prompt: (url, id, at, turnId) => { void this.serial(async () => {
         if (!this.active) return;
         const meta = this.ensureMeta(id);
-        this.liveTurns.set(id, { body: { type: "status_changed", status: "running" }, at });
+        this.liveTurns.set(id, { body: { type: "status_changed", status: "running", turnId }, at });
         this.statuses.get(id)?.set(url, "running");
         if (!meta.lastPromptAt || at > meta.lastPromptAt) {
           meta.lastPromptAt = at;
-          this.refreshMeta(id, true);
         }
+        this.refreshMeta(id, true);
       }); },
       turn: (url, id, body, at) => { void this.serial(async () => {
         if (!this.active) return;
         await this.ingestSession(id);
+        at = this.index?.terminalAt(id, body.turnId, body.marker) ?? at;
         this.liveTurns.set(id, { body, at });
         this.statuses.get(id)?.set(url, body.status);
         this.refreshMeta(id, true);
-        this.publish(id, { body, aliases: [] });
+        this.publish(id, { body, aliases: [] }, at);
       }); },
       thread: (url, id, metadata, status) => { void this.serial(async () => {
         if (!this.active) return;
         const previous = this.statuses.get(id)?.get(url);
-        const live = status === "running" || status === "waiting_approval" || previous !== undefined;
-        if (previous !== undefined && live) await this.ingestSession(id);
+        const live = status === "running" || status === "compacting" || status === "waiting_approval" || previous !== undefined;
+        if (previous !== undefined && live || previous === undefined && status === "error") await this.ingestSession(id);
         const meta = this.ensureMeta(id);
-        if (status === "error" && previous !== "error") {
+        const currentTurn = this.liveTurns.get(id);
+        if ((status === "idle" || status === "unknown") && currentTurn?.body.status === "running") this.liveTurns.delete(id);
+        if (status === "error" && previous !== "error" && !currentTurn?.body.marker) {
           const error = text(object(metadata.status).error ?? metadata.error) || meta.lastError?.message || "Codex thread failed";
-          this.liveTurns.set(id, { body: { type: "status_changed", status: "error", marker: "error", error }, at: new Date().toISOString() });
+          const at = meta.lastError?.at ??
+            (typeof metadata.updatedAt === "number" && Number.isFinite(metadata.updatedAt) ? new Date(metadata.updatedAt * 1000).toISOString() : meta.updatedAt ?? meta.startedAt ?? new Date().toISOString());
+          this.liveTurns.set(id, { body: { type: "status_changed", status: "error", marker: "error", error }, at });
         }
         const details = codexDetails("session_meta", metadata, new Date().toISOString());
-        this.linkChild(id, metadata.source);
+        const spawn = threadSpawn(metadata.source);
+        this.linkChild(id, string(metadata.parentThreadId) || string(spawn.parent_thread_id), string(metadata.agentRole) || string(spawn.agent_role));
+        if (string(metadata.name)) meta.title = string(metadata.name);
         if (details) meta.details = mergeDetails(meta.details, details);
         meta.cwd ||= string(metadata.cwd) || undefined;
         meta.startedAt ||= typeof metadata.createdAt === "number" ? new Date(metadata.createdAt * 1000).toISOString() : undefined;
         if (typeof metadata.updatedAt === "number" && metadata.updatedAt * 1000 > Date.parse(meta.updatedAt ?? "1970-01-01")) meta.updatedAt = new Date(metadata.updatedAt * 1000).toISOString();
         const values = this.statuses.get(id) ?? new Map<string, SessionStatus>();
         values.set(url, status); this.statuses.set(id, values);
-        if (status === "running" || status === "waiting_approval") this.activeAt.set(id, new Date().toISOString());
+        if (status === "running" || status === "compacting" || status === "waiting_approval") {
+          if (previous !== status) this.activeAt.set(id, new Date().toISOString());
+        }
         this.refreshMeta(id, true);
         // Discovery and status broadcasts also inform clients when there are no items.
         if (previous !== undefined && previous !== status && status !== "idle" && status !== "unknown") this.publish(id, { body: { type: "status_changed", status: meta.status, ...(meta.status === "error" ? { marker: "error", error: meta.lastError?.message } : {}) }, aliases: [] });
+      }); },
+      name: (id, name) => { void this.serial(async () => {
+        if (!this.active) return;
+        const meta = this.ensureMeta(id);
+        meta.title = name || [...this.sessionFiles.get(id) ?? []].find(file => file.summary.title)?.summary.title;
+        this.refreshMeta(id, true);
       }); },
       attached: (url, id, value) => { void this.serial(async () => {
         if (!this.active) return;
@@ -219,7 +276,9 @@ export class CodexSource implements AgentSource {
           if (!this.streamOwners.has(id)) this.streamOwners.set(id, url);
           if (this.streamOwners.get(id) !== url) return;
         }
-        await this.ingestSession(id); this.publish(id, event);
+        await this.ingestSession(id);
+        this.publish(id, event);
+        this.refreshMeta(id, true);
       }); },
       approval: (_url, id) => { void this.serial(async () => { if (!this.active) return; this.refreshMeta(id, true); }); },
       approvalResolved: (_url, id) => { void this.serial(async () => { if (!this.active) return; this.refreshMeta(id, true); }); },
@@ -242,7 +301,7 @@ export class CodexSource implements AgentSource {
       debug: this.debug,
     }) : undefined;
     this.observers = [...new Set(urls)].map((url, index) => new CodexObserver(url, sink, this.debug, positive(options.reconnectMs, 500, "reconnectMs"), index === 0 ? appServer : undefined));
-    this.control = new CodexControl(this.observers[0], id => { void this.serial(async () => { if (this.active) this.refreshMeta(id, true); }); }, options.controlConnectGraceMs ?? 20_000, options.controlRecoverMs ?? 60_000, id => this.metas.has(id), id => this.refreshTerminal(id), id => this.metas.get(id));
+    this.control = new CodexControl(this.observers[0], id => { void this.serial(async () => { if (this.active) this.refreshMeta(id, true); }); }, options.controlConnectGraceMs ?? 20_000, options.controlRecoverMs ?? 60_000, id => this.metas.has(id), (id, purpose) => this.refreshTerminal(id, purpose), id => this.metas.get(id));
     const commands = this.control.commands.bind(this.control);
     this.control.commands = async cwd => {
       const prompts = await markdownCommands(join(this.homeDir, "prompts"), "user", false, "prompts:");
@@ -262,6 +321,7 @@ export class CodexSource implements AgentSource {
     if (this.statePath !== ":memory:") await mkdir(dirname(this.statePath), { recursive: true });
     await this.migrateLegacyIndex();
     this.index = new CursorIndex(this.statePath);
+    this.hookSpool = new CodexHookSpool(this.index, this.spoolPath, this.maxSpoolBytes);
     this.providers = await codexProviders(this.configPath);
     this.limits = undefined;
     this.active = true; this.emit = emit; this.upsert = upsert;
@@ -291,12 +351,16 @@ export class CodexSource implements AgentSource {
 
   async stop(): Promise<void> {
     this.active = false;
+    this.pendingTerminalPoll = Promise.resolve();
+    this.terminalPollAt = 0;
     this.watcher?.close(); this.watcher = undefined;
     clearInterval(this.timer); clearTimeout(this.debounce); this.timer = undefined; this.debounce = undefined;
-    for (const observer of this.observers) observer.stop();
+    await Promise.all(this.observers.map(observer => observer.stop()));
     await this.pending;
+    this.hookSpool = undefined;
     this.index?.close(); this.index = undefined; this.emit = undefined; this.upsert = undefined;
     this.files.clear(); this.sessionFiles.clear(); this.metas.clear(); this.statuses.clear(); this.liveTurns.clear(); this.activeAt.clear(); this.attachments.clear(); this.streamOwners.clear();
+    this.spinInterrupts.clear(); this.asyncQuestions.clear();
   }
 
   private queueRefresh(): void {
@@ -306,37 +370,69 @@ export class CodexSource implements AgentSource {
   }
 
   async listSessions(): Promise<SessionMeta[]> {
-    return this.serial(async () => {
-      for (const id of this.metas.keys()) this.refreshMeta(id);
-      if (Date.now() - this.terminalPollAt >= 5000) {
-        this.terminalPollAt = Date.now();
-        await this.pollTerminals([...this.metas.values()].filter(meta => Date.parse(meta.updatedAt ?? "") >= Date.now() - 7 * 86400_000).map(meta => meta.nativeId));
-      }
-      return [...this.metas.values()].map(meta => structuredClone(meta));
-    });
+    await this.pending;
+    if (!this.active) return [];
+    for (const id of this.metas.keys()) this.refreshMeta(id);
+    const now = Date.now();
+    if (now - this.terminalPollAt >= 5000) {
+      this.terminalPollAt = now;
+      const ids = [...this.metas.values()].filter(meta => meta.terminal?.state === "open" || Date.parse(meta.updatedAt ?? "") >= now - 7 * 86400_000).map(meta => meta.nativeId);
+      await this.queueTerminalPoll(ids);
+    }
+    return [...this.metas.values()].map(meta => structuredClone(meta));
   }
 
-  refreshTerminal(nativeId: string) {
-    return this.serial(async () => {
-      await this.pollTerminals([nativeId]);
-      return this.metas.get(nativeId)?.terminal;
-    });
-  }
-  private async pollTerminals(ids: string[]): Promise<void> {
-    const external = ids.filter(id => !this.control?.owns(id));
-    let loaded: Set<string> | undefined = new Set();
-    let states: Awaited<ReturnType<typeof lockStates>> = {};
-    if (external.length && this.terminalPlatform === "win32") {
-      try { states = await this.lockProbe(external.map(id => join(this.homeDir, "thread-writer-locks", `${id}.lock`))); } catch { /* An unavailable lock probe reports unknown. */ }
-      if (Object.values(states).includes("held") && this.control?.controllable(external[0]!)) {
-        try { loaded = await this.control.loadedThreads(); } catch { loaded = undefined; }
-      }
+  async refreshTerminal(nativeId: string, purpose?: "steer") {
+    // A live turn on the configured server can accept input without waiting behind the Windows lock scan.
+    const observer = this.observers[0];
+    if (purpose === "steer" && this.terminalPlatform !== "win32") return { state: "unknown" } as const;
+    let loaded: Set<string> | undefined;
+    if (purpose === "steer" && this.control && observer?.attached(nativeId) && observer.busy(nativeId)) {
+      const lock = join(this.homeDir, "thread-writer-locks", nativeId + ".lock");
+      const missing = await access(lock).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+      if (missing) return { state: "closed" } as const;
+      // A failed listing cannot establish ownership of a held lock. Don't repeat it during the same check.
+      loaded = await this.control.loadedThreads().catch(() => new Set<string>());
+      if (loaded.has(nativeId)) return { state: "closed", holder: "app-server" } as const;
     }
-    const terminals = await codexTerminals(this.homeDir, external, loaded, async () => states, this.terminalPlatform);
+    await this.queueTerminalPoll([nativeId], loaded);
+    return this.metas.get(nativeId)?.terminal;
+  }
+
+  private queueTerminalPoll(ids: string[], loaded?: Set<string>): Promise<void> {
+    // Windows lock and app-server probes can wait several seconds while history is available locally.
+    const index = this.index;
+    const poll = this.pendingTerminalPoll.then(async () => {
+      if (this.active && index && this.index === index) await this.pollTerminals(ids, index, loaded);
+    });
+    this.pendingTerminalPoll = poll.catch(() => {});
+    return poll;
+  }
+
+  private async pollTerminals(ids: string[], index: CursorIndex, knownLoaded?: Set<string>): Promise<void> {
+    const external = ids.filter(id => !this.control?.owns(id));
+    const control = this.control;
+    const loaded = knownLoaded ?? (control && external.some(id => control.controllable(id)) ? () => control.loadedThreads() : undefined);
+    const terminals = await codexTerminals(this.homeDir, external, loaded, this.lockProbe, this.terminalPlatform);
+    const processPaths = [...terminals]
+      .filter(([id, terminal]) => terminal.holder === "other" && this.metas.has(id))
+      .map(([id]) => join(this.homeDir, "thread-writer-locks", `${id}.lock`));
+    const processes: Record<string, CodexLockProcess> = processPaths.length ? await this.lockProcesses(processPaths).catch(() => ({})) : {};
+    if (!this.active || this.index !== index) return;
     for (const id of ids) {
       const meta = this.metas.get(id);
       if (!meta) continue;
-      meta.terminal = terminals.get(id);
+      const terminal = this.control?.owns(id) ? undefined : terminals.get(id);
+      if (terminal?.holder === "other") {
+        const owner = processes[join(this.homeDir, "thread-writer-locks", `${id}.lock`)];
+        const rollout = [...(this.sessionFiles.get(id) ?? [])].sort((a, b) => b.summary.activityMs - a.summary.activityMs)[0];
+        const source = owner?.source ?? rollout?.summary.source;
+        if (owner) terminal.pid = owner.pid;
+        if (meta.parentSessionId) terminal.codexSource = "subagent";
+        else if (source === "cli" || source === "exec") terminal.codexSource = source;
+        if (terminal.codexSource === "subagent" || owner?.source === "exec") terminal.busy = true;
+      }
+      meta.terminal = terminal;
       this.upsert?.(meta);
     }
   }
@@ -350,28 +446,120 @@ export class CodexSource implements AgentSource {
       await this.ingestSession(nativeId);
       const rows = this.index.rows(nativeId, since, limit + 1);
       const items: HubEvent[] = [];
-      for (const row of rows.slice(0, limit)) items.push(await this.hydrateRow(row));
+      for (const row of rows.slice(0, limit)) items.push(await this.hydrateRow(row, nativeId));
       return { items, nextCursor: items.at(-1)?.seq ?? since, hasMore: rows.length > limit };
     });
   }
 
-  private async hydrateRow(row: EventRow): Promise<HubEvent> {
-        const cached = storedEvent(JSON.parse(row.body) as HubEvent);
-        if (row.path && row.start !== null && row.end !== null && row.slot !== null) {
-          try {
-            const bytes = await readRange(row.path, row.start, row.end);
-            const mapped = mapRecord(JSON.parse(bytes.toString("utf8")))[row.slot];
-            // Re-map old indexes as well, including terminal errors written by older hubs.
-            if (mapped) {
-              if ((mapped.body.type === "tool_call" || mapped.body.type === "tool_call_update") && (cached.type === "tool_call" || cached.type === "tool_call_update")) mapped.body.callId = cached.callId;
-              const hydrated = { ...mapped.body, sessionId: cached.sessionId, seq: cached.seq, ts: cached.ts } as HubEvent;
-              return hydrated;
+  async *exportEvents(nativeId: string, signal: AbortSignal): AsyncGenerator<HubEvent> {
+    const snapshot = await this.serial(async () => {
+      signal.throwIfAborted();
+      await this.ingestSession(nativeId);
+      return {
+        end: this.index?.exportEnd(nativeId) ?? 0,
+        files: [...this.sessionFiles.get(nativeId) ?? []].map(file => ({ path: file.path, summary: { ...file.summary } })),
+      };
+    });
+    const { end, files } = snapshot;
+    const recovery = new Map<number, Pick<EventRow, "path" | "start" | "end" | "slot" | "event_key">>();
+    const skipped = { oversized: 0, malformed: 0 };
+    const recover = this.index?.hasUnlocatedExportData(nativeId);
+    for (const { path, summary } of files) {
+      let matchesSession = false;
+      try {
+        await new ByteTail().drainBatches(path, summary.completeEnd, lines => {
+          signal.throwIfAborted();
+          for (const line of lines) {
+            if (line.record.type === "session_meta") {
+              const metadata = object(line.record.payload);
+              matchesSession = string(metadata.id ?? metadata.session_id) === nativeId;
             }
-          } catch (error) {
-            if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            if (!matchesSession || !recover || inheritedRecord(summary, line.record, line.start)) continue;
+            const mapped = mapRecord(line.record);
+            for (const [slot, event] of mapped.entries()) {
+              for (const alias of event.aliases) {
+                const row = this.index?.unlocatedAlias(nativeId, alias);
+                if (!row || row.seq > end || recovery.has(row.seq) || !this.matchesExportRecord(JSON.parse(row.body) as HubEvent, event.body)) continue;
+                if (recovery.size >= 100_000) break;
+                recovery.set(row.seq, { path, start: line.start, end: line.end, slot,
+                  event_key: `file:${path}:${line.start}:${digest(JSON.stringify(line.record))}:${slot}` });
+                break;
+              }
+            }
+          }
+        }, (start, reason) => {
+          if (matchesSession && (!summary.forked || summary.ownStart !== undefined && start >= summary.ownStart)) skipped[reason]++;
+        });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    const sessionId = `${this.machine}:codex:${nativeId}`;
+    for (const [reason, count] of Object.entries(skipped)) {
+      if (count) {
+        const description = reason === "oversized" ? "exceeding 8 MiB" : "with invalid JSON";
+        yield { sessionId, seq: 0, ts: "", type: "other", label: `[Truncated] ${count} Codex transcript record(s) ${description} could not be read` };
+      }
+    }
+    let since = 0;
+    while (since < end) {
+      signal.throwIfAborted();
+      const rows = this.index?.rows(nativeId, since, 64) ?? [];
+      if (!rows.length) break;
+      for (const row of rows) {
+        if (row.seq > end) return;
+        signal.throwIfAborted();
+        since = row.seq;
+        const location = recovery.get(row.seq);
+        const event = await this.hydrateRow(location ? { ...row, ...location } : row, nativeId, true);
+        if (event.type === "message_delta" && this.index?.hasMessage(nativeId, event.itemId, end)) continue;
+        yield event;
+      }
+    }
+  }
+
+  private matchesExportRecord(cached: HubEvent, mapped: EventBody): boolean {
+    const capped = (value: string | undefined) => value?.endsWith(" [truncated]");
+    if (cached.type === "message" && mapped.type === "message" || cached.type === "reasoning" && mapped.type === "reasoning" ||
+        cached.type === "subagent_message" && mapped.type === "subagent_message") return Boolean(capped(cached.text) && cached.text === mapped.text);
+    if (cached.type === "tool_call" && mapped.type === "tool_call") return Boolean(capped(typeof cached.input === "string" ? cached.input : undefined) && JSON.stringify(cached.input) === JSON.stringify(mapped.input));
+    if (cached.type === "tool_call_update" && mapped.type === "tool_call_update") return Boolean(capped(cached.output) && cached.output === mapped.output);
+    return cached.type === "plan" && mapped.type === "plan" && cached.entries.length === 100 && JSON.stringify(cached.entries) === JSON.stringify(mapped.entries);
+  }
+
+  private async hydrateRow(row: EventRow, nativeId: string, full = false): Promise<HubEvent> {
+    const cached = storedEvent({ ...JSON.parse(row.body) as HubEvent, sessionId: `${this.machine}:codex:${nativeId}` });
+    const compaction = cached.type === "tool_call" || cached.type === "tool_call_update" ? cached.compaction : undefined;
+    // The index merges compaction facts from different records, so preserve them during rehydration.
+    if (!full && compaction) return cached;
+    if (row.path && row.start !== null && row.end !== null && row.slot !== null && row.end - row.start <= MAX_LINE_BYTES + 1) {
+      try {
+        const bytes = await readRange(row.path, row.start, row.end);
+        const record = JSON.parse(bytes.toString("utf8"));
+        const hash = /:([a-f0-9]{64}):\d+$/.exec(row.event_key)?.[1];
+        const preview = full && !hash ? mapRecord(record)[row.slot]?.body : undefined;
+        const matches = !full || (hash
+          ? hash === digest(JSON.stringify(record))
+          : !!preview && this.matchesExportRecord(cached, preview));
+        if (matches) {
+          const mapped = mapRecord(record, full)[row.slot];
+          if (mapped) {
+            if ((mapped.body.type === "tool_call" || mapped.body.type === "tool_call_update") && (cached.type === "tool_call" || cached.type === "tool_call_update")) {
+              mapped.body.callId = cached.callId;
+              if (compaction) mapped.body.compaction = { ...mapped.body.compaction, ...compaction,
+                summary: mapped.body.compaction?.summary ?? compaction.summary };
+            }
+            return { ...mapped.body, sessionId: cached.sessionId, seq: cached.seq, ts: cached.ts } as HubEvent;
           }
         }
-        return cached;
+      } catch (error) {
+        if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    if (full && cached.type === "plan" && cached.entries.length === 100) {
+      return { ...cached, entries: [...cached.entries, { text: "[Plan may be truncated. The original record is unavailable.]", status: "pending" }] };
+    }
+    return cached;
   }
 
   async readBefore(nativeId: string, before: number, limit = 100): Promise<Page<HubEvent>> {
@@ -381,7 +569,7 @@ export class CodexSource implements AgentSource {
     return this.serial(async () => {
       await this.ingestSession(nativeId);
       const rows = this.index?.before(nativeId, before, limit + 1) ?? [];
-      const items = await Promise.all(rows.slice(0, limit).reverse().map(row => this.hydrateRow(row)));
+      const items = await Promise.all(rows.slice(0, limit).reverse().map(row => this.hydrateRow(row, nativeId)));
       return { items, nextCursor: items[0]?.seq ?? before, hasMore: rows.length > limit };
     });
   }
@@ -389,7 +577,10 @@ export class CodexSource implements AgentSource {
   private ensureMeta(id: string): SessionMeta {
     let meta = this.metas.get(id);
     if (!meta) {
-      meta = { sessionId: `${this.machine}:codex:${id}`, machine: this.machine, kind: this.kind, nativeId: id, status: "unknown", ...(this.index?.contentState(id) ?? { empty: true }), capabilities: { liveDelta: false, status: true, control: false } };
+      const sessionId = `${this.machine}:codex:${id}`;
+      meta = { sessionId, machine: this.machine, kind: this.kind, nativeId: id, status: "unknown", ...(this.index?.contentState(id, sessionId) ?? { empty: true }), capabilities: { liveDelta: false, status: true, control: false } };
+      const question = this.index?.pendingAsyncQuestion(id);
+      if (question) this.asyncQuestions.set(id, question);
       this.metas.set(id, meta);
     }
     return meta;
@@ -400,8 +591,13 @@ export class CodexSource implements AgentSource {
     const statuses = [...(this.statuses.get(id)?.values() ?? [])];
     const summaries = [...(this.sessionFiles.get(id)?.values() ?? [])].map(file => file.summary);
     for (const summary of summaries) {
+      if (summary.pendingAsyncQuestionAt && (!this.asyncQuestions.has(id) || summary.pendingAsyncQuestionAt > this.asyncQuestions.get(id)!.at)) {
+        this.asyncQuestions.set(id, { questions: summary.pendingAsyncQuestion, at: summary.pendingAsyncQuestionAt });
+      }
+    }
+    for (const summary of summaries) {
       for (const task of summary.tasks ?? []) this.applyTasks(id, { body: { type: "other", label: "tasks" }, aliases: [], taskUpdates: [task] }, task.lastActivityAt ?? task.startedAt);
-      if (summary.parentNativeId) this.linkChild(id, { subagent: { thread_spawn: { parent_thread_id: summary.parentNativeId, agent_role: summary.agentRole } } });
+      this.linkChild(id, summary.parentNativeId, summary.agentRole);
     }
     if (meta.empty && summaries.some(value => !value.empty)) { meta.empty = false; changed = true; }
     const lastPromptAt = summaries.map(value => value.lastPromptAt).filter((value): value is string => Boolean(value)).sort().at(-1);
@@ -437,61 +633,178 @@ export class CodexSource implements AgentSource {
     else if (summary?.marker === "task_started" && Date.now() - summary.activityMs < this.runningWindowMs + (meta.status === "running" ? this.pollMs * 2 : 0)) status = "running";
     const definite = statuses.filter(value => value !== "unknown");
     const liveTurn = this.liveTurns.get(id);
-    const latestTurn = liveTurn && (!summary?.markerAt || liveTurn.at >= summary.markerAt) ? liveTurn : undefined;
+    const hook = this.hookSpool?.states.get(id);
+    if (hook) {
+      if (!meta.updatedAt || hook.updatedAt > meta.updatedAt) { meta.updatedAt = hook.updatedAt; changed = true; }
+      if (hook.lastPromptAt && (!meta.lastPromptAt || hook.lastPromptAt > meta.lastPromptAt)) { meta.lastPromptAt = hook.lastPromptAt; meta.empty = false; changed = true; }
+    }
+    const freshHook = hook?.statusAt && Date.now() - Date.parse(hook.statusAt) < this.runningWindowMs &&
+      (!summary?.markerAt || hook.statusAt > summary.markerAt) && (!liveTurn || hook.statusAt > liveTurn.at) &&
+      !(summary?.markerTurnId && summary.markerTurnId === hook.turnId && (summary.marker === "task_complete" || summary.marker === "turn_aborted"));
+    const hookStatus = freshHook ? hook.status : undefined;
+    const rolloutTerminal = (summary?.marker === "task_complete" || summary?.marker === "turn_aborted") && !(hookStatus && !definite.length);
+    const sameTurn = Boolean(liveTurn?.body.turnId && liveTurn.body.turnId === summary?.markerTurnId);
+    const latestTurn = liveTurn && (sameTurn ? !!liveTurn.body.marker || !rolloutTerminal : !summary?.markerAt || liveTurn.at >= summary.markerAt) ? liveTurn : undefined;
     const activeAt = this.activeAt.get(id);
     // A live "active" report newer than the rollout's terminal marker belongs to a later turn.
-    const activeAfterMarker = definite.some(value => value === "running" || value === "waiting_approval") && !!activeAt && (!summary?.markerAt || activeAt >= summary.markerAt);
-    const terminal = latestTurn?.body.marker || !latestTurn && !activeAfterMarker && (summary?.marker === "task_complete" || summary?.marker === "turn_aborted");
-    const reportedStatus = terminal && !(definite.includes("waiting_approval") && !latestTurn?.body.marker) ? latestTurn?.body.status ?? status : definite.includes("waiting_approval") ? "waiting_approval" : latestTurn?.body.status === "running" || definite.includes("running") ? "running" : definite.at(-1) ?? status;
-    const lastError = reportedStatus === "error" ? latestTurn?.body.error ? { message: latestTurn.body.error, at: latestTurn.at } : summary?.lastError ?? meta.lastError : undefined;
+    const activeAfterMarker = definite.some(value => value === "running" || value === "compacting" || value === "waiting_approval") && !!activeAt && (!summary?.markerAt || activeAt >= summary.markerAt);
+    const useRolloutTerminal = rolloutTerminal && !latestTurn && (!activeAfterMarker || sameTurn) && !definite.includes("waiting_approval");
+    const terminal = latestTurn?.body.marker ?? (useRolloutTerminal ? status === "error" ? "error" : summary.marker === "turn_aborted" ? "interrupted" : "completed" : undefined);
+    const reportedStatus = terminal ? latestTurn?.body.status ?? status : definite.includes("compacting") ? "compacting" : definite.includes("waiting_approval") ? "waiting_approval" : latestTurn?.body.status === "running" || definite.includes("running") ? "running" : definite.at(-1) ?? hookStatus ?? status;
+    const terminalAt = terminal ? this.index?.terminalAt(id, latestTurn?.body.turnId ?? summary?.markerTurnId, terminal) ?? latestTurn?.at ?? summary?.markerAt : undefined;
+    changed ||= meta.lastTurnMarker !== terminal || meta.lastTurnMarkerAt !== terminalAt;
+    meta.lastTurnMarker = terminal;
+    meta.lastTurnMarkerAt = terminalAt;
+    const failure: SessionError | undefined = reportedStatus === "error" ? latestTurn?.body.error ? { message: latestTurn.body.error, at: terminalAt ?? latestTurn.at } : summary?.lastError ? { ...summary.lastError, at: terminalAt ?? summary.lastError.at } : meta.lastError : undefined;
+    if (failure && summary?.lastError && (!latestTurn || sameTurn) && summary.lastError.at < failure.at) {
+      failure.acknowledgmentAt = summary.lastError.at;
+    }
+    const lastError = failure && contextOverflowFailure(failure.message) ? { ...failure, kind: "context_overflow" as const } : failure;
     if (JSON.stringify(meta.lastError) !== JSON.stringify(lastError)) { meta.lastError = lastError; changed = true; }
-    const lastActivity = Math.max(summary?.activityMs ?? 0, Date.parse(meta.updatedAt ?? "") || 0);
-    const stale = reportedStatus !== "error" && reportedStatus !== "waiting_approval" && summary?.marker === "task_started" && Date.now() - lastActivity >= this.stalledMs;
+    const lastActivity = Math.max(summary?.activityMs ?? 0, Date.parse(meta.updatedAt ?? "") || 0,
+      Date.parse(meta.lastPromptAt ?? "") || 0, Date.parse(activeAt ?? "") || 0);
+    // A turn that keeps appending empty reasoning records is active by timestamp but makes no progress.
+    const spinning = (summary?.noProgressRun ?? 0) >= NO_PROGRESS_RUN_LIMIT && Date.now() - (summary?.progressMs ?? 0) >= this.stalledMs;
+    // An active turn can still take the answer. Otherwise the question expires by its own age, and a
+    // finished `codex exec` run has nobody to answer it.
+    const question = this.asyncQuestions.get(id);
+    const turnActive = !terminal && (reportedStatus === "running" || reportedStatus === "compacting" || reportedStatus === "waiting_approval");
+    const answerable = turnActive || !!question && Date.now() - Date.parse(question.at) < this.questionWindowMs && !(terminal && summary?.source === "exec");
+    const questions = answerable ? question?.questions : undefined;
+    const stale = !questions && !terminal && reportedStatus !== "idle" && reportedStatus !== "error" && reportedStatus !== "waiting_approval" && reportedStatus !== "compacting" && summary?.marker === "task_started" && (Date.now() - lastActivity >= this.stalledMs || spinning);
+    const staleReason = stale ? spinning ? "spinning" : "inactive" : undefined;
     const nextStatus = stale ? "unknown" : reportedStatus;
     const liveDelta = !!this.attachments.get(id)?.size;
     const control = this.control?.controllable(id) ?? false;
     const loaded = this.control?.loaded(id) ?? false;
     const pendingApprovals = control ? this.control?.pendingApprovals(id) : undefined;
-    changed ||= meta.status !== nextStatus || meta.loaded !== loaded || meta.capabilities.liveDelta !== liveDelta || meta.capabilities.control !== control || !!meta.stale !== stale || JSON.stringify(meta.pendingApprovals) !== JSON.stringify(pendingApprovals);
+    const pendingAsyncQuestion = questions ? { questions, turnActive } : undefined;
+    const effectiveStatus = pendingAsyncQuestion && nextStatus !== "error" ? "waiting_approval" : nextStatus;
+    changed ||= meta.status !== effectiveStatus || meta.loaded !== loaded || meta.capabilities.liveDelta !== liveDelta || meta.capabilities.control !== control || !!meta.stale !== stale || meta.staleReason !== staleReason || JSON.stringify(meta.pendingApprovals) !== JSON.stringify(pendingApprovals) || JSON.stringify(meta.pendingAsyncQuestion) !== JSON.stringify(pendingAsyncQuestion);
     meta.loaded = loaded;
     meta.stale = stale;
-    meta.status = nextStatus;
+    meta.staleReason = staleReason;
+    meta.status = effectiveStatus;
     if (meta.capabilities.liveDelta !== liveDelta || meta.capabilities.control !== control) meta.capabilities = { ...this.capabilities, liveDelta, control };
     if (control) meta.pendingApprovals = pendingApprovals;
     else delete meta.pendingApprovals;
+    // HubStore merges metadata snapshots, so clearing a question needs an explicit value.
+    meta.pendingAsyncQuestion = pendingAsyncQuestion;
     if (changed) this.upsert?.(meta);
+    const turnId = latestTurn?.body.turnId ?? summary?.markerTurnId;
+    if (this.spinAction === "interrupt" && staleReason === "spinning" && control && !pendingApprovals?.length && turnId) {
+      const key = JSON.stringify([id, turnId]);
+      if (!this.spinInterrupts.has(key)) {
+        // Reserve before the RPC so concurrent refreshes cannot repeat this turn's interrupt.
+        this.spinInterrupts.add(key);
+        void this.serial(async () => {
+          if (!this.active || this.spinAction !== "interrupt" || meta.staleReason !== "spinning" || !this.control?.controllable(id) || this.control.pendingApprovals(id).length) {
+            this.spinInterrupts.delete(key);
+            return;
+          }
+          try {
+            await this.control.interrupt(id, turnId);
+            log.warn("codex", `Automatically interrupted session ${meta.sessionId} turn ${turnId} because it was spinning without visible progress`);
+          } catch (error) {
+            log.warn("codex", `Automatic interrupt for spinning session ${meta.sessionId} turn ${turnId} failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        });
+      }
+    }
   }
 
   private async discover(initial: boolean): Promise<void> {
+    const index = this.index!;
     const paths = await rolloutPaths(this.sessionsDir);
     const cutoff = Date.now() - this.windowMs;
     for (const path of paths) {
-      let summary;
+      const previous = this.files.get(path);
+      let result;
       try {
-        // Stat before opening head/tail. Older files never enter initial discovery.
+        // Older files never enter initial discovery.
         const info = await stat(path);
-        const previous = this.files.get(path);
         if (!previous && info.mtimeMs < cutoff) continue;
-        if (previous && info.size === previous.summary.size) { this.refreshMeta(previous.summary.nativeId); continue; }
+        if (previous && info.size === previous.summary.size && (!previous.stamp || info.mtimeMs === previous.stamp.mtimeMs)) {
+          this.refreshMeta(previous.summary.nativeId);
+          continue;
+        }
         if (previous && info.size > previous.summary.size) {
           await this.ingest(previous);
           continue;
         }
-        summary = await summarize(path);
+        const cached = previous?.stamp ? { summary: structuredClone(previous.summary), stamp: previous.stamp } : index.loadSummary(path);
+        result = await readRolloutSummary(path, info, cached);
+        if (result?.stamp && result !== cached) index.saveSummary(path, result.summary, result.stamp);
       } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-      if (!summary) continue;
-      const previous = this.files.get(path);
-      const offset = this.index!.offset(path);
+      if (!result) continue;
+      const { summary, stamp } = result;
+      const offset = index.offset(path);
       const file: Rollout = previous ?? { path, summary, tail: new ByteTail(offset <= summary.size ? offset : 0), initialEnd: initial ? summary.completeEnd : 0 };
       if (previous) file.tail = new ByteTail();
-      file.summary = summary; this.files.set(path, file);
+      file.summary = summary; file.stamp = stamp; this.files.set(path, file);
       const sessionFiles = this.sessionFiles.get(summary.nativeId) ?? new Set<Rollout>();
       sessionFiles.add(file);
       this.sessionFiles.set(summary.nativeId, sessionFiles);
       const meta = this.ensureMeta(summary.nativeId);
-      meta.cwd = summary.cwd ?? meta.cwd; meta.title = summary.title ?? meta.title; meta.startedAt ||= summary.startedAt;
+      meta.cwd = summary.cwd ?? meta.cwd; meta.title ||= summary.title; meta.startedAt ||= summary.startedAt;
       this.refreshMeta(summary.nativeId, true);
       if (!initial) await this.ingest(file);
+    }
+    await this.readHooks(initial);
+  }
+
+  private async readHooks(initial: boolean): Promise<void> {
+    await this.hookSpool?.poll();
+    void this.refreshHookHealth();
+    for (const state of this.hookSpool?.states.values() ?? []) {
+      const meta = this.ensureMeta(state.nativeId);
+      meta.cwd ||= state.cwd;
+      meta.title ||= state.title;
+      meta.startedAt ||= state.startedAt;
+      if (state.transcriptPath && !this.files.has(state.transcriptPath)) {
+        try {
+          const [root, path] = await Promise.all([realpath(this.sessionsDir), realpath(state.transcriptPath)]);
+          const child = relative(root, path);
+          if (child && !isAbsolute(child) && child !== ".." && !child.startsWith("..\\") && !child.startsWith("../") && path.endsWith(".jsonl") && !this.files.has(path)) {
+            const info = await stat(path);
+            const result = info.isFile() ? await readRolloutSummary(path, info) : undefined;
+            if (result?.summary.nativeId === state.nativeId) {
+              const { summary, stamp } = result;
+              const offset = this.index!.offset(path);
+              const file: Rollout = { path, summary, stamp, tail: new ByteTail(offset <= summary.size ? offset : 0), initialEnd: initial ? summary.completeEnd : 0 };
+              this.files.set(path, file);
+              const sessionFiles = this.sessionFiles.get(state.nativeId) ?? new Set<Rollout>();
+              sessionFiles.add(file);
+              this.sessionFiles.set(state.nativeId, sessionFiles);
+              if (stamp) this.index!.saveSummary(path, summary, stamp);
+              if (!initial) await this.ingest(file);
+            }
+          }
+        } catch (error) { if (!["ENOENT", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
+      }
+      this.refreshMeta(state.nativeId, true);
+    }
+  }
+
+  private async refreshHookHealth(): Promise<void> {
+    const lastReceivedAt = [...(this.hookSpool?.states.values() ?? [])].map(state => state.updatedAt).sort().at(-1);
+    this.hookHealth.hooks.lastReceivedAt = lastReceivedAt;
+    const observer = this.observers.find(candidate => candidate.connected());
+    if (!observer) {
+      this.hookHealthAt = 0;
+      this.hookHealth = { hooks: { state: "unknown", ...(lastReceivedAt ? { lastReceivedAt } : {}) } };
+      return;
+    }
+    if (this.hookHealthRefreshing || Date.now() - this.hookHealthAt < 10_000) return;
+    this.hookHealthAt = Date.now();
+    this.hookHealthRefreshing = true;
+    const cwds = [...new Set([...this.metas.values()].map(meta => meta.cwd).filter((cwd): cwd is string => !!cwd))];
+    try {
+      this.hookHealth = { hooks: codexHookHealth(await observer.hooksList(cwds), lastReceivedAt) };
+    } catch {
+      this.hookHealth = { hooks: { state: "unknown", ...(lastReceivedAt ? { lastReceivedAt } : {}) } };
+    } finally {
+      this.hookHealthRefreshing = false;
     }
   }
 
@@ -500,61 +813,97 @@ export class CodexSource implements AgentSource {
   }
 
   private async ingest(file: Rollout): Promise<void> {
-    if (!this.index) return;
+    const index = this.index;
+    if (!index) return;
     let info;
     try { info = await stat(file.path); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
     const size = info.size;
     // Reading history must not replace activity inferred from record timestamps
     // with Windows' unchanged mtime for an open rollout.
     const id = file.summary.nativeId;
-    await file.tail.drain(file.path, size, line => {
-      const record = line.record;
-      // Discovery already summarized the original records. The history tail is
-      // also the only reader for new markers, activity and context usage.
-      if (line.end > file.summary.completeEnd) {
-        updateSummary(file.summary, record);
-        file.summary.completeEnd = line.end;
-      }
-      const mapped = mapRecord(record);
-      for (const [slot, item] of mapped.entries()) {
-        const meta = this.ensureMeta(id);
-        this.applyTasks(id, item, string(record.timestamp) || file.summary.updatedAt);
-        if (item.body.type === "message" && item.body.role === "user") {
-          const candidate = title(item.body.text);
-          if (candidate) meta.title ||= candidate;
+    // Earlier hub versions indexed the parent history copied into a forked subagent.
+    if (file.summary.ownStart !== undefined) index.prune(id, file.path, file.summary.ownStart);
+    const previousEnd = file.summary.completeEnd;
+    await file.tail.drainBatches(file.path, size, (lines, completeOffset) => {
+      const events: { event: HubEvent; live: boolean }[] = [];
+      let updatedAt = file.summary.updatedAt;
+      index.transaction(() => {
+        for (const line of lines) {
+          const record = line.record;
+          const timestamp = string(record.timestamp);
+          if (line.end > file.summary.completeEnd && Date.parse(timestamp)) updatedAt = new Date(timestamp).toISOString();
+          if (inheritedRecord(file.summary, record, line.start)) continue;
+          const mapped = mapRecord(record);
+          if (!mapped.length) continue;
+          const at = timestamp || updatedAt;
+          const key = `file:${file.path}:${line.start}:${digest(JSON.stringify(record))}`;
+          for (const [slot, item] of mapped.entries()) {
+            const meta = this.ensureMeta(id);
+            this.applyTasks(id, item, at);
+            // Injected context (AGENTS.md, environment) never names a session. Its text may be clipped,
+            // which defeats the closing-tag check that title() relies on.
+            if (item.body.type === "message" && item.body.role === "user" && !item.body.injected) {
+              const candidate = title(item.body.text);
+              if (candidate) meta.title ||= candidate;
+            }
+            const event = index.append(id, meta.sessionId, at, item, `${key}:${slot}`, { path: file.path, start: line.start, end: line.end, slot });
+            if (event) events.push({ event, live: line.end > file.initialEnd });
+          }
         }
-        const event = this.index!.append(id, meta.sessionId, string(record.timestamp) || file.summary.updatedAt, item, `file:${file.path}:${line.start}:${digest(JSON.stringify(record))}:${slot}`, { path: file.path, start: line.start, end: line.end, slot });
-        if (event) this.observed?.(event);
-        if (event && line.end > file.initialEnd) this.emit?.(event);
+        index.checkpoint(file.path, completeOffset);
+      });
+      // Discovery already summarized the original records. A checkpoint can
+      // advance past malformed lines too, including at the end of a rollout.
+      for (const line of lines) if (line.end > file.summary.completeEnd && !inheritedRecord(file.summary, line.record, line.start)) updateSummary(file.summary, line.record);
+      file.summary.completeEnd = Math.max(file.summary.completeEnd, completeOffset);
+      for (const { event, live } of events) {
+        this.trackAsyncQuestion(id, event, event.ts);
+        this.observed?.(event);
+        if (live) this.emit?.(event);
       }
     });
-    file.summary.size = size;
-    file.summary.updatedAt = new Date(file.summary.activityMs).toISOString();
-    this.index.checkpoint(file.path, file.tail.completeOffset);
+    if (size > file.summary.size && file.tail.readOffset === size) {
+      file.summary.size = size;
+      if (file.stamp) {
+        file.stamp = await appendedStamp(file.path, info, file.summary.completeEnd, file.stamp, previousEnd)
+          .catch(error => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; return undefined; });
+        if (file.stamp) index.saveSummary(file.path, file.summary, file.stamp);
+      }
+    }
+    this.ensureMeta(id).title ||= file.summary.title;
     this.refreshMeta(id, true);
   }
 
-  private publish(id: string, mapped: MappedEvent): void {
-    const ts = new Date().toISOString();
+  private publish(id: string, mapped: MappedEvent, at?: string): void {
+    const meta = this.ensureMeta(id);
+    const ts = mapped.body.type === "status_changed" && mapped.body.status === "error" ? meta.lastError?.at ?? at ?? new Date().toISOString() : at ?? new Date().toISOString();
     this.applyTasks(id, mapped, ts);
     const body = mapped.body;
     if (body.type === "message_delta" && this.index?.hasAlias(id, `message:${body.itemId}`)) return;
-    if (body.type === "reasoning" && !mapped.aliases.length && body.itemId && this.index?.hasAlias(id, `reasoning:${body.itemId}`)) return;
-    if (body.type === "tool_call_update" && body.outputDelta !== undefined && this.index?.hasAlias(id, `tool_result:${body.callId}`)) return;
-    const meta = this.ensureMeta(id);
+    // Task results carry their status in the alias; a ":running" one still accepts output.
+    if (body.type === "tool_call_update" && body.outputDelta !== undefined &&
+      ["", ":completed", ":failed", ":killed"].some(suffix => this.index?.hasAlias(id, `tool_result:${body.callId}${suffix}`))) return;
     if (hasSessionContent(body)) meta.empty = false;
-    if (mapped.body.type === "message" && mapped.body.role === "user") meta.title ||= title(mapped.body.text);
+    if (mapped.body.type === "message" && mapped.body.role === "user" && !mapped.body.injected) meta.title ||= title(mapped.body.text);
     const event = this.index?.append(id, meta.sessionId, ts, mapped, `observer:${this.epoch}:${this.observerOrdinal++}`);
     if (!event) return;
-    meta.updatedAt = ts;
+    this.trackAsyncQuestion(id, event, ts);
+    if (!meta.updatedAt || ts > meta.updatedAt) meta.updatedAt = ts;
     this.upsert?.(meta);
     this.observed?.(event);
     this.emit?.(event);
   }
 
+  private trackAsyncQuestion(id: string, body: EventBody, at: string): void {
+    if (body.type !== "message" || at < (this.asyncQuestions.get(id)?.at ?? "")) return;
+    if (body.role === "assistant" && body.questions?.length) this.asyncQuestions.set(id, { questions: body.questions, at });
+    if (body.role === "user" && !body.injected) this.asyncQuestions.set(id, { at });
+  }
+
   private applyTasks(id: string, mapped: MappedEvent, at: string): void {
     const meta = this.ensureMeta(id);
     for (const update of mapped.taskUpdates ?? []) {
+      if (!appliesTo(meta.tasks, update)) continue;
       const childSessionId = update.childSessionId && (update.childSessionId.startsWith(`${this.machine}:codex:`) ? update.childSessionId : `${this.machine}:codex:${update.childSessionId}`);
       updateTask(meta, { ...update, ...(childSessionId ? { childSessionId } : {}) }, at);
     }
@@ -570,15 +919,13 @@ export class CodexSource implements AgentSource {
     }
   }
 
-  private linkChild(id: string, source: unknown): void {
-    const spawn = object(object(object(source).subagent).thread_spawn);
-    const parent = string(spawn.parent_thread_id);
+  private linkChild(id: string, parent?: string, agentRole?: string): void {
     if (!parent || parent === id) return;
     const meta = this.ensureMeta(id);
     meta.parentSessionId = `${this.machine}:codex:${parent}`;
     meta.subagentOf = meta.parentSessionId;
     const task = this.metas.get(parent)?.tasks?.find(task => task.id === id);
-    if (task && string(spawn.agent_role)) task.agentType = string(spawn.agent_role);
+    if (task && agentRole) task.agentType = agentRole;
   }
 }
 

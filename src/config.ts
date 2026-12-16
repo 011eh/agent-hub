@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, resolve } from "node:path";
 import { defaultSessionLinksPath } from "./core/session-links.ts";
+import { defaultCodexJobsDirectory, defaultCodexResultCommand } from "./core/codex-results.ts";
 import { readEnv } from "./env.ts";
 import { log } from "./core/observability.ts";
 import { isApprovalPolicy, isMachineColor, isMachineIcon, isSandboxMode, type ApprovalPolicy, type MachineColor, type MachineIcon, type SandboxMode } from "./model/index.ts";
@@ -27,7 +28,8 @@ export interface HubConfig {
   database: string;
   ringSize: number;
   fake: boolean;
-  dispatch?: { maxConcurrent?: number; retry?: number; claudeIdleMinutes?: number; codex?: { approvalPolicy?: ApprovalPolicy; sandbox?: SandboxMode } };
+  dispatch?: { maxConcurrent?: number; retry?: number; claudeIdleMinutes?: number; directReportMinutes?: number; codexResultCommand?: string; codex?: { approvalPolicy?: ApprovalPolicy; sandbox?: SandboxMode } };
+  /** Retained for older configuration files. The LAN token grants full access. */
   control?: { lan?: boolean };
   sources: Record<string, boolean | Record<string, unknown>>;
   lan?: { listen: string; token: string };
@@ -35,10 +37,13 @@ export interface HubConfig {
   contextWindows?: Record<string, number>;
   directoryFilters?: { collapse?: string[]; hide?: string[] };
   sessionLinksPath?: string;
+  codexJobsDirectory?: string;
   allowedOrigins?: string[];
   webRoot: string;
   /** Minutes without rollout activity before an open Codex turn is reported as possibly stalled. */
   codexStalledMinutes?: number;
+  /** Automatic handling of controllable Codex turns reported as spinning. */
+  codexSpinAction?: "flag" | "interrupt";
   /** Hours of activity covered by the sidebar Recent filter and Active directory zone. */
   recentWindowHours?: number;
   olderAfterDays?: number;
@@ -55,9 +60,9 @@ export interface HubConfig {
 }
 
 export const configDefaults = {
-  codexStalledMinutes: 10, recentWindowHours: 24, logRetention: 1000, mcpCallRetention: 20000,
+  codexStalledMinutes: 10, codexSpinAction: "flag", recentWindowHours: 24, logRetention: 1000, mcpCallRetention: 20000,
   olderAfterDays: 7, directorySessionLimit: 3, collapseInactiveDirectories: true,
-  dispatch: { maxConcurrent: 0, retry: 3, claudeIdleMinutes: 30 }, control: { lan: false },
+  dispatch: { maxConcurrent: 0, retry: 3, claudeIdleMinutes: 30, directReportMinutes: 30, codexResultCommand: defaultCodexResultCommand },
 } as const;
 
 export interface ConfigIssue { field: string; message: string }
@@ -100,6 +105,7 @@ export function configIssues(config: HubConfig): ConfigIssue[] {
     }
   }
   if (config.codexStalledMinutes !== undefined && !integerIn(config.codexStalledMinutes, 1, 1440)) add("codexStalledMinutes", "codexStalledMinutes must be an integer from 1 to 1440");
+  if (config.codexSpinAction !== undefined && config.codexSpinAction !== "flag" && config.codexSpinAction !== "interrupt") add("codexSpinAction", "codexSpinAction must be flag or interrupt");
   if (config.recentWindowHours !== undefined && !integerIn(config.recentWindowHours, 1, 720)) add("recentWindowHours", "recentWindowHours must be an integer from 1 to 720");
   if (config.olderAfterDays !== undefined && !integerIn(config.olderAfterDays, 1, 365)) add("olderAfterDays", "olderAfterDays must be an integer from 1 to 365");
   if (config.directorySessionLimit !== undefined && !integerIn(config.directorySessionLimit, 1, 50)) add("directorySessionLimit", "directorySessionLimit must be an integer from 1 to 50");
@@ -109,11 +115,12 @@ export function configIssues(config: HubConfig): ConfigIssue[] {
   if (config.dispatch !== undefined) {
     if (!config.dispatch || typeof config.dispatch !== "object" || Array.isArray(config.dispatch)) add("dispatch", "dispatch must be an object");
     else {
-      for (const key of ["maxConcurrent", "retry", "claudeIdleMinutes"] as const) {
+      for (const key of ["maxConcurrent", "retry", "claudeIdleMinutes", "directReportMinutes"] as const) {
         const value = config.dispatch[key];
-        const min = key === "claudeIdleMinutes" ? 1 : 0;
+        const min = key === "maxConcurrent" || key === "retry" ? 0 : 1;
         if (value !== undefined && (!Number.isSafeInteger(value) || value < min)) add(`dispatch.${key}`, `dispatch.${key} must be a safe integer >= ${min}`);
       }
+      if (config.dispatch.codexResultCommand !== undefined && !singleLine(config.dispatch.codexResultCommand)) add("dispatch.codexResultCommand", "dispatch.codexResultCommand must be a nonempty single-line string up to 100 characters");
       const codex = config.dispatch.codex;
       if (codex !== undefined) {
         if (!codex || typeof codex !== "object" || Array.isArray(codex)) add("dispatch.codex", "dispatch.codex must be an object");
@@ -127,6 +134,7 @@ export function configIssues(config: HubConfig): ConfigIssue[] {
   if (config.control !== undefined && (!config.control || typeof config.control !== "object" || Array.isArray(config.control))) add("control", "control must be an object");
   else if (config.control?.lan !== undefined && typeof config.control.lan !== "boolean") add("control.lan", "control.lan must be a boolean");
   if (config.sessionLinksPath !== undefined && (typeof config.sessionLinksPath !== "string" || !config.sessionLinksPath.trim())) add("sessionLinksPath", "sessionLinksPath must be a nonempty string");
+  if (config.codexJobsDirectory !== undefined && (typeof config.codexJobsDirectory !== "string" || !config.codexJobsDirectory.trim())) add("codexJobsDirectory", "codexJobsDirectory must be a nonempty string");
   if (config.allowedOrigins !== undefined && (!Array.isArray(config.allowedOrigins) || config.allowedOrigins.some(origin => typeof origin !== "string"))) {
     add("allowedOrigins", "allowedOrigins must be a string array");
   }
@@ -170,6 +178,7 @@ export function configPath(env: NodeJS.ProcessEnv = process.env, cwd = process.c
 const envVariables: Record<string, `AGENTHUB_${string}`> = {
   machine: "AGENTHUB_MACHINE", port: "AGENTHUB_PORT", database: "AGENTHUB_DATABASE", ringSize: "AGENTHUB_RING_SIZE",
   fake: "AGENTHUB_FAKE", sources: "AGENTHUB_SOURCES", peers: "AGENTHUB_PEERS", webRoot: "AGENTHUB_WEB_ROOT",
+  codexJobsDirectory: "AGENTHUB_CODEX_JOBS_DIRECTORY",
   "lan.listen": "AGENTHUB_LAN_LISTEN", "lan.token": "AGENTHUB_LAN_TOKEN",
 };
 
@@ -202,9 +211,11 @@ export function configFromFile(file: Partial<HubConfig>, env: NodeJS.ProcessEnv 
     contextWindows: file.contextWindows,
     directoryFilters: file.directoryFilters,
     sessionLinksPath: file.sessionLinksPath === undefined ? defaultSessionLinksPath(env) : file.sessionLinksPath,
+    codexJobsDirectory: values.codexJobsDirectory ?? (file.codexJobsDirectory === undefined ? defaultCodexJobsDirectory() : file.codexJobsDirectory),
     allowedOrigins: file.allowedOrigins,
     webRoot: values.webRoot ?? file.webRoot ?? "web/dist",
     codexStalledMinutes: file.codexStalledMinutes,
+    codexSpinAction: file.codexSpinAction,
     recentWindowHours: file.recentWindowHours,
     olderAfterDays: file.olderAfterDays,
     directorySessionLimit: file.directorySessionLimit,

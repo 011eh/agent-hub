@@ -7,7 +7,7 @@ import { publicSession } from "../model/tasks.ts";
 
 export class EventStreams {
   private clients = new Set<() => void>();
-  private metadataWriters = new Set<(type: string, data: unknown) => void>();
+  private metadataWriters = new Map<(type: string, data: unknown) => void, boolean>();
   private store: HubStore;
   private peers: PeerManager;
 
@@ -77,7 +77,7 @@ export class EventStreams {
     } catch { close(); }
   }
 
-  openSessions(_req: IncomingMessage, res: ServerResponse, localOnly: boolean, lan = false): void {
+  openSessions(res: ServerResponse, localOnly: boolean): void {
     const controller = new AbortController();
     const write = (type: string, data: SessionMeta | MachineMeta | unknown): void => {
       if (controller.signal.aborted) return;
@@ -85,15 +85,18 @@ export class EventStreams {
       if (res.writableLength > 2 * 1024 * 1024) res.destroy();
     };
     const unsubscribe = this.store.subscribeSessions(meta => write("session", meta));
+    const unsubscribeRemovals = this.store.subscribeSessionRemovals(sessionId => write("session_removed", { sessionId }));
     const unsubscribeJobs = this.store.subscribeJobs(job => write("job", job));
-    const unsubscribePeers = localOnly ? () => {} : this.peers.subscribe(meta => write("session", meta), machine => write("machine", machine));
-    // Settings changes reach local web clients only, like the settings in /api/health.
-    if (!lan) this.metadataWriters.add(write);
+    const unsubscribePeers = localOnly ? () => {} : this.peers.subscribe(
+      meta => write("session", meta), machine => write("machine", machine), job => write("job", job),
+    );
+    this.metadataWriters.set(write, localOnly);
     const heartbeat = setInterval(() => res.write(": heartbeat\n\n"), 15000);
     const close = (): void => {
       clearInterval(heartbeat);
       controller.abort();
       unsubscribe();
+      unsubscribeRemovals();
       unsubscribeJobs();
       unsubscribePeers();
       this.metadataWriters.delete(write);
@@ -108,9 +111,11 @@ export class EventStreams {
     if (!localOnly) void this.peers.stream(undefined, {}, () => {}, controller.signal, true, false);
   }
 
-  /** Sends a metadata frame such as "machine" or "settings" to local metadata streams. */
-  broadcast(type: string, data: unknown): void {
-    for (const write of this.metadataWriters) write(type, data);
+  /** A local=1 stream carries only metadata originating on this hub. */
+  broadcast(type: string, data: unknown, fromPeer = false): void {
+    for (const [write, localOnly] of this.metadataWriters) {
+      if (!localOnly || !fromPeer) write(type, data);
+    }
   }
 
   close(): void {
