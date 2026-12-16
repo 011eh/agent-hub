@@ -1,4 +1,4 @@
-import { isLocalSlashCommand, splitWrappedContext, type UserMessagePart } from "../injected.ts";
+import { classifyDelegatedReports, isLocalSlashCommand, splitWrappedContext, type UserMessagePart } from "../injected.ts";
 
 const tagBody = (part: UserMessagePart, tag: string) =>
   new RegExp(`^<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>$`, "i").exec(part.text)?.[1]?.trim();
@@ -20,6 +20,14 @@ function promoteCommandInvocation(parts: UserMessagePart[]): UserMessagePart[] |
 }
 
 export function classifyUserMessage(value: string, hints: { isMeta?: unknown; isCompactSummary?: unknown } = {}): UserMessagePart[] {
+  if (!hints.isMeta && !hints.isCompactSummary && value.includes("A delegated hub job finished. Job id: ")) {
+    return classifyDelegatedReports(value, text => text.includes("A delegated hub job finished. Job id: ")
+      ? [{ text }] : classifyBase(text, hints));
+  }
+  return classifyBase(value, hints);
+}
+
+function classifyBase(value: string, hints: { isMeta?: unknown; isCompactSummary?: unknown }): UserMessagePart[] {
   if (isLocalSlashCommand(value)) return [{ text: value, injected: { kind: "command", label: "本地命令" } }];
   if (hints.isCompactSummary === true) return [{ text: value, injected: { kind: "summary", label: "压缩摘要" } }];
   const parts = splitWrappedContext(value, {

@@ -1,7 +1,7 @@
 import { open } from "node:fs/promises";
 import { basename, dirname, sep } from "node:path";
 import type { SessionMeta, SessionError, TurnMarker } from "../../model/index.ts";
-import { apiError, clipped, hasConversationContent, interrupted, object, realPrompt, startsTurn, string, taskNotificationOnly, userPrompt, transcriptEvents } from "./mapping.ts";
+import { apiError, clipped, hasConversationContent, interrupted, object, realPrompt, startsTurn, string, taskNotificationOnly, userPrompt, transcriptEvents, turnPrompt } from "./mapping.ts";
 import { addContextText, claudeCache, claudeUsage, contextText, contextUsage, estimateContext } from "../context.ts";
 import { readBatch } from "./tail.ts";
 import { trackTasks, type TaskTracking } from "./tasks.ts";
@@ -147,13 +147,13 @@ async function latestPrompt(path: string, size: number): Promise<{ lastPromptAt?
       const message = apiError(record);
       const aborted = interrupted(record);
       const ended = record.type === "assistant" && object(record.message).stop_reason === "end_turn";
-      if (record.isSidechain !== true && errorStateAt === undefined && (message || userPrompt(record) || aborted || ended)) {
+      if (record.isSidechain !== true && errorStateAt === undefined && (message || turnPrompt(record) || aborted || ended)) {
         errorStateAt = Number.isFinite(at) ? at : 0;
         marker = message ? "error" : aborted ? "interrupted" : ended ? "completed" : undefined;
         if (message) error = { message, at: new Date(errorStateAt).toISOString() };
       }
       if (!hasContent && hasConversationContent(record)) hasContent = true;
-      if (userPrompt(record)) {
+      if (turnPrompt(record)) {
         hasContent = true;
         if (Number.isFinite(at)) return new Date(at).toISOString();
       }

@@ -130,6 +130,7 @@ export class CodexSource implements AgentSource {
   private hookHealth: CodexHealth = { hooks: { state: "unknown" } };
   private hookHealthAt = 0;
   private hookHealthRefreshing = false;
+  private hookFreshnessRefreshedAt = new Map<string, string>();
   diagnostics() { return this.observers.map(observer => observer.health()); }
   async restartAppServer(): Promise<void> {
     const primary = this.observers[0];
@@ -361,6 +362,7 @@ export class CodexSource implements AgentSource {
     this.index?.close(); this.index = undefined; this.emit = undefined; this.upsert = undefined;
     this.files.clear(); this.sessionFiles.clear(); this.metas.clear(); this.statuses.clear(); this.liveTurns.clear(); this.activeAt.clear(); this.attachments.clear(); this.streamOwners.clear();
     this.spinInterrupts.clear(); this.asyncQuestions.clear();
+    this.hookFreshnessRefreshedAt.clear();
   }
 
   private queueRefresh(): void {
@@ -715,6 +717,7 @@ export class CodexSource implements AgentSource {
     const index = this.index!;
     const paths = await rolloutPaths(this.sessionsDir);
     const cutoff = Date.now() - this.windowMs;
+    const refreshedSessions = new Set<string>();
     for (const path of paths) {
       const previous = this.files.get(path);
       let result;
@@ -723,11 +726,15 @@ export class CodexSource implements AgentSource {
         const info = await stat(path);
         if (!previous && info.mtimeMs < cutoff) continue;
         if (previous && info.size === previous.summary.size && (!previous.stamp || info.mtimeMs === previous.stamp.mtimeMs)) {
-          this.refreshMeta(previous.summary.nativeId);
+          if (!refreshedSessions.has(previous.summary.nativeId)) {
+            this.refreshMeta(previous.summary.nativeId);
+            refreshedSessions.add(previous.summary.nativeId);
+          }
           continue;
         }
         if (previous && info.size > previous.summary.size) {
           await this.ingest(previous);
+          refreshedSessions.add(previous.summary.nativeId);
           continue;
         }
         const cached = previous?.stamp ? { summary: structuredClone(previous.summary), stamp: previous.stamp } : index.loadSummary(path);
@@ -746,19 +753,23 @@ export class CodexSource implements AgentSource {
       const meta = this.ensureMeta(summary.nativeId);
       meta.cwd = summary.cwd ?? meta.cwd; meta.title ||= summary.title; meta.startedAt ||= summary.startedAt;
       this.refreshMeta(summary.nativeId, true);
+      refreshedSessions.add(summary.nativeId);
       if (!initial) await this.ingest(file);
     }
     await this.readHooks(initial);
   }
 
   private async readHooks(initial: boolean): Promise<void> {
-    await this.hookSpool?.poll();
+    const updatedHooks = await this.hookSpool?.poll() ?? new Set<string>();
     void this.refreshHookHealth();
     for (const state of this.hookSpool?.states.values() ?? []) {
+      const existing = this.metas.has(state.nativeId);
       const meta = this.ensureMeta(state.nativeId);
-      meta.cwd ||= state.cwd;
-      meta.title ||= state.title;
-      meta.startedAt ||= state.startedAt;
+      let changed = !existing;
+      if (!meta.cwd && state.cwd) { meta.cwd = state.cwd; changed = true; }
+      if (!meta.title && state.title) { meta.title = state.title; changed = true; }
+      if (!meta.startedAt && state.startedAt) { meta.startedAt = state.startedAt; changed = true; }
+      let transcriptDiscovered = false;
       if (state.transcriptPath && !this.files.has(state.transcriptPath)) {
         try {
           const [root, path] = await Promise.all([realpath(this.sessionsDir), realpath(state.transcriptPath)]);
@@ -775,17 +786,23 @@ export class CodexSource implements AgentSource {
               sessionFiles.add(file);
               this.sessionFiles.set(state.nativeId, sessionFiles);
               if (stamp) this.index!.saveSummary(path, summary, stamp);
+              transcriptDiscovered = true;
               if (!initial) await this.ingest(file);
             }
           }
         } catch (error) { if (!["ENOENT", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
       }
-      this.refreshMeta(state.nativeId, true);
+      const expiredHookStatus = !!state.statusAt && Date.now() - Date.parse(state.statusAt) >= this.runningWindowMs &&
+        this.hookFreshnessRefreshedAt.get(state.nativeId) !== state.statusAt;
+      if (expiredHookStatus) this.hookFreshnessRefreshedAt.set(state.nativeId, state.statusAt!);
+      if (initial || changed || transcriptDiscovered || updatedHooks.has(state.nativeId) || expiredHookStatus) {
+        this.refreshMeta(state.nativeId, changed || transcriptDiscovered);
+      }
     }
   }
 
   private async refreshHookHealth(): Promise<void> {
-    const lastReceivedAt = [...(this.hookSpool?.states.values() ?? [])].map(state => state.updatedAt).sort().at(-1);
+    const lastReceivedAt = this.hookSpool?.lastReceivedAt;
     this.hookHealth.hooks.lastReceivedAt = lastReceivedAt;
     const observer = this.observers.find(candidate => candidate.connected());
     if (!observer) {

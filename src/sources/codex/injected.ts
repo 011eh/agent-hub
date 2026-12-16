@@ -1,6 +1,14 @@
-import { isLocalSlashCommand, splitWrappedContext, type UserMessagePart } from "../injected.ts";
+import { classifyDelegatedReports, isLocalSlashCommand, splitWrappedContext, type UserMessagePart } from "../injected.ts";
 
 export function classifyUserMessage(value: string): UserMessagePart[] {
+  if (value.includes("A delegated hub job finished. Job id: ")) {
+    return classifyDelegatedReports(value, text => text.includes("A delegated hub job finished. Job id: ")
+      ? [{ text }] : classifyBase(text));
+  }
+  return classifyBase(value);
+}
+
+function classifyBase(value: string): UserMessagePart[] {
   if (isLocalSlashCommand(value)) return [{ text: value, injected: { kind: "command", label: "本地命令" } }];
   const parts = splitWrappedContext(value, {
     environment_context: { kind: "environment", label: "环境上下文" },

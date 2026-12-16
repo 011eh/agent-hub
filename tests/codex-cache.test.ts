@@ -22,7 +22,7 @@ async function workspace(t: TestContext) {
   const path = join(sessionsDir, "rollout-cache.jsonl");
   const statePath = join(root, "state.sqlite");
   await mkdir(sessionsDir);
-  const source = new CodexSource("test", { homeDir: root, sessionsDir, statePath, appServerUrls: [], pollMs: 60_000 });
+  const source = new CodexSource("test", { homeDir: root, sessionsDir, statePath, spoolPath: join(root, "codex-hooks.jsonl"), appServerUrls: [], pollMs: 60_000, terminalPlatform: "darwin" });
   t.after(async () => {
     await source.stop();
     assert.equal(dirname(resolve(root)), resolve(tmpdir()));
@@ -45,6 +45,27 @@ async function workspace(t: TestContext) {
   }
   return { source, path, statePath, start, emitted, summary, assertFresh };
 }
+
+test("Codex unchanged rollouts refresh shared session metadata once per discovery", async t => {
+  const { source, path } = await workspace(t);
+  const second = join(dirname(path), "rollout-second.jsonl");
+  await writeFile(path, meta() + prompt("First rollout"));
+  await writeFile(second, meta() + prompt("Second rollout"));
+  await source.start(() => {});
+
+  const internal = source as unknown as {
+    refreshMeta(id: string, changed?: boolean): void;
+    queueRefresh(): void;
+    pending: Promise<unknown>;
+  };
+  const original = internal.refreshMeta.bind(source);
+  const refreshed: string[] = [];
+  internal.refreshMeta = (id, changed) => { refreshed.push(id); original(id, changed); };
+  internal.queueRefresh();
+  await internal.pending;
+
+  assert.deepEqual(refreshed, ["main"]);
+});
 
 test("Codex warm discovery reuses summaries without opening rollouts or writing cache rows", async t => {
   const { source, path, statePath, start } = await workspace(t);

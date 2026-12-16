@@ -1,5 +1,5 @@
 import { watch } from "node:fs";
-import type { FSWatcher } from "node:fs";
+import type { FSWatcher, Stats } from "node:fs";
 import { mkdir, readdir, rename, stat, open, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { agenthubHome } from "../../home.ts";
@@ -8,7 +8,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { AgentSource, HubEvent, Page, AccountLimits, ClaudeHealth, SessionContext, SessionMeta, SessionStatus, SessionError, TurnMarker, TurnResult, SourceSettings, PendingApproval, ControlStartRequest, ApprovalAnswers, ApprovalDecision } from "../../model/index.ts";
 import type { SourceContext } from "../index.ts";
-import { apiError, boundedRaw, clipped, exportToolOutput, hasConversationContent, interrupted, object, promptHookReply, realPrompt, startsTurn, storedEvent, string, taskNotificationOnly, textContent, transcriptEvents, userPrompt, toolTitle } from "./mapping.ts";
+import { apiError, boundedRaw, clipped, exportToolOutput, hasConversationContent, interrupted, object, promptHookReply, realPrompt, startsTurn, storedEvent, string, taskNotificationOnly, textContent, transcriptEvents, turnPrompt, userPrompt, toolTitle } from "./mapping.ts";
 import { hasSessionContent } from "../../model/session.ts";
 import type { EventBody, RecordValue } from "./mapping.ts";
 import { readBatch } from "./tail.ts";
@@ -119,6 +119,7 @@ export class ClaudeSource implements AgentSource {
   private outgoing: HubEvent[] = [];
   private observed?: (event: HubEvent) => void;
   private observedBatch: HubEvent[] = [];
+  private transactionSessions?: Set<SessionState>;
   observeEvents(listener: (event: HubEvent) => void): void { this.observed = listener; }
   /** New context windows apply to the next usage report of each session. */
   configure(settings: SourceSettings): void { this.options.contextWindows = { ...settings.contextWindows }; if (settings.claudeIdleMinutes !== undefined) this.control.configure({ idleMinutes: settings.claudeIdleMinutes }); }
@@ -382,6 +383,7 @@ export class ClaudeSource implements AgentSource {
     this.upsert = upsert;
     this.active = true;
     try {
+      for (const state of this.sessions.values()) this.save(state);
       this.discovering = true;
       this.summarized.clear();
       this.initialEnds.clear();
@@ -762,10 +764,17 @@ export class ClaudeSource implements AgentSource {
       state = { meta: { sessionId: `${this.machine}:claude:${id}`, machine: this.machine, kind: this.kind, nativeId: id, status: "unknown", empty: true, capabilities: { ...this.capabilities, control: this.control.controllable(id) }, pendingApprovals: this.control.pendingApprovals(id) }, seq: 0, pending: [], lastWrite: 0, hookAt: 0 };
       this.sessions.set(id, state);
     }
+    // Hook and transcript records can touch multiple sessions in one batch.
+    this.transactionSessions?.add(state);
     return state;
   }
 
   private save(state: SessionState): void {
+    if (this.transactionSessions) this.transactionSessions.add(state);
+    else this.persist(state);
+  }
+
+  private persist(state: SessionState): boolean {
     const id = state.meta.nativeId;
     if (state.terminalEndedAt) this.closeTasks(state, new Date(state.terminalEndedAt).toISOString());
     const control = !state.meta.subagentOf && this.control.controllable(id);
@@ -775,7 +784,7 @@ export class ClaudeSource implements AgentSource {
       state.meta.pendingApprovals = this.control.pendingApprovals(id);
       state.meta.status = this.control.status(id) ?? state.meta.status;
     } else delete state.meta.pendingApprovals;
-    this.prepare("INSERT OR REPLACE INTO sessions VALUES (?, ?)").run(state.meta.nativeId, JSON.stringify(state));
+    return !!this.prepare("INSERT INTO sessions VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE body<>excluded.body").run(id, JSON.stringify(state)).changes;
   }
 
   private event(state: SessionState, key: string, ts: string, body: EventBody, raw?: unknown): void {
@@ -813,19 +822,24 @@ export class ClaudeSource implements AgentSource {
     this.db!.exec("BEGIN");
     this.outgoing = [];
     this.observedBatch = [];
-    try { action(); this.db!.exec("COMMIT"); }
-    catch (error) {
+    const touched = this.transactionSessions = new Set<SessionState>();
+    const changed: SessionState[] = [];
+    try {
+      action();
+      for (const state of touched) if (this.persist(state) || this.discovering) changed.push(state);
+      this.db!.exec("COMMIT");
+    } catch (error) {
       this.db!.exec("ROLLBACK");
       this.observedBatch = [];
       this.restoreState();
       this.outgoing = [];
       throw error;
-    }
+    } finally { this.transactionSessions = undefined; }
     for (const event of this.observedBatch) this.observed?.(event);
     this.observedBatch = [];
     const events = this.outgoing;
     this.outgoing = [];
-    for (const state of this.sessions.values()) this.upsert?.(state.meta);
+    for (const state of changed) this.upsert?.(state.meta);
     for (const event of events) this.emit(event);
   }
 
@@ -846,11 +860,13 @@ export class ClaudeSource implements AgentSource {
     const cutoff = Date.now() - this.options.initialWindowDays * 86400_000;
     // Main files first, then their subagents. Path ordering makes initial import deterministic.
     const transcripts = (await this.files(this.options.projectsRoot)).sort((a, b) => Number(a.includes(`${sep}subagents${sep}`)) - Number(b.includes(`${sep}subagents${sep}`)) || a.localeCompare(b));
+    const scannedTranscripts = new Set<string>();
     for (const path of transcripts) {
       try {
         const info = await stat(path);
         if (!this.tails.has(path) && info.mtimeMs < cutoff) continue;
-        await this.tail(path, false);
+        await this.tail(path, false, undefined, info);
+        scannedTranscripts.add(path);
       } catch (error) { if (!absent(error)) throw error; }
     }
     const spoolDir = dirname(this.options.spoolPath);
@@ -866,26 +882,34 @@ export class ClaudeSource implements AgentSource {
     }
     await this.cleanupRetiredSpools(spools);
     for (const state of this.sessions.values()) {
-      if (!state.transcriptPath) continue;
+      if (!state.transcriptPath || scannedTranscripts.has(state.transcriptPath)) continue;
       try { await this.tail(state.transcriptPath, false, state.meta.nativeId); }
       catch (error) { if (!absent(error)) throw error; }
     }
     await this.rotateSpool();
     this.transaction(() => {
+      const now = Date.now();
       for (const state of this.sessions.values()) {
-        const now = Date.now();
         const hookWins = state.hookStatus && state.hookAt >= (state.lastConversationAt ?? 0);
         const grace = state.meta.status === "running" ? Math.max(this.options.pollIntervalMs * 2, this.options.runningWindowMs) : 0;
         const status = state.error ? "error" : hookWins ? state.hookStatus! : state.lastConversation === "assistant" && state.stopReason === "end_turn" && !state.pending.length ? "idle" : state.lastWrite && now - state.lastWrite <= this.options.runningWindowMs + grace ? "running" : "unknown";
-        state.meta.status = status;
+        const id = state.meta.nativeId;
+        const effectiveStatus = this.control.status(id) ?? status;
+        const control = !state.meta.subagentOf && this.control.controllable(id);
+        const loaded = this.control.loaded(id);
+        const pendingApprovals = control ? this.control.pendingApprovals(id) : undefined;
+        if (!this.discovering && state.meta.status === effectiveStatus && JSON.stringify(state.meta.lastError) === JSON.stringify(state.error) &&
+          state.meta.loaded === loaded && state.meta.capabilities.control === control &&
+          JSON.stringify(state.meta.pendingApprovals) === JSON.stringify(pendingApprovals)) continue;
+        state.meta.status = effectiveStatus;
         state.meta.lastError = state.error;
         this.save(state);
       }
     });
   }
 
-  private async tail(path: string, hook: boolean, nativeId?: string): Promise<void> {
-    const info = await stat(path);
+  private async tail(path: string, hook: boolean, nativeId?: string, fileInfo?: Stats): Promise<void> {
+    const info = fileInfo ?? await stat(path);
     const identity = `${info.dev}:${info.ino}:${info.birthtimeMs}`;
     let tail = this.tails.get(path);
     if (!tail && hook) {
@@ -983,7 +1007,6 @@ export class ClaudeSource implements AgentSource {
         current.size = info.size;
         current.mtime = info.mtimeMs;
         this.prepare("INSERT OR REPLACE INTO tails VALUES (?, ?)").run(path, JSON.stringify(current));
-        for (const state of this.sessions.values()) this.save(state);
       });
     }
     tail.size = info.size;
@@ -1004,7 +1027,8 @@ export class ClaudeSource implements AgentSource {
     const tail = this.tails.get(path);
     if (tail) tail.nativeId = id;
     const ts = timestamp(record.timestamp, mtime);
-    if (!sidechain && userPrompt(record) && (!state.meta.lastPromptAt || ts > state.meta.lastPromptAt)) state.meta.lastPromptAt = ts;
+    const turnPromptText = !sidechain ? turnPrompt(record) : "";
+    if (turnPromptText && (!state.meta.lastPromptAt || ts > state.meta.lastPromptAt)) state.meta.lastPromptAt = ts;
     if (!sidechain && (hasConversationContent(record) || record.subtype === "oversized_record")) state.meta.empty = false;
     if (!state.meta.startedAt || ts < state.meta.startedAt) state.meta.startedAt = ts;
     if (!state.meta.updatedAt || ts > state.meta.updatedAt) state.meta.updatedAt = ts;
@@ -1037,7 +1061,6 @@ export class ClaudeSource implements AgentSource {
       child.lastWrite = mtime;
       child.meta.status = ended ? "idle" : "running";
       if (task) updateTask(state.meta, { id: task.id, childSessionId: child.meta.sessionId, ...(summary ? { summary } : {}) }, ts);
-      this.save(child);
       return;
     }
     if (type === "system" && record.subtype === "agenthub_rewind" && string(record.rewoundFrom)) state.meta.rewoundFrom = `${state.meta.machine}:claude:${string(record.rewoundFrom)}`;
@@ -1047,7 +1070,7 @@ export class ClaudeSource implements AgentSource {
       state.titleKind = "native";
     }
     const message = object(record.message);
-    if (userPrompt(record)) {
+    if (turnPromptText) {
       this.setError(state, undefined, ts);
       state.pending = [];
       state.meta.status = "running";
@@ -1179,9 +1202,11 @@ export class ClaudeSource implements AgentSource {
     if (mode) state.meta.details = mergeDetails(state.meta.details, { permissionMode: mode, updatedAt: ts });
     if (name === "SessionEnd") state.terminalEndedAt = Math.max(state.terminalEndedAt ?? 0, at);
     if (name === "SessionStart") state.terminalStartedAt = Math.max(state.terminalStartedAt ?? 0, at);
-    const prompt = realPrompt(string(record.prompt) || string(record.prompt_text) || string(record.message)).trim();
-    if (name === "UserPromptSubmit" && (record.prompt === undefined || prompt) && (!state.meta.lastPromptAt || ts > state.meta.lastPromptAt)) state.meta.lastPromptAt = ts;
-    if (name === "UserPromptSubmit" && (record.prompt === undefined || prompt) && (!state.meta.lastTurnStartedAt || ts > state.meta.lastTurnStartedAt)) state.meta.lastTurnStartedAt = ts;
+    const rawPrompt = string(record.prompt) || string(record.prompt_text) || string(record.message);
+    const prompt = realPrompt(rawPrompt).trim();
+    const turnStarted = prompt || turnPrompt({ type: "user", message: { content: rawPrompt } });
+    if (name === "UserPromptSubmit" && (record.prompt === undefined || turnStarted) && (!state.meta.lastPromptAt || ts > state.meta.lastPromptAt)) state.meta.lastPromptAt = ts;
+    if (name === "UserPromptSubmit" && (record.prompt === undefined || turnStarted) && (!state.meta.lastTurnStartedAt || ts > state.meta.lastTurnStartedAt)) state.meta.lastTurnStartedAt = ts;
     if (name === "UserPromptSubmit" && prompt || name === "PreToolUse" && string(record.tool_use_id)) state.meta.empty = false;
     if (string(record.cwd)) state.meta.cwd = string(record.cwd);
     if (string(record.transcript_path).endsWith(".jsonl") && !string(record.transcript_path).includes(`${sep}subagents${sep}`)) state.transcriptPath = resolve(string(record.transcript_path));

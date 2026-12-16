@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { classifyUserMessage as codex } from "../src/sources/codex/injected.ts";
 import { classifyUserMessage as claude } from "../src/sources/claude/injected.ts";
 import { mapItem, realPrompt as codexPrompt, storedEvent as codexStored, withTurn } from "../src/sources/codex/mapping.ts";
-import { transcriptEvents, realPrompt as claudePrompt, storedEvent as claudeStored } from "../src/sources/claude/mapping.ts";
+import { startsTurn, transcriptEvents, realPrompt as claudePrompt, storedEvent as claudeStored, turnPrompt, userPrompt } from "../src/sources/claude/mapping.ts";
 import type { HubEvent } from "../src/model/index.ts";
 
 test("Codex classifies delimited context and shares classification with titles and normalized items", () => {
@@ -80,4 +80,35 @@ test("Codex classifies a <skill> injection as skill context and keeps the typed 
   const parts = codex(text);
   assert.deepEqual(parts.map(part => [part.injected?.kind, part.injected?.label]), [[undefined, undefined], ["skill", "使用技能：aistudio"]]);
   assert.equal(parts[0]!.text, "抖音是否已经有cli了?");
+});
+
+test("delegated reports are injected spans while adjacent user text remains a prompt", () => {
+  const report = "A delegated hub job finished. Job id: child-1. Child sessionId: local:codex:child. State: completed. Exit code: 0. finalText: arbitrary\nCall get_job with id child-1 for the full result. Call get_resume_context with id local:codex:child for its conversation context.";
+  const combined = `Please inspect this result\n\n${report}\n\nA delegated hub job finished. Job id: child-2. Child sessionId: unavailable (agy jobs do not create sessions). State: failed. Exit code: 1. finalText: text\nCall get_job with id child-2 for the full result. This agy job has no child session context.`;
+  for (const classify of [claude, codex]) {
+    const parts = classify(combined);
+    assert.deepEqual(parts.filter(part => part.injected?.kind === "delegated_report").map(part => part.text), [report, combined.slice(combined.indexOf("A delegated hub job finished.", report.length))]);
+    assert.equal(parts.filter(part => !part.injected).map(part => part.text).join("\n"), "Please inspect this result");
+  }
+  assert.equal(claudePrompt(report), "");
+  const events = transcriptEvents({ type: "user", uuid: "report", message: { content: report } });
+  assert.equal(events[0]?.body.type === "message" && events[0].body.injected?.kind, "delegated_report");
+  const legacy = { sessionId: "local:claude:parent", seq: 8, ts: "2026-01-01", type: "message", role: "user", text: `${report}\n${report.replaceAll("child-1", "child-2")}` } as HubEvent;
+  assert.equal((claudeStored(legacy) as Extract<HubEvent, { type: "message" }>).injected?.kind, "delegated_report");
+});
+
+test("report detection is boundary-safe, id-matched, and preserves turn lifecycle", () => {
+  const report = "A delegated hub job finished. Job id: abc. Child sessionId: my.host:claude:child. State: completed. Exit code: 0. finalText: x\nCall get_job with id abc for the full result. Call get_resume_context with id my.host:claude:child for its conversation context.";
+  const forEach = [claude, codex];
+  for (const classify of forEach) {
+    assert.doesNotThrow(() => classify("A delegated hub job finished. Job id: quoted without an ending"));
+    assert.deepEqual(classify(`see: ${report}`), [{ text: `see: ${report}` }]);
+    assert.equal(classify(`${report}\nPlease continue`).filter(part => part.injected?.kind === "delegated_report").length, 1);
+    assert.equal(classify(`Please continue\n${report}`).filter(part => part.injected?.kind === "delegated_report").length, 1);
+    assert.equal(classify(report.replace("get_job with id abc", "get_job with id other"))[0]?.injected, undefined);
+  }
+  const record = { type: "user", uuid: "wake", message: { content: report } };
+  assert.equal(userPrompt(record), "");
+  assert.equal(turnPrompt(record), "delegated report");
+  assert.equal(startsTurn(record, transcriptEvents(record)), true);
 });

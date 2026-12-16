@@ -101,6 +101,18 @@ export function userPrompt(record: RecordValue): string {
   return realPrompt(text).trim();
 }
 
+export function turnPrompt(record: RecordValue): string {
+  const prompt = userPrompt(record);
+  if (prompt) return prompt;
+  if (record.type !== "user" || record.isSidechain === true || record.isMeta === true || record.isCompactSummary === true) return "";
+  const content = object(record.message).content;
+  const hasReportMarker = typeof content === "string" ? content.includes("A delegated hub job finished. Job id: ")
+    : Array.isArray(content) && content.some(block => object(block).type === "text" && string(object(block).text).includes("A delegated hub job finished. Job id: "));
+  if (!hasReportMarker) return "";
+  return transcriptEvents(record).some(({ body }) => body.type === "message" && body.role === "user" && body.injected?.kind === "delegated_report")
+    ? "delegated report" : "";
+}
+
 export function interrupted(record: RecordValue): boolean {
   return record.type === "user" && /^\[Request interrupted by user(?: for tool use)?\]$/.test(textContent(object(record.message).content).trim());
 }
@@ -162,7 +174,8 @@ export function taskNotificationOnly(record: RecordValue, events: ReturnType<typ
 export function startsTurn(record: RecordValue, events: ReturnType<typeof transcriptEvents>): boolean {
   return record.type === "user" && record.isSidechain !== true &&
     (taskNotificationOnly(record, events) || record.isMeta !== true && record.isCompactSummary !== true &&
-      events.some(({ body }) => body.type === "message" && body.role === "user" && !body.injected && hasSessionContent(body)));
+      events.some(({ body }) => body.type === "message" && body.role === "user" &&
+        (body.injected?.kind === "delegated_report" || !body.injected && hasSessionContent(body))));
 }
 
 export function transcriptEvents(record: RecordValue, launches?: ReadonlyMap<string, TaskLaunch>, full = false): { key: string; body: EventBody }[] {

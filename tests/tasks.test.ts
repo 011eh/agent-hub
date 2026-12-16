@@ -37,6 +37,26 @@ async function claude(t: TestContext, rows: Row[] = []) {
   return { root, path, options, source, meta };
 }
 
+test("reapplying an unchanged task update preserves task state", () => {
+  const meta = { tasks: [] } as unknown as SessionMeta;
+  const update = { id: "task", kind: "subagent" as const, label: "Worker", background: false, status: "running" as const, startedAt: at(1) };
+  const task = updateTask(meta, update, at(1));
+  const before = JSON.stringify(meta.tasks);
+  assert.equal(updateTask(meta, update, at(1)), task);
+  assert.equal(JSON.stringify(meta.tasks), before);
+  updateTask(meta, { id: "task", status: "completed" }, at(2));
+  assert.equal(task.status, "completed");
+  assert.equal(task.lastActivityAt, at(2));
+});
+
+test("reapplying an unchanged task still prunes legacy excess completed tasks", () => {
+  const input = { id: "finished-0", kind: "subagent" as const, label: "Worker", background: false, status: "completed" as const, startedAt: at(0) };
+  const meta = { tasks: Array.from({ length: 21 }, (_, index) => ({ ...input, id: `finished-${index}`, lastActivityAt: at(index), endedAt: at(index) })) } as unknown as SessionMeta;
+  updateTask(meta, input, at(0));
+  assert.equal(meta.tasks?.length, 20);
+  assert.equal(meta.tasks?.some(task => task.id === "finished-0"), false);
+});
+
 test("sanitized real launch formats handle structured results and text from eligible calls", async t => {
   for (const [name, tool, kind] of [["background-shell", "PowerShell", "shell"], ["background-agent", "Agent", "subagent"]] as const) {
     const row = await fixture(name);

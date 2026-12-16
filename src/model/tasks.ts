@@ -13,6 +13,10 @@ export function updateTask(meta: SessionMeta, input: TaskUpdate, at: string): Se
   if (!task) {
     task = { kind: "subagent", label: update.id, background: false, status: "running", startedAt: at, ...update };
     tasks.push(task);
+  } else if (task.lastActivityAt && at <= task.lastActivityAt &&
+    tasks.filter(candidate => candidate.status !== "running").length <= 20 &&
+    Object.entries(update).every(([key, value]) => task![key as keyof typeof task] === value)) {
+    return task;
   } else if (!task.lastActivityAt || at >= task.lastActivityAt) {
     Object.assign(task, update);
   } else {

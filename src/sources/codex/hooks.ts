@@ -101,36 +101,45 @@ export class CodexHookSpool {
   private readonly index: CursorIndex;
   private readonly path: string;
   private readonly maxBytes: number;
+  private latestUpdatedAt?: string;
 
   constructor(index: CursorIndex, path: string, maxBytes: number) {
     this.index = index;
     this.path = path;
     this.maxBytes = maxBytes;
     this.states = new Map(index.hookStates().map(state => [state.nativeId, state]));
+    for (const state of this.states.values()) if (!this.latestUpdatedAt || state.updatedAt > this.latestUpdatedAt) this.latestUpdatedAt = state.updatedAt;
   }
 
-  async poll(): Promise<void> {
+  get lastReceivedAt(): string | undefined { return this.latestUpdatedAt; }
+
+  async poll(): Promise<Set<string>> {
+    const changed = new Set<string>();
     let names: string[];
     try { names = await readdir(dirname(this.path)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return changed; throw error; }
     const name = basename(this.path);
     const paths = names.filter(value => value === name || value.startsWith(`${name}.rotated-`))
       .map(value => join(dirname(this.path), value)).sort((a, b) => Number(a === this.path) - Number(b === this.path) || a.localeCompare(b));
-    for (const path of paths) await this.tail(path);
+    for (const path of paths) for (const id of await this.tail(path)) changed.add(id);
     await this.rotate();
     for (const path of paths) await this.cleanup(path);
+    return changed;
   }
 
-  private async tail(path: string): Promise<void> {
+  private async tail(path: string): Promise<Set<string>> {
+    const changedIds = new Set<string>();
     let info;
     try { info = await stat(path); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
-    if (!info.isFile()) return;
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return changedIds; throw error; }
+    if (!info.isFile()) return changedIds;
     const identity = `${info.dev}:${info.ino}:${info.birthtimeMs}`;
     let tail = this.tails.get(path);
     let checkpoint = tail?.checkpoint ?? this.index.hookCheckpoint(path);
-    const valid = checkpoint && checkpoint.identity === identity && checkpoint.offset <= info.size &&
-      checkpoint.fingerprint === digest((await readRange(path, 0, checkpoint.fingerprintBytes)).toString("base64"));
+    const fingerprintBytes = Math.min(256, info.size);
+    const prefix = await readRange(path, 0, fingerprintBytes);
+    const valid = checkpoint && checkpoint.identity === identity && checkpoint.offset <= info.size && checkpoint.fingerprintBytes <= prefix.length &&
+      checkpoint.fingerprint === digest(prefix.subarray(0, checkpoint.fingerprintBytes).toString("base64"));
     if (!valid) checkpoint = undefined;
     if (!tail || !valid) {
       const retiredAt = Number(/\.rotated-(\d+)-/.exec(path)?.[1]) || undefined;
@@ -139,8 +148,7 @@ export class CodexHookSpool {
       this.tails.set(path, tail);
     }
     const next = tail;
-    const fingerprintBytes = Math.min(256, info.size);
-    const fingerprint = digest((await readRange(path, 0, fingerprintBytes)).toString("base64"));
+    const fingerprint = digest(prefix.toString("base64"));
     await next.reader.drainBatches(path, info.size, (lines, offset) => {
       const changed = new Map<string, CodexHookState>();
       const updated = { ...next.checkpoint, offset, fingerprintBytes, fingerprint };
@@ -149,16 +157,22 @@ export class CodexHookSpool {
           const id = string(record.session_id);
           const key = string(record.agenthub_event_id) || digest(JSON.stringify(record));
           if (this.index.hasHookReceipt(key)) continue;
-          const state = hookState(record, changed.get(id) ?? this.states.get(id));
+          const previous = changed.get(id) ?? this.states.get(id);
+          const state = hookState(record, previous);
           if (!state) continue;
           this.index.saveHookState(key, state);
           changed.set(id, state);
+          if (state !== previous) changedIds.add(id);
         }
         this.index.saveHookCheckpoint(path, updated);
       });
       next.checkpoint = updated;
-      for (const [id, state] of changed) this.states.set(id, state);
+      for (const [id, state] of changed) {
+        this.states.set(id, state);
+        if (!this.latestUpdatedAt || state.updatedAt > this.latestUpdatedAt) this.latestUpdatedAt = state.updatedAt;
+      }
     });
+    return changedIds;
   }
 
   private async rotate(): Promise<void> {

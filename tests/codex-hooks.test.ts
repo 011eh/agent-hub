@@ -50,6 +50,49 @@ test("Codex hooks discover terminal sessions and restore their deduplicated stat
   assert.equal(source.codexHealth().hooks.lastReceivedAt, at);
 });
 
+test("Codex unchanged hook polls skip metadata upserts while new hook states publish promptly", async t => {
+  const { root, sessions, statePath, spoolPath } = await workspace();
+  const at = new Date().toISOString();
+  await writeFile(spoolPath, hook("stable-session", "UserPromptSubmit", "stable-event", at, { prompt: "Stable prompt" }));
+  const source = new CodexSource("test", { homeDir: root, sessionsDir: sessions, statePath, spoolPath, appServerUrls: [], pollMs: 60_000, terminalPlatform: "darwin" });
+  const upserts: string[] = [];
+  t.after(async () => { await source.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(() => {}, meta => upserts.push(meta.nativeId));
+  upserts.length = 0;
+  const refresh = async () => {
+    const internal = source as unknown as { queueRefresh(): void; pending: Promise<unknown> };
+    internal.queueRefresh();
+    await internal.pending;
+  };
+
+  await refresh();
+  assert.deepEqual(upserts, []);
+
+  const nextAt = new Date(Date.now() + 1).toISOString();
+  await appendFile(spoolPath, hook("new-session", "UserPromptSubmit", "new-event", nextAt, { prompt: "New prompt" }));
+  await refresh();
+  assert.deepEqual(upserts, ["new-session"]);
+});
+
+test("Codex hook status expiry still refreshes within one poll without a new spool event", async t => {
+  const { root, sessions, statePath, spoolPath } = await workspace();
+  const base = Date.now();
+  const at = new Date(base - 900).toISOString();
+  await writeFile(spoolPath, hook("expiring-session", "UserPromptSubmit", "expiring-event", at, { prompt: "Expiring prompt" }));
+  const source = new CodexSource("test", { homeDir: root, sessionsDir: sessions, statePath, spoolPath, appServerUrls: [], pollMs: 60_000, runningWindowMs: 1000, terminalPlatform: "darwin" });
+  const statuses: string[] = [];
+  t.after(async () => { await source.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(() => {}, meta => statuses.push(meta.status));
+  assert.equal(statuses.at(-1), "running");
+  statuses.length = 0;
+
+  t.mock.method(Date, "now", () => base + 101);
+  const internal = source as unknown as { queueRefresh(): void; pending: Promise<unknown> };
+  internal.queueRefresh();
+  await internal.pending;
+  assert.deepEqual(statuses, ["unknown"]);
+});
+
 test("Codex Stop hooks are advisory and permission hooks do not create web approvals", async t => {
   const { root, sessions, statePath, spoolPath } = await workspace();
   const at = new Date().toISOString();

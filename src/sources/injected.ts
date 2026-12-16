@@ -2,6 +2,32 @@ import type { InjectedContext } from "../model/index.ts";
 
 export interface UserMessagePart { text: string; injected?: InjectedContext }
 
+export function classifyDelegatedReports(value: string, classify: (text: string) => UserMessagePart[]): UserMessagePart[] {
+  const parts: UserMessagePart[] = [];
+  let cursor = 0;
+  while (cursor < value.length) {
+    const starts = [...value.slice(cursor).matchAll(/(?:^|\n)(A delegated hub job finished\. Job id: ([^\s]+?)\.)/g)];
+    let start = -1, reportEndAt = -1;
+    for (const candidate of starts) {
+      const at = cursor + candidate.index! + candidate[0].lastIndexOf(candidate[1]!);
+      const id = candidate[2]!;
+      const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const ending = new RegExp(`Call get_job with id ${escaped} for the full result\\.(?:[ \\t]*Call get_resume_context with id [^\\s]+? for its conversation context\\.|[ \\t]*This agy job has no child session context\\.)`);
+      const match = ending.exec(value.slice(at));
+      if (!match) continue;
+      const after = at + match.index + match[0].length;
+      if (after < value.length && value[after] !== "\n") continue;
+      start = at; reportEndAt = after; break;
+    }
+    if (start < 0) break;
+    if (value.slice(cursor, start).trim()) parts.push(...classify(value.slice(cursor, start)));
+    parts.push({ text: value.slice(start, reportEndAt), injected: { kind: "delegated_report", label: "任务回报" } });
+    cursor = reportEndAt;
+  }
+  if (value.slice(cursor).trim()) parts.push(...classify(value.slice(cursor)));
+  return parts;
+}
+
 export function isLocalSlashCommand(value: string): boolean {
   // Commands the CLI answers itself, so they never start a model turn. Skills and custom
   // commands are not listed: they are real prompts. A missing entry here would leave the

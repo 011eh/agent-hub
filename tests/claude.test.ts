@@ -103,6 +103,7 @@ test("Claude maps synthetic conversation blocks, deduplicates UUIDs, routes side
     const sessions = await f.source.listSessions();
     assert.equal(sessions.length, 2);
     assert.equal(sessions[1]!.subagentOf, "test:claude:main");
+    assert.equal(sessions[1]!.capabilities.control, false);
     assert.equal(sessions[0]!.nativeId, "main");
     assert.equal(sessions[0]!.title, "Claude synthetic title");
     assert.equal(sessions[0]!.cwd, "D:/synthetic/project");
@@ -185,6 +186,51 @@ test("Claude tails incomplete UTF-8 lines across polls and restarts and honors d
     await append(f.path, [{ type: "assistant", uuid: "after-malformed", message: { content: "Synthetic answer", stop_reason: "end_turn" } }]);
     await f.source.refresh();
     assert.equal((await f.source.listSessions())[0]!.status, "idle");
+  } finally { await f.close(); }
+});
+
+test("Claude unchanged scans persist and publish no sessions, while changed sessions stay isolated", async () => {
+  const f = await setup();
+  const second = join(f.options.projectsRoot, "synthetic", "second.jsonl");
+  const upserts: string[] = [];
+  try {
+    await append(f.path, [{ type: "user", uuid: "first-user", message: { content: "First synthetic prompt" } }]);
+    await append(second, [{ type: "user", uuid: "second-user", message: { content: "Second synthetic prompt" } }]);
+    await f.source.start(() => {}, meta => upserts.push(meta.nativeId));
+    upserts.length = 0;
+
+    const db = new DatabaseSync(join(f.options.dataDir, "claude.sqlite"));
+    try {
+      db.exec("CREATE TABLE session_writes (id TEXT)");
+      db.exec("CREATE TRIGGER count_session_insert AFTER INSERT ON sessions BEGIN INSERT INTO session_writes VALUES (NEW.id); END");
+      db.exec("CREATE TRIGGER count_session_update AFTER UPDATE ON sessions BEGIN INSERT INTO session_writes VALUES (NEW.id); END");
+      await f.source.refresh();
+      assert.deepEqual(upserts, []);
+      assert.deepEqual(db.prepare("SELECT id FROM session_writes").all(), []);
+
+      await append(f.path, [{ type: "assistant", uuid: "first-answer", message: { content: "First answer", stop_reason: "end_turn" } }]);
+      await f.source.refresh();
+      assert.deepEqual([...new Set(upserts)], ["main"]);
+      assert.deepEqual(db.prepare("SELECT id FROM session_writes").all().map(row => row.id), ["main"]);
+    } finally { db.close(); }
+  } finally { await f.close(); }
+});
+
+test("Claude same-size transcript rewrites with a newer timestamp are still discovered", async () => {
+  const f = await setup();
+  try {
+    const row = (uuid: string) => JSON.stringify({ type: "user", uuid, message: { content: "Same size prompt" } }) + "\n";
+    const first = row("rewrite-a");
+    const replacement = row("rewrite-b");
+    assert.equal(Buffer.byteLength(first), Buffer.byteLength(replacement));
+    await writeFile(f.path, first);
+    await f.source.start(() => {});
+    assert.equal((await all(f.source)).filter(event => event.type === "message" && event.role === "user").length, 1);
+    await writeFile(f.path, replacement);
+    const future = new Date(Date.now() + 5000);
+    await utimes(f.path, future, future);
+    await f.source.refresh();
+    assert.equal((await all(f.source)).filter(event => event.type === "message" && event.role === "user").length, 2);
   } finally { await f.close(); }
 });
 
@@ -425,6 +471,20 @@ test("Claude discovery stays lazy and polling keeps real timestamps without time
     assert.equal((await f.source.listSessions())[0]!.updatedAt, ts);
     assert.equal(events.filter(event => event.type === "status_changed").length, 0);
   } finally { t.mock.timers.reset(); await f.close(); }
+});
+
+test("Claude catalog scan advances turn timestamps for a report without deriving a report title", async t => {
+  const f = await setup();
+  const ts = "2026-12-10T12:34:56.000Z";
+  try {
+    await append(f.path, [{ type: "user", uuid: "delegated-report", timestamp: ts, message: { content:
+      "A delegated hub job finished. Job id: child. State: completed. Exit code: 0. finalText: done\nCall get_job with id child for the full result. This agy job has no child session context." } }]);
+    await f.source.start(() => {});
+    const meta = (await f.source.listSessions())[0]!;
+    assert.equal(meta.lastPromptAt, ts);
+    assert.equal(meta.lastTurnStartedAt, ts);
+    assert.notEqual(meta.title, "A delegated hub job finished.");
+  } finally { await f.close(); }
 });
 
 test("Claude question transcripts retain structured answers and notes through rescans, paging and restart", async () => {
