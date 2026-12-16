@@ -227,9 +227,20 @@ export function pendingUserMessages(sends: PendingSend[], jobs: Job[], blocks: B
     const uuid = members[0]!.job.forwardedInput?.uuid;
     if (!uuid) continue;
     const key = `m:${uuid}`;
-    const message = messages.find(block => (block.key === key || block.key.startsWith(key + ":")) && canRender(block, members));
+    const entry = messages.filter(block => (block.key === key || block.key.startsWith(key + ":")) && !claimed.has(block.key) && canRender(block, members));
+    // Claude merges queued prompts into one transcript entry named after one of them. Claim the block that
+    // carries this input's own text, so the other merged inputs can still find theirs.
+    const prompt = clip(members.map(({ job }) => job.prompt).join("\n\n").trim());
+    const files = members.flatMap(input => inputFiles(input));
+    const message = entry.find(block => matchesInputText(block, prompt, files)) ?? entry[0];
     if (message) record(members, message);
   }
+  // The entry a merged flush writes is named after one queued input's UUID; its other blocks belong to sibling inputs.
+  const queuedUuids = new Set(ordered.flatMap(({ job }) => job.forwardedInput?.uuid ? [job.forwardedInput.uuid] : []));
+  const mergedFlush = (key: string) => {
+    const uuid = /^m:([^:]+):/.exec(key)?.[1];
+    return uuid !== undefined && queuedUuids.has(uuid);
+  };
   function matchText(members: Input[], prompt: string) {
     const files = members.flatMap(input => inputFiles(input));
     const message = messages.find(block => !claimed.has(block.key) && canRender(block, members) && matchesInputText(block, prompt, files) &&
@@ -237,7 +248,7 @@ export function pendingUserMessages(sends: PendingSend[], jobs: Job[], blocks: B
         // Text arriving from the current turn cannot consume a follow-up still in the hub queue.
         if ((job.nativeAdmission || job.state === "queued" && send?.queued) && !immediateInput(job, send)) return false;
         if (job.kind === "claude" && job.forwardedInput?.uuid && /^m:[^:]+:(?:\d+|attachments)(?::|$)/.test(block.key) &&
-          !send?.baseMessageKeys && !job.forwardedInput.consumed && job.state !== "completed") return false;
+          !send?.baseMessageKeys && !job.forwardedInput.consumed && job.state !== "completed" && !mergedFlush(block.key)) return false;
         if (job.state === "cancelled" && (!job.startedAt || job.forwardedInput)) return false;
         if (send && !send.restored) {
           if (send.baseMessageKeys?.includes(block.key)) return false;

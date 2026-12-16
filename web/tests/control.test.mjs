@@ -180,6 +180,21 @@ test("merged follow-ups reconcile as separate replies or one native batch", () =
   assert.deepEqual([...batched.rowKeys.values()], ["send:send-a"]);
 });
 
+test("Claude queued inputs flushed into one transcript entry all leave the queue", () => {
+  const sessionId = "local:claude:one";
+  const base = { kind: "claude", sessionId, state: "running", mergedInto: "leader", createdAt: "2026-12-16T07:50:00Z" };
+  const first = { ...base, id: "first", prompt: "First queued", queueOrder: 2, forwardedInput: { uuid: "uuid-first", priority: "later" } };
+  const second = { ...base, id: "second", prompt: "Second queued", queueOrder: 3, forwardedInput: { uuid: "uuid-second", priority: "later" } };
+  // Claude writes one entry named after the second input; the first input's text is its first block.
+  const block = (suffix, text, seq) => ({ key: `m:uuid-second:${suffix}`, seq, ts: "2026-12-16T07:51:00Z", k: "msg", role: "user", text });
+  const blocks = [block(0, "First queued", 10), block(2, "Second queued", 11)];
+  const delivery = pendingUserMessages([], [second, first], blocks);
+  assert.deepEqual(delivery.queued, []);
+  assert.deepEqual([...delivery.delivered].sort(), ["first", "second"]);
+  // Until the flush appears the follow-ups remain queued.
+  assert.equal(pendingUserMessages([], [second, first], []).queued.length, 2);
+});
+
 test("forwarded Codex batches use one native echo per submission after reload", () => {
   const createdAt = "2026-12-10T10:00:01Z";
   const base = { kind: "codex", sessionId: "local:codex:one", state: "running", mergedInto: "leader", createdAt };
@@ -714,7 +729,7 @@ test("running sessions accept queued follow-ups that can be edited, recalled or 
   try {
     await hub.go();
     const input = page.getByRole("textbox", { name: "发送后续消息", exact: true });
-    const queue = page.locator(".timeline-scroll").getByRole("list", { name: "排队消息", exact: true });
+    const queue = page.getByRole("list", { name: "排队消息", exact: true });
     const rows = queue.getByRole("listitem");
     const prompts = queue.locator(".queued-message-prompt");
     await input.fill("first follow-up"); await input.press("Enter");
@@ -837,20 +852,20 @@ for (const kind of ["claude", "codex"]) test(`forwarded ${kind} follow-ups appea
     const first = state.jobs[0];
     hub.sendJob({ ...first, state: "running", forwardedInput: forwarded("first-input") });
     await expect(rows).toContainText(kind === "claude" ? "代理队列中" : "已交给代理");
-    await expect(messages).toHaveCount(2);
+    await expect(messages).toHaveCount(1);
 
     const second = { ...first, id: "other-tab", clientRequestId: "other-tab-request", createdAt: new Date().toISOString(),
       state: "running", queueOrder: 2, forwardedInput: forwarded("second-input") };
     hub.sendJob(second);
     await expect(rows).toHaveCount(2);
-    await expect(messages).toHaveCount(3);
+    await expect(messages).toHaveCount(1);
     // Claude can consume the second UUID first. Codex exposes no ID, so reconcile identical prompts in send order.
     const echoed = kind === "claude" ? "second-input" : "first-input";
     hub.event(session.sessionId, { type: "message", role: "user", text: prompt, itemId: nativeId(echoed), ts: new Date().toISOString() });
-    await expect(messages).toHaveCount(3);
+    await expect(messages).toHaveCount(2);
     await expect(rows).toHaveCount(1);
     await page.reload();
-    await expect(messages).toHaveCount(3);
+    await expect(messages).toHaveCount(2);
     await expect(rows).toHaveCount(1);
     await input.press("ArrowUp");
     if (kind === "claude") {
@@ -959,10 +974,12 @@ test("a busy Enter remains in the timeline across reload, consumption and a dela
     await hub.go();
     const input = page.locator(".composer textarea");
     const message = page.locator(".timeline-scroll .message-user .message-text").filter({ hasText: prompt });
-    const queued = page.locator(".timeline-scroll .queued-message");
+    const queued = page.locator(".queued-message");
     await input.fill(prompt);
     await input.press("Enter");
-    await expect(message).toBeInViewport();
+    // A busy send waits above the composer, not in the conversation.
+    await expect(queued.locator(".queued-message-prompt")).toBeInViewport();
+    await expect(message).toHaveCount(0);
     await expect(queued.getByRole("button").first()).toBeEnabled();
     const job = state.jobs[0];
     await page.reload();
@@ -1285,7 +1302,7 @@ test("identical Codex transcript text keeps a later owned native input available
   try {
     await hub.go();
     const input = page.locator(".composer textarea");
-    await expect(page.locator(".message-user").filter({ hasText: prompt })).toHaveCount(2);
+    await expect(page.locator(".message-user").filter({ hasText: prompt })).toHaveCount(1);
     await expect(page.locator(".queued-message").filter({ hasText: prompt })).toHaveCount(1);
     await expect(page.locator(".composer-hint")).toContainText("Ctrl+Enter 发送排队消息");
     await input.press("Control+Enter");
@@ -1448,7 +1465,7 @@ for (const busy of [false, true]) test(`follow-up stays continuous through ${bus
       requestAnimationFrame(frame);
     }, { prompt, previous });
     await input.press("Enter");
-    await expect(row).toHaveCount(1);
+    await expect(busy ? queued : row).toHaveCount(1);
     if (busy) await expect(queued).toBeInViewport();
     await expect(input).toHaveValue("");
     await page.waitForFunction(() => window.sendFrames.length >= 4);

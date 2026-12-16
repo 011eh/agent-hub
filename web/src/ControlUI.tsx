@@ -489,18 +489,18 @@ export function QueuedMessages() {
   const control = useContext(ControlContext);
   const { jobs, machines, controlAllowed, controlError } = useCatalog();
   if (!control?.delivery.queued.length || controlError) return null;
-  const { session, allowed, local, online, board } = control;
+  const { session, allowed, local, online } = control;
   const machine = machines.find(machine => machine.name === session.machine);
   const retryAccess = controlAllowed && (local || machine?.online && machine.controlAllowed !== false) &&
     jobs.some(job => job.sessionId === session.sessionId && job.state === "running" && job.retry);
   const writable = online && (retryAccess || allowed && !session.stale);
   return <ul className="queued-messages" aria-label={t.queuedMessages}>
     {control.delivery.queued.map(({ key, job, optimistic }) =>
-      <QueuedMessage key={key} job={job} writable={!optimistic && writable} board={board} />)}
+      <QueuedMessage key={key} job={job} writable={!optimistic && writable} />)}
   </ul>;
 }
 
-function QueuedMessage({ job, writable, board }: { job: Job; writable: boolean; board: boolean }) {
+function QueuedMessage({ job, writable }: { job: Job; writable: boolean }) {
   const [prompt, setPrompt] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -528,7 +528,7 @@ function QueuedMessage({ job, writable, board }: { job: Job; writable: boolean; 
     } catch (failure) { setError(errorMessage(failure)); }
     finally { inFlight.current = false; setSaving(false); }
   };
-  return <li className={board ? "queued-message" : "queued-message message message-user"}>
+  return <li className="queued-message">
     <span className="queued-message-status">{awaitingNativeInputConfirmation(job) ? t.nativeInputUnconfirmed : nativeQueuedInput(job) ? t.nativeQueuedInput : forwarded ? t.forwardedInput : t.queued}</span>
     {editing ? <textarea autoFocus rows={2} aria-label={t.queuedPrompt} value={prompt} readOnly={saving || !writable}
       onChange={event => setPrompt(event.currentTarget.value)} onKeyDown={event => {
@@ -539,7 +539,7 @@ function QueuedMessage({ job, writable, board }: { job: Job; writable: boolean; 
         } else if (sendsPrompt(event)) {
           event.preventDefault(); void change(false);
         }
-      }} /> : <span className={board ? "queued-message-prompt" : "queued-message-prompt message-text"} title={job.prompt}>{job.prompt}</span>}
+      }} /> : <span className="queued-message-prompt" title={job.prompt}>{job.prompt}</span>}
     {writable && canRemove || editing ? <div className="queued-message-actions">
       {editing ? <>
         <button type="button" className="text-button" disabled={!writable || saving || !canSave} onClick={() => void change(false)}>{t.saveQueued}</button>
@@ -708,7 +708,7 @@ export function SessionControlFooter() {
       {canInterrupt ? <button type="button" className="text-button" disabled={interruptDisabled} onClick={() => void interrupt()}>{t.interrupt}</button> : null}</div> : null}
     {local || session.terminal?.state === "open" ? <TerminalHint session={session} /> : null}
     {currentFork ? <StartingConversation prompt={currentFork.prompt} job={forkJob} tokens={currentFork.tokens} /> : null}
-    {control.board || session.staleReason === "cached" ? <QueuedMessages /> : null}
+    <QueuedMessages />
     {retryJob?.retry ? <JobRetryNotice key={retryJob.retry.nextRetryAt} id={retryJob.id} retry={retryJob.retry} writable={retryAccess && !terminalRunning} /> : null}
     {forkJob?.retry && !retryJob ? <JobRetryNotice key={forkJob.retry.nextRetryAt} id={forkJob.id} retry={forkJob.retry} writable={online && controlAllowed} showStop /> : null}
     <CodexResultsNotice key={session.sessionId} session={session}
