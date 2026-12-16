@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentHub 动画预览</title>
+<style>
+  :root {
+    --bg:#eff1f5; --surface:#fff; --surface-2:#e6e9ef; --border:#ccd0da; --text:#4c4f69; --muted:#6c6f85;
+    --accent:#1e66f5; --accent-soft:#dce6fd; --running:#40a02b; --waiting:#df8e1d; --error:#d20f39; --idle:#9ca0b0; --unknown:#9ca0b0; --radius:8px; --radius-lg:12px;
+    --space-2:8px; --space-3:12px; --space-4:16px; --space-5:20px;
+    --shadow-lg:0 8px 24px rgb(0 0 0 / .15); --motion-short:160ms; --ease:cubic-bezier(0.2,0,0,1);
+  }
+  body { margin:0; padding:24px; font:14px system-ui,sans-serif; color:var(--text); background:var(--bg); }
+  h1 { font-size:18px; }
+  h2 { font-size:13px; color:var(--muted); margin:24px 0 8px; }
+  button { display:inline-flex; align-items:center; gap:7px; font:inherit; padding:6px 12px; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); color:var(--text); cursor:pointer; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; position:relative; }
+  .tabs { display:flex; gap:6px; }
+  .session-tab-item { padding:6px 12px; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); }
+  .composer-menu { position:absolute; z-index:1; top:44px; left:0; padding:8px; width:200px; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); box-shadow:var(--shadow-lg); }
+  .terminal-confirm { width:360px; padding:var(--space-5); border:1px solid var(--border); border-radius:var(--radius-lg); background:var(--surface); box-shadow:var(--shadow-lg); color:var(--text); }
+  .terminal-confirm::backdrop { background:rgb(0 0 0 / .35); }
+  .system-section { padding:12px 16px; margin-bottom:8px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); }
+  .quota-track { height:8px; background:var(--surface-2); border-radius:8px; overflow:hidden; margin-top:8px; }
+  .quota-track > span { display:block; height:100%; background:var(--accent); border-radius:inherit; transform-origin:left; transform:scaleX(.68); }
+  .status-dot { display:inline-block; width:8px; height:8px; border:1.5px solid; border-radius:50%; }
+  .status-error { border-radius:2px; }
+  .context-ring { transform:rotate(-90deg); }
+  .context-ring circle { fill:none; stroke-width:2; }
+  .context-ring-track { stroke:var(--border); }
+  .context-ring-value { stroke:var(--accent); stroke-linecap:round; }
+  .value-demo { width:min(400px, 100%); }
+  .inline-error { padding:8px 12px; color:#d20f39; background:#fbe3e8; border-radius:var(--radius); }
+  .motion-demo-message { width:max-content; max-width:min(520px, 100%); margin-top:8px; padding:12px 16px; border:1px solid var(--border); border-radius:var(--radius-lg); background:var(--surface); }
+  .copy-demo { min-width:110px; }
+  .icon { width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+  .tool-group { max-width:520px; padding:8px 12px; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); }
+  .tool-group > summary { cursor:pointer; font-weight:600; }
+  .tool-list { margin-top:8px; padding:8px 12px; border-left:2px solid var(--accent-soft); color:var(--muted); }
+  .reduced-note { max-width:600px; color:var(--muted); line-height:1.5; }
+  .motion-preview-sidebar { width:min(360px, 100%); margin-top:12px; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); }
+  .motion-preview-sidebar .session-groups { max-height:240px; overflow:auto; padding:8px; }
+  .motion-preview-sidebar .directory-group { position:relative; }
+  .motion-preview-sidebar .directory-heading { width:100%; justify-content:flex-start; border:0; }
+  .motion-preview-sidebar .chevron { display:inline-block; }
+  .motion-preview-sidebar .directory-heading[aria-expanded="true"] .chevron { transform:rotate(90deg); }
+  .motion-preview-sidebar .session-row { display:flex; width:100%; border:0; text-align:left; background:var(--surface-2); margin:2px 0; }
+  .motion-preview-sidebar .directory-exit { position:absolute; left:0; right:0; pointer-events:none; overflow:clip; }
+  @media (prefers-reduced-motion: no-preference) {
+    .motion-preview-sidebar .chevron { transition:transform 160ms cubic-bezier(0.2,0,0,1); }
+  }
+</style>
+<link rel="stylesheet" href="./src/motion.css">
+</head>
+<body>
+<h1>动画预览</h1>
+
+<h2>1. 弹出菜单 (.composer-menu)</h2>
+<div class="row"><button id="menuBtn">打开菜单</button></div>
+
+<h2>2. 对话框 (.terminal-confirm)</h2>
+<button id="dlgBtn">打开对话框</button>
+<dialog class="terminal-confirm" id="dlg"><h3 style="margin-top:0">确认重启？</h3><p>弹窗使用强调减速曲线淡入。</p>
+  <button onclick="dlg.close()">关闭</button></dialog>
+
+<h2>3. 会话标签打开和关闭 (.session-tab-item)</h2>
+<div class="row"><button id="tabBtn">新增标签</button><div class="tabs" id="tabs"><div class="session-tab-item">会话 1 <button type="button" aria-label="关闭会话 1">×</button></div></div></div>
+
+<h2>4. 新消息 (.motion-enter)</h2>
+<button id="messageBtn">添加新消息</button>
+<div id="messages"></div>
+
+<h2>5. 复制成功图标 (.copy-success)</h2>
+<button id="copyBtn" class="copy-demo" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8h11v13H8z"></path><path d="M16 8V3H5v13h3"></path></svg>复制</button>
+<span id="copyStatus" role="status" aria-live="polite"></span>
+
+<h2>6. 工具组展开和收起 (.tool-group)</h2>
+<details class="tool-group">
+  <summary>工具组 · 3 个步骤</summary>
+  <div class="tool-list">读取文件 · 搜索内容 · 更新文件</div>
+</details>
+
+<h2>7. 设置分区依次上浮 + 内联错误</h2>
+<div class="row"><button id="secBtn">重播</button></div>
+<div id="secs">
+  <div class="system-section">常规设置</div>
+  <div class="system-section">通知<div class="quota-track"><span></span></div></div>
+  <div class="system-section">安全</div>
+  <div class="system-section">高级</div>
+  <div class="inline-error">加载失败，请重试</div>
+</div>
+
+<h2>减少动态效果</h2>
+<p class="reduced-note">启用系统的“减少动态效果”设置后，入口改为 100 毫秒淡入。工具组内容会直接展开或收起。</p>
+
+<h2>8. 侧栏会话重排和目录折叠</h2>
+<div class="row"><button id="reorderSidebar" type="button">重排会话</button><button id="moveSidebar" type="button">跨目录移动</button><button id="toggleSidebar" type="button">展开 / 收起目录</button></div>
+<div class="session-sidebar motion-preview-sidebar">
+  <div class="session-groups" id="sidebarDemo">
+    <div class="directory-group">
+      <button class="directory-heading" aria-expanded="true"><span class="chevron">›</span>agent-hub</button>
+      <div class="directory-body">
+        <div class="session-entry" data-motion-id="review"><button class="session-row">检查状态变更</button></div>
+        <div class="session-entry" data-motion-id="tests"><button class="session-row">运行测试</button></div>
+        <div class="session-entry" data-motion-id="motion"><button class="session-row">更新动画</button></div>
+      </div>
+    </div>
+    <div class="directory-group">
+      <button class="directory-heading" aria-expanded="true"><span class="chevron">›</span>web</button>
+      <div class="directory-body"><div class="session-entry" data-motion-id="web"><button class="session-row">构建界面</button></div></div>
+    </div>
+  </div>
+</div>
+<p class="reduced-note">重排使用 200 毫秒 FLIP，可连续点击中断。折叠时高度立即切换，可见行以 160 毫秒淡出并上移 4 像素，展开时反向淡入。减少动态效果时会话重排和折叠直接切换。</p>
+
+<h2>9. 状态颜色和一次轻晃</h2>
+<div class="row" id="statusControls">
+  <span class="status-dot status-running" id="statusDemo" role="img" aria-label="running"></span>
+  <button type="button" data-status="running">执行中</button><button type="button" data-status="error">出错</button>
+  <button type="button" data-status="waiting_approval">等待审批</button><button type="button" data-status="idle">空闲</button>
+</div>
+
+<h2>10. 上下文和额度数值更新</h2>
+<div class="value-demo">
+  <div class="row"><svg class="context-ring" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><circle class="context-ring-track" cx="12" cy="12" r="10"/><circle class="context-ring-value" id="ringDemo" cx="12" cy="12" r="10" stroke-dasharray="62.83185" stroke-dashoffset="20.106192"/></svg><span id="valueLabel">68%</span><button type="button" id="valueBtn">更新数值</button></div>
+  <div class="quota-track"><span id="quotaDemo"></span></div>
+</div>
+<p class="reduced-note">数值更新使用 180 毫秒过渡，首次显示保持实际数值。减少动态效果时，轻晃、数值过渡和标签缩小均直接完成，状态颜色保留淡变。</p>
+
+<h2>按钮按压反馈</h2>
+<button>按住我</button>
+
+<script type="module">
+  import { observeStatusMotion } from "./src/statusMotion.ts";
+  observeStatusMotion(document.body);
+  const $ = (id) => document.getElementById(id);
+  let menu = null;
+  $("menuBtn").onclick = () => {
+    if (menu) { menu.remove(); menu = null; return; }
+    menu = document.createElement("div"); menu.className = "composer-menu"; menu.textContent = "模型 / 权限 / 努力程度";
+    $("menuBtn").parentNode.appendChild(menu);
+  };
+  $("dlgBtn").onclick = () => $("dlg").showModal();
+  let tabCount = 1;
+  $("tabBtn").onclick = () => {
+    const tab = document.createElement("div");
+    tab.className = "session-tab-item";
+    tab.textContent = "会话 " + (++tabCount);
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "×";
+    close.setAttribute("aria-label", "关闭会话 " + tabCount);
+    tab.appendChild(close);
+    $("tabs").appendChild(tab);
+  };
+  $("tabs").onclick = event => {
+    const close = event.target.closest("button");
+    if (!close) return;
+    const tab = close.closest(".session-tab-item");
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) { tab.remove(); return; }
+    tab.inert = true;
+    tab.classList.add("is-closing");
+    tab.addEventListener("animationend", () => tab.remove(), { once:true });
+    setTimeout(() => tab.remove(), 200);
+  };
+  $("statusControls").onclick = event => {
+    const status = event.target.closest("[data-status]")?.dataset.status;
+    if (!status) return;
+    $("statusDemo").className = "status-dot status-" + status;
+    $("statusDemo").setAttribute("aria-label", status);
+  };
+  let value = 68;
+  $("valueBtn").onclick = () => {
+    value = value === 68 ? 92 : 68;
+    $("ringDemo").setAttribute("stroke-dashoffset", 62.83185 * (1 - value / 100));
+    $("quotaDemo").style.transform = `scaleX(${value / 100})`;
+    $("valueLabel").textContent = value + "%";
+  };
+  $("messageBtn").onclick = () => {
+    const message = document.createElement("div");
+    message.className = "motion-demo-message motion-enter";
+    message.textContent = "刚刚收到的新消息";
+    $("messages").appendChild(message);
+  };
+  let copyTimer;
+  $("copyBtn").onclick = () => {
+    const button = $("copyBtn");
+    button.classList.remove("copy-success");
+    void button.offsetWidth;
+    button.classList.add("copy-success");
+    button.innerHTML = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"></path></svg>已复制';
+    $("copyStatus").textContent = "已复制";
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      button.classList.remove("copy-success");
+      button.innerHTML = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8h11v13H8z"></path><path d="M16 8V3H5v13h3"></path></svg>复制';
+      $("copyStatus").textContent = "";
+    }, 1500);
+  };
+  $("secBtn").onclick = () => {
+    const sections = $("secs");
+    const replayed = sections.cloneNode(true);
+    sections.replaceWith(replayed);
+    replayed.id = "secs";
+  };
+
+  const sidebar = $("sidebarDemo");
+  const sidebarMotion = matchMedia("(prefers-reduced-motion: no-preference)");
+  const sidebarAnimations = new Map();
+  const sidebarRows = () => [...sidebar.querySelectorAll(".directory-body:not([hidden]):not(.directory-exit) > .session-entry")];
+  const cancelSidebarMotion = () => {
+    for (const animation of sidebarAnimations.values()) animation.cancel();
+    sidebarAnimations.clear();
+    sidebar.querySelectorAll(".directory-exit").forEach(element => element.remove());
+  };
+  function reorderSidebar(change) {
+    const before = new Map(sidebarRows().map(row => [row.dataset.motionId, row.getBoundingClientRect()]));
+    cancelSidebarMotion();
+    change();
+    const viewport = sidebar.getBoundingClientRect();
+    const moved = sidebarRows().flatMap(row => {
+      const old = before.get(row.dataset.motionId);
+      const next = row.getBoundingClientRect();
+      if (!old || old.top === next.top && old.left === next.left) return [];
+      if (old.bottom <= viewport.top || old.top >= viewport.bottom || next.bottom <= viewport.top || next.top >= viewport.bottom) return [];
+      return [{ row, x:old.left - next.left, y:old.top - next.top }];
+    });
+    if (!sidebarMotion.matches || moved.length > 40) return;
+    for (const { row, x, y } of moved) {
+      const animation = row.animate([{ transform:`translate(${x}px, ${y}px)` }, { transform:"translate(0, 0)" }], { duration:200, easing:"cubic-bezier(0.2,0,0,1)" });
+      sidebarAnimations.set(row.dataset.motionId, animation);
+    }
+  }
+  function toggleSidebar(heading) {
+    cancelSidebarMotion();
+    const body = heading.nextElementSibling;
+    const opening = body.hidden;
+    if (!opening && sidebarMotion.matches) {
+      const exit = body.cloneNode(true);
+      exit.classList.add("directory-exit");
+      exit.style.top = body.offsetTop + "px";
+      exit.inert = true;
+      exit.setAttribute("aria-hidden", "true");
+      body.parentNode.appendChild(exit);
+      const rows = [...exit.querySelectorAll(".session-entry")];
+      let remaining = rows.length;
+      for (const row of rows) {
+        const animation = row.animate([{ opacity:1, transform:"translateY(0)" }, { opacity:0, transform:"translateY(-4px)" }], { duration:160, easing:"cubic-bezier(0.2,0,0,1)" });
+        sidebarAnimations.set(row.dataset.motionId, animation);
+        animation.onfinish = () => {
+          sidebarAnimations.delete(row.dataset.motionId);
+          if (--remaining === 0) exit.remove();
+        };
+      }
+      if (!rows.length) exit.remove();
+    }
+    body.hidden = !opening;
+    heading.setAttribute("aria-expanded", String(opening));
+    if (opening && sidebarMotion.matches) for (const row of body.querySelectorAll(".session-entry")) {
+      sidebarAnimations.set(row.dataset.motionId, row.animate([{ opacity:0, transform:"translateY(-4px)" }, { opacity:1, transform:"translateY(0)" }], { duration:160, easing:"cubic-bezier(0.2,0,0,1)" }));
+    }
+  }
+  $("reorderSidebar").onclick = () => reorderSidebar(() => {
+    for (const body of sidebar.querySelectorAll(".directory-body:not(.directory-exit)")) if (body.lastElementChild) body.prepend(body.lastElementChild);
+  });
+  $("moveSidebar").onclick = () => reorderSidebar(() => {
+    const row = sidebar.querySelector('[data-motion-id="motion"]');
+    const bodies = sidebar.querySelectorAll(".directory-body:not(.directory-exit)");
+    (row.parentNode === bodies[0] ? bodies[1] : bodies[0]).appendChild(row);
+  });
+  $("toggleSidebar").onclick = () => toggleSidebar(sidebar.querySelector(".directory-heading"));
+  sidebar.querySelectorAll(".directory-heading").forEach(heading => heading.onclick = () => toggleSidebar(heading));
+  sidebar.addEventListener("scroll", cancelSidebarMotion);
+  sidebarMotion.addEventListener("change", cancelSidebarMotion);
+</script>
+</body>
+</html>
