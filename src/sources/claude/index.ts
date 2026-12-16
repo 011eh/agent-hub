@@ -904,7 +904,10 @@ export class ClaudeSource implements AgentSource {
     if (!tail.headBytes && prefix.length) { tail.head = head; tail.headBytes = prefix.length; }
     if (hook && path !== this.options.spoolPath && !tail.retiredAt) tail.retiredAt = Number(/\.rotated-(\d+)-/.exec(path)?.[1]) || Date.now();
     this.tails.set(path, tail);
-    if (!hook && this.discovering && !this.summarized.has(path)) {
+    // A transcript identical to its persisted checkpoint already has its session state restored from the cache; re-parsing it only delays "ready".
+    const known = !hook && tail.size === info.size && tail.mtime === info.mtimeMs && !!tail.nativeId &&
+      (this.sessions.has(tail.nativeId) || path.includes(`${sep}subagents${sep}`) || basename(path).startsWith("agent-"));
+    if (!hook && this.discovering && !this.summarized.has(path) && !known) {
       this.summarized.add(path);
       this.initialEnds.set(path, info.size);
       const summary = await readMetadata(path, info.size, info.mtimeMs);
