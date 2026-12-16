@@ -26,6 +26,15 @@ test("busy Enter survives reload and a late identical echo, then hands off to th
   assert.equal(result.rowKeys.get("m:replacement:0"), "send:request");
 });
 
+test("automatic report jobs do not reappear as queued sends or timeline echoes", () => {
+  const report = { id: "report", reportForJobId: "child", kind: "claude", sessionId: "local:claude:thread",
+    state: "cancelled", prompt: "A delegated hub job finished", createdAt: "2026-12-02T00:00:00Z" };
+  assert.deepEqual(restoreSessionSends([], [report], new Set()), []);
+  const delivery = pendingUserMessages([], [report], []);
+  assert.deepEqual(delivery.queued, []);
+  assert.deepEqual(delivery.echoes, []);
+});
+
 test("the editable queue keeps insertion order and excludes messages delivered in a merged turn", () => {
   const sessionId = "local:codex:thread";
   const base = { sessionId, state: "queued", createdAt: "2026-12-02T00:00:00Z" };

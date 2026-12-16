@@ -70,7 +70,7 @@ export function restoreSessionSends(sends: PendingSend[], jobs: Job[], pendingId
   const requests = new Set(sends.map(send => send.id));
   const restored: PendingSend[] = [];
   for (const job of jobs) {
-    if (job.action || job.cwd || known.has(job.id) || job.clientRequestId && requests.has(job.clientRequestId)) continue;
+    if (job.reportForJobId || job.action || job.cwd || known.has(job.id) || job.clientRequestId && requests.has(job.clientRequestId)) continue;
     if (!activeJob(job) && !(job.state === "completed" && pendingIds.has(job.id))) continue;
     if (job.state !== "queued" && !job.forwardedInput && !job.nativeAdmission && !job.mergedInto && !job.clientRequestId && !pendingIds.has(job.id)) continue;
     restored.push({ id: job.clientRequestId ?? job.id, jobId: job.id, job, restored: true, baseSeq: 0, queued: true,
@@ -181,7 +181,7 @@ export function pendingUserMessages(sends: PendingSend[], jobs: Job[], blocks: B
   const queued: { key: string; job: Job; optimistic: boolean }[] = [];
   const delivery = { echoes, rowKeys, rowImages, rowFiles, delivered, queued };
   if (!sends.length && !jobs.some(activeJob)) return delivery;
-  const inputs = new Map<string, Input>(jobs.map(job => [job.id, { job }]));
+  const inputs = new Map<string, Input>(jobs.filter(job => !job.reportForJobId).map(job => [job.id, { job }]));
   for (const send of sends) {
     const job = matchSendJob(send, jobs) ?? send.job;
     inputs.set(job.id, { job, send });

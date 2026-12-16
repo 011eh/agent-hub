@@ -24,12 +24,18 @@ test("preview orders the tail, skips injected context and formats the last reply
   assert.deepEqual(derivePreview(Object.freeze(events)), {
     lastPrompt: "Check the tests", finalReply: "Done Passed all const n = 4",
     fullPrompt: " Check\n the   tests ", fullPromptAt: ts(4), fullReply: events.find(event => event.seq === 13).text,
+    replyMarkdown: events.find(event => event.seq === 13).text,
     currentAction: "exec_command  npm test", turnDurationMs: 11000,
     recent: [
       { at: ts(7), text: "Read  src/main.ts" }, { at: ts(11), text: "Grep  describe" },
       { at: ts(12), text: "exec_command  npm test" },
     ],
   });
+});
+
+test("delegated report messages do not become the card's user prompt", () => {
+  const report = "A delegated hub job finished. Job id: child-1. State: completed. finalText: done\nCall get_job with id child-1 for the full result. This agy job has no child session context.";
+  assert.equal(derivePreview([message(1, "user", report, { injected: { kind: "delegated_report", label: "任务回报" } })]).lastPrompt, undefined);
 });
 
 test("the eight most recent calls stay chronological, including calls without a target", () => {

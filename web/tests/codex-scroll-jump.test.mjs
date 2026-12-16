@@ -45,6 +45,7 @@ async function fixture(t, detail = "standard", messages = {}, holdGap = false) {
     ...processEvents(201, 64, "tail"),
     ...Array.from({ length: 50 }, (_, index) => event(1000 + index, { type: "message", role: index % 2 ? "assistant" : "user", text: messages[index] ?? `Later message ${index}\n\nHistory continues here.` })),
   ];
+  const otherTail = tail.map(event => ({ ...event, sessionId: other }));
   let releaseOlder;
   let olderStarted;
   const requestedOlder = new Promise(resolve => { olderStarted = resolve; });
@@ -55,7 +56,9 @@ async function fixture(t, detail = "standard", messages = {}, holdGap = false) {
   await page.route("**/api/sessions/*/events?**", async route => {
     const url = new URL(route.request().url());
     const query = url.searchParams;
-    if (decodeURIComponent(url.pathname).includes(other)) return route.fulfill({ json: { items: [], nextCursor: 0, hasMore: false } });
+    if (decodeURIComponent(url.pathname).includes(other)) return route.fulfill({ json: query.has("tail")
+      ? { items: otherTail, nextCursor: 1049, hasMore: true }
+      : { items: [], nextCursor: 1049, hasMore: false } });
     if (query.has("tail")) return route.fulfill({ json: { items: tail, nextCursor: 1049, hasMore: true } });
     if (query.has("before")) {
       olderCalls++;
@@ -91,6 +94,22 @@ test("cached history remains visible while the event gap request is pending", { 
   await expect(f.timeline).toHaveCSS("visibility", "visible");
   await expect(f.timeline).toHaveAttribute("aria-busy", "false");
   f.releaseGap();
+});
+
+test("switching between two long sessions stays responsive while both gap requests are pending", { timeout: 30000 }, async t => {
+  const f = await fixture(t, "standard", {}, true);
+  const own = f.page.getByText("Later message 49", { exact: false }).first();
+  await expect(own).toBeVisible();
+  await f.timeline.evaluate(element => { element.scrollTop = 500; });
+  await f.settle();
+  const top = await f.timeline.evaluate(element => element.scrollTop);
+  await f.switchTo(f.other);
+  await expect(f.page.getByText("Later message 49", { exact: false }).first()).toBeVisible();
+  await f.timeline.evaluate(element => { element.scrollTop = 700; });
+  await f.settle();
+  await f.switchTo(f.id);
+  await expect(f.timeline).toHaveCSS("visibility", "visible");
+  await expect.poll(() => f.timeline.evaluate(element => element.scrollTop)).toBe(top);
 });
 
 test("scrolling up past a wrapping prompt and Markdown keeps the visible message steady on every frame", { timeout: 30000 }, async t => {
