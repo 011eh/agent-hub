@@ -98,6 +98,7 @@ export function TaskRow({ block, task: sourceTask, views, onLayoutChange, defaul
     // preserve a later manual close when its group is remounted.
     if (focus?.callId !== block.key.slice(2) || views.get(block.key)?.open === false) return;
     onLayoutChange(article.current!);
+    article.current!.scrollIntoView({ block: "nearest" });
     setOpen(true);
     views.set(block.key, { ...views.get(block.key), open: true });
   }, [focus, block.key, views, onLayoutChange]);

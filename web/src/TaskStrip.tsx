@@ -21,6 +21,8 @@ export function TaskStrip() {
   const [more, setMore] = useState(false);
   const strip = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
+  const revealFrame = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(revealFrame.current), [sessionId]);
   useEffect(() => {
     const media = matchMedia("(prefers-reduced-motion: reduce)");
     const change = () => setReduced(media.matches);
@@ -45,6 +47,7 @@ export function TaskStrip() {
   const chosenTask = tasks.find(task => task.id === selected);
   const chosen = chosenTask && displayTask(chosenTask, context.session);
   function toggle() {
+    cancelAnimationFrame(revealFrame.current);
     if (sessionId) {
       if (expanded) expandedSessions.delete(sessionId);
       else expandedSessions.add(sessionId);
@@ -54,9 +57,19 @@ export function TaskStrip() {
     setMore(false);
   }
   function open(task: SessionTask, button: HTMLButtonElement) {
+    cancelAnimationFrame(revealFrame.current);
     if (!more) trigger.current = button;
     setMore(false);
-    setSelected(context.reveal(task) ? undefined : task.id);
+    const revealed = context.reveal(task);
+    setSelected(revealed ? undefined : task.id);
+    if (!revealed) return;
+    // The timeline may not render this task (trimmed history, unmounted list). Fall back to the popover
+    // instead of leaving the click without any visible result.
+    revealFrame.current = requestAnimationFrame(() => {
+      revealFrame.current = requestAnimationFrame(() => {
+        if (!document.querySelector(`[data-task-id="${CSS.escape(task.id)}"]`)) setSelected(task.id);
+      });
+    });
   }
   if (!visible.length && !chosen) return null;
   return <div ref={strip} className="task-strip" role="status" aria-live="off" onKeyDown={event => {
