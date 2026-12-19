@@ -668,7 +668,7 @@ test("invalid peer additions return field errors and leave the file untouched", 
     [{ _action: "add", name: "local", url: "http://127.0.0.1:9/", token: "x" }, ["peers.local.name"]],
     [{ _action: "add", name: "bad:name", url: "ftp://host/", token: "" }, ["peers.bad:name.name", "peers.bad:name.url", "peers.bad:name.token"]],
     [{ _action: "add", name: "creds", url: `http://user:${NEW_TOKEN}@127.0.0.1:9/`, token: "x" }, ["peers.creds.url"]],
-    [{ _action: "add", name: "", url: "http://127.0.0.1:9/", token: "x" }, ["peers..name"]],
+    [{ _action: "add", name: "", url: "nope", token: "x" }, ["peers..url"]],
     [{ name: "peer-a", url: "not a url" }, ["peers.peer-a.url"]],
     [{ name: "peer-a", rename: "other" }, ["peers.peer-a"]],
   ];
@@ -681,6 +681,13 @@ test("invalid peer additions return field errors and leave the file untouched", 
     for (const field of fields) assert.ok(body.fields[field], `${field} in ${JSON.stringify(body.fields)}`);
   }
   assert.equal(await readFile(path, "utf8"), originalText);
+});
+
+test("a peer added without a name is named after its URL host, suffixed when taken", async t => {
+  const { put, path } = await hub(t);
+  for (const port of [9, 10]) assert.equal((await put({ peers: [{ _action: "add", name: "", url: `http://127.0.0.1:${port}/`, token: "x" }] })).status, 200);
+  const saved = JSON.parse(await readFile(path, "utf8"));
+  assert.deepEqual(saved.peers.slice(1).map((peer: { name: string }) => peer.name), ["127.0.0.1", "127.0.0.1-2"]);
 });
 
 test("peer polling starts, follows token changes and stops live", async t => {

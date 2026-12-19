@@ -141,6 +141,8 @@ export function formatExportEvent(event: HubEvent, compact = false): string {
         + (event.options?.length ? `Choices: ${event.options.join(", ")}\n\n` : "");
     case "approval_resolved":
       return heading(`Approval resolved · ${event.requestId}`) + answers(event);
+    case "async_question_resolved":
+      return heading(`Question cancelled · ${event.requestId}`);
     case "status_changed":
       return heading(event.marker ? `Turn ${event.marker}` : "Status") + `${event.status}\n\n` + (event.error ? fenced(withoutInlineMedia(event.error)) : "");
     case "other":

@@ -125,6 +125,70 @@ function emitProtocol(child: ChildProcessWithoutNullStreams, messages: Record<st
   child.stdout.emit("data", messages.map(message => JSON.stringify(message)).join("\n") + "\n");
 }
 
+test("Claude DeepSeek profile merges settings once, persists in metadata and resumes without account limits", async t => {
+  const f = await setup(t);
+  const settingsFile = join(f.root, "deepseek-settings.json");
+  await writeFile(settingsFile, JSON.stringify({
+    env: { ANTHROPIC_BASE_URL: "https://deepseek.invalid", ANTHROPIC_AUTH_TOKEN: "fake-test-key", AGENTHUB_CLAUDE_SPOOL: "profile-spool", CLAUDE_CODE_EFFORT_LEVEL: "high" },
+    permissions: { allow: ["Read"] },
+  }));
+  const source = new ClaudeSource("test", { homeDir: f.root, projectsRoot: join(f.root, "projects"), dataDir: join(f.root, "data"),
+    spoolPath: join(f.root, "hooks.jsonl"), deepseekSettingsFile: settingsFile, launch: f.launch, pollIntervalMs: 60_000 });
+  await source.start(() => {});
+  t.after(() => source.stop());
+
+  const first = await source.control.start({ cwd: f.root, prompt: "profile turn", profile: "deepseek" });
+  assert.equal((await first.done).finalText, "profile turn");
+  const meta = (await source.listSessions()).find(session => session.nativeId === first.nativeId)!;
+  assert.equal(meta.controlSettings?.profile, "deepseek");
+
+  const args = f.launches[0]!;
+  assert.equal(args.filter(value => value === "--settings").length, 1);
+  const settings = JSON.parse(args[args.indexOf("--settings") + 1]!);
+  assert.deepEqual(settings.permissions, { allow: ["Read"] });
+  assert.equal(settings.env.ANTHROPIC_BASE_URL, "https://deepseek.invalid");
+  assert.equal(settings.env.ANTHROPIC_AUTH_TOKEN, "fake-test-key");
+  assert.equal(settings.env.AGENTHUB_CLAUDE_SPOOL, process.platform === "win32" ? "NUL" : "/dev/null");
+  assert.equal(settings.env.WHEELHOUSE_CLAUDE_SPOOL, settings.env.AGENTHUB_CLAUDE_SPOOL);
+  assert.equal(settings.env.AGENT_HUB_CLAUDE_SPOOL, settings.env.AGENTHUB_CLAUDE_SPOOL);
+  assert.equal(settings.env.CLAUDE_CODE_EFFORT_LEVEL, "high");
+  assert.equal((await f.messages()).some(message => message.type === "control_request" && message.request.subtype === "get_usage"), false);
+
+  const changed = await source.control.send(first.nativeId, "explicit effort", { effort: "low" });
+  assert.equal((await changed.done).finalText, "explicit effort");
+  assert.equal(f.launches.length, 2);
+  const changedArgs = f.launches[1]!;
+  const changedSettings = JSON.parse(changedArgs[changedArgs.indexOf("--settings") + 1]!);
+  assert.equal(changedArgs[changedArgs.indexOf("--effort") + 1], "low");
+  assert.equal(changedSettings.env.CLAUDE_CODE_EFFORT_LEVEL, "low");
+
+  await source.control.close(first.nativeId);
+  await waitFor(() => f.children[1]!.exitCode !== null || f.children[1]!.signalCode !== null);
+  await source.stop();
+  const resumedControl = new ClaudeControl({ launch: f.launch, deepseekSettingsFile: settingsFile, lookup: () => meta });
+  t.after(() => resumedControl.stop());
+  const resumed = await resumedControl.send(first.nativeId, "resumed profile turn");
+  assert.equal((await resumed.done).finalText, "resumed profile turn");
+  const resumedArgs = f.launches[2]!;
+  assert.equal(resumedArgs[resumedArgs.indexOf("--resume") + 1], first.nativeId);
+  assert.equal(resumedArgs.filter(value => value === "--settings").length, 1);
+  assert.equal(JSON.parse(resumedArgs[resumedArgs.indexOf("--settings") + 1]!).env.ANTHROPIC_AUTH_TOKEN, "fake-test-key");
+});
+
+test("Claude DeepSeek profile with missing settings fails unavailable before launch", async t => {
+  const f = await setup(t);
+  const missingFile = join(f.root, "missing-settings.json");
+  const control = new ClaudeControl({ launch: f.launch, deepseekSettingsFile: missingFile });
+  t.after(() => control.stop());
+  const unavailable = {
+    code: "unavailable", message: "DeepSeek profile is not configured; run sync-agent-config.ps1 in agent-config",
+  };
+  await assert.rejects(control.start({ cwd: f.root, prompt: "must not fall back", profile: "deepseek" }), unavailable);
+  await writeFile(missingFile, "{invalid settings contents}");
+  await assert.rejects(control.start({ cwd: f.root, prompt: "must not fall back", profile: "deepseek" }), unavailable);
+  assert.equal(f.launches.length, 0);
+});
+
 test("Claude exposes the native prompt-hook reason and preserves the blocked command input", async t => {
   const f = await setup(t);
   const turn = await f.control.start({ cwd: f.root, prompt: "delegate status" });

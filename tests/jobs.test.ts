@@ -1602,6 +1602,29 @@ test("sandbox modes reject other job kinds and invalid values", t => {
   assert.equal(runner.list().length, 0);
 });
 
+test("Claude profile is rejected for Codex jobs", t => {
+  const { runner } = fixture(t);
+  assert.throws(() => runner.dispatch({ ...request("invalid profile"), profile: "deepseek" }), { code: "invalid" });
+});
+
+test("DeepSeek effort accepts supported levels for new and existing Claude jobs", t => {
+  const { runner, source, store } = fixture(t, 1, 3, [0], "claude");
+  for (const effort of ["minimal", "ultra", "", 1, {}, []]) {
+    assert.throws(() => runner.dispatch({ ...request("invalid DeepSeek effort"), kind: "claude", profile: "deepseek", effort }, false), { code: "invalid" });
+  }
+  const accepted = runner.dispatch({ ...request("valid DeepSeek effort"), kind: "claude", profile: "deepseek", effort: "max" }, false);
+  assert.equal(accepted.effort, "max");
+
+  const sessionId = "local:claude:session:deepseek";
+  store.upsertSession({ sessionId, machine: "local", kind: "claude", nativeId: "session:deepseek", status: "idle",
+    controlSettings: { profile: "deepseek" }, capabilities: source.capabilities });
+  assert.throws(() => runner.dispatch({ sessionId, prompt: "invalid follow-up effort", effort: "minimal" }, false), { code: "invalid" });
+
+  const plainClaude = runner.dispatch({ ...request("plain Claude effort"), kind: "claude", effort: "ultra" }, false);
+  assert.equal(plainClaude.effort, "ultra");
+  assert.equal(runner.list().length, 2);
+});
+
 test("transient retries recheck terminal busy state even after consent", async t => {
   const { source, store, runner } = fixture(t);
   let busy = false;

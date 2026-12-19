@@ -225,16 +225,17 @@ export class JobRunner {
     let kind: string;
     let sessionId: string | undefined;
     let retryId: string | undefined;
+    let sessionMeta: SessionMeta | undefined;
     if (body.sessionId !== undefined) {
       if (!nonempty(body.sessionId)) throw new ControlError("invalid", "sessionId must be a nonempty string");
       if (this.closing.has(body.sessionId)) throw new ControlError("busy", "Session is closing");
       if (["kind", "cwd"].some(key => body[key] !== undefined)) throw new ControlError("invalid", "Follow-up jobs take their kind and cwd from the session");
       retryId = this.retryJobForSession(body.sessionId);
-      const meta = this.session(body.sessionId, !!retryId);
-      if (meta.terminal?.state === "open" && meta.terminal.busy) throw new ControlError("busy", "Terminal turn is already running");
-      if (meta.terminal?.state === "open" && !body.confirmTerminal) throw new ControlError("terminal_open", "Terminal still holds this session");
-      kind = meta.kind;
-      sessionId = meta.sessionId;
+      sessionMeta = this.session(body.sessionId, !!retryId);
+      if (sessionMeta.terminal?.state === "open" && sessionMeta.terminal.busy) throw new ControlError("busy", "Terminal turn is already running");
+      if (sessionMeta.terminal?.state === "open" && !body.confirmTerminal) throw new ControlError("terminal_open", "Terminal still holds this session");
+      kind = sessionMeta.kind;
+      sessionId = sessionMeta.sessionId;
     } else {
       if (!nonempty(body.cwd)) throw new ControlError("invalid", "cwd is required");
       if (typeof body.kind !== "string") throw new ControlError("invalid", "kind is required");
@@ -246,6 +247,11 @@ export class JobRunner {
     if (body.approvalPolicy !== undefined && (kind !== "codex" || body.approvalPolicy !== null && !isApprovalPolicy(body.approvalPolicy))) throw new ControlError("invalid", "approvalPolicy requires codex and a valid approval policy");
     if (body.sandbox !== undefined && (kind !== "codex" || body.sandbox !== null && !isSandboxMode(body.sandbox))) throw new ControlError("invalid", "sandbox requires codex and a valid sandbox mode");
     if (body.permissionMode !== undefined && (kind !== "claude" || body.permissionMode !== null && !["default", "acceptEdits", "plan", "bypassPermissions"].includes(body.permissionMode as string))) throw new ControlError("invalid", "Invalid Claude permissionMode");
+    if (body.profile !== undefined && (kind !== "claude" || body.profile !== null && body.profile !== "deepseek")) throw new ControlError("invalid", "Invalid Claude profile");
+    const deepseek = kind === "claude" && (body.profile === "deepseek" || sessionMeta?.controlSettings?.profile === "deepseek");
+    if (deepseek && body.effort !== undefined && body.effort !== null && !["low", "medium", "high", "xhigh", "max"].includes(body.effort as string)) {
+      throw new ControlError("invalid", "Invalid DeepSeek effort");
+    }
     if (kind === "agy" && (body.model !== undefined || body.effort !== undefined || items?.length)) throw new ControlError("invalid", "agy does not support model, effort or items");
     if (!sessionId && kind !== "agy") this.control(kind);
     const job: Job = {
@@ -484,6 +490,13 @@ export class JobRunner {
       }
     }
     const meta = await this.readySession(id);
+    if (decision === "cancel" && meta.kind === "codex" && !meta.pendingApprovals?.some(approval => approval.requestId === requestId) &&
+        meta.status !== "running" && meta.status !== "compacting" && meta.pendingAsyncQuestion?.turnActive !== true) {
+      const control = this.control(meta.kind);
+      if (!control.cancelAsyncQuestion) throw new ControlError("not_controllable", "Codex question cancellation is unavailable");
+      await control.cancelAsyncQuestion(meta.nativeId, requestId);
+      return;
+    }
     const responseNotes: [ApprovalAnswers?] = notes === undefined ? [] : [notes as ApprovalAnswers];
     await this.control(meta.kind).respond(meta.nativeId, requestId, decision as ApprovalDecision, answers as ApprovalAnswers | undefined, ...responseNotes);
   }
@@ -1341,6 +1354,7 @@ export class JobRunner {
           ? await this.control(job.kind).send(nativeId, continuing ? continuationPrompt : active.mergedPrompt ?? job.prompt, ...this.turnPolicy(job, active))
           : await driver.start({ cwd: job.cwd!, prompt: job.prompt, model: job.model, effort: job.effort,
             ...(job.items ? { items: job.items } : {}), ...(job.permissionMode ? { permissionMode: job.permissionMode } : {}),
+            ...(job.profile ? { profile: job.profile } : {}),
             ...(job.approvalPolicy !== undefined ? { approvalPolicy: job.approvalPolicy } : {}),
             ...(job.sandbox !== undefined ? { sandbox: job.sandbox } : {}) });
         active.nativeId = handle.nativeId;

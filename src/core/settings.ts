@@ -188,6 +188,14 @@ function validPeerUrl(value: string): boolean {
   } catch { return false; }
 }
 
+/** The URL host as a peer name (IPv6 colons become dashes), suffixed until unused. */
+function hostPeerName(url: string, used: Set<string>): string {
+  const host = new URL(url).hostname.replace(/^\[|\]$/g, "").replace(/:+/g, "-").slice(0, 96);
+  let name = host;
+  for (let n = 2; used.has(name); n++) name = `${host}-${n}`;
+  return name;
+}
+
 /** Applies the editable fields to the parsed file; every other key and value is kept. */
 function merge(file: Record<string, unknown>, patch: Partial<EditableSettings>, currentConfig: HubConfig): { merged: Record<string, unknown>; issues: ConfigIssue[] } {
   const merged = structuredClone(file) as Record<string, unknown>;
@@ -216,17 +224,19 @@ function merge(file: Record<string, unknown>, patch: Partial<EditableSettings>, 
     for (const rawPeer of patch.peers as unknown[]) {
       if (!isObject(rawPeer)) continue;
       const peer = rawPeer as Record<string, unknown>;
-      const name = peer.name as string;
+      let name = peer.name as string;
       const field = `peers.${name}`;
       const action = peer._action as string | undefined;
 
       if (action === "add") {
         // Every problem of the new peer is reported at once, keyed by its field.
         const before = issues.length;
-        if (!name.trim() || name !== name.trim() || name.length > 100 || /[:\r\n\0]/.test(name)) issues.push({ field: `${field}.name`, message: "peer name must be a nonempty single line without colons" });
+        const url = typeof peer.url === "string" ? peer.url.trim() : "";
+        // An empty name is derived from the URL; an invalid URL is reported on its own.
+        if (name === "") { if (validPeerUrl(url)) name = hostPeerName(url, usedNames); }
+        else if (!name.trim() || name !== name.trim() || name.length > 100 || /[:\r\n\0]/.test(name)) issues.push({ field: `${field}.name`, message: "peer name must be a nonempty single line without colons" });
         else if (name === machineName) issues.push({ field: `${field}.name`, message: "peer name must differ from this machine" });
         else if (usedNames.has(name)) issues.push({ field: `${field}.name`, message: "a peer with this name already exists" });
-        const url = typeof peer.url === "string" ? peer.url.trim() : "";
         const token = typeof peer.token === "string" ? peer.token.trim() : "";
         if (!validPeerUrl(url)) issues.push({ field: `${field}.url`, message: "peer URL must be http or https without credentials" });
         if (!token) issues.push({ field: `${field}.token`, message: "token is required when adding a peer" });

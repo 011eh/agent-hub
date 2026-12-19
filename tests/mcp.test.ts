@@ -58,7 +58,7 @@ test("MCP HTTP initializes, lists and executes all tools with paging and bounded
   assert.deepEqual(tools.map(tool => tool.name).sort(), ["cancel_job", "close_session", "dispatch", "get_job", "get_resume_context", "get_session", "get_session_tree", "list_sessions", "tail_output", "wait_for"]);
   assert.match(tools.find(tool => tool.name === "wait_for")!.description!, /Call again to keep waiting/);
   const instructions = client.getInstructions() ?? "";
-  for (const usage of ["hub-dispatch.mjs run", "wait <jobId>", "wait-session <sessionId>", "get_job", "approvalPolicy", "close_session"]) assert.ok(instructions.includes(usage), `instructions mention ${usage}`);
+  for (const usage of ["hub-dispatch.mjs run", "wait <jobId>", "wait-session <sessionId>", "get_job", "approvalPolicy", "close_session", "interrupt:true"]) assert.ok(instructions.includes(usage), `instructions mention ${usage}`);
   assert.ok(tools.find(tool => tool.name === "list_sessions")!.inputSchema.properties?.includeEmpty);
   for (let seq = 1; seq <= 600; seq++) hub.store.append(message(hub.id, seq, `line ${seq}`));
   const listed = await call(client, "list_sessions", { kind: "fake", machine: "local", status: "unknown", limit: 1 });
@@ -333,6 +333,35 @@ test("MCP dispatch, get_job and cancel_job use the shared job runner", async t =
   assert.equal(store.getJob(job.id)?.finalText?.length, 50000);
 });
 
+test("MCP dispatch forwards interrupt to the job runner and rejects it without a sessionId", async t => {
+  const source = new FakeSource("local", 10, false, "codex");
+  const store = new HubStore(":memory:", [source]);
+  for (const meta of await source.listSessions()) store.upsertSession(meta);
+  await source.start(event => store.append(event), meta => store.upsertSession(meta));
+  const server = new HubHttpServer(store, config({ fake: false }));
+  const { port } = await server.listen();
+  t.after(async () => { await server.close(); await source.stop(); store.close(); });
+  const client = await connect(t, `http://127.0.0.1:${port}`);
+  const first = await call(client, "dispatch", { kind: "codex", cwd: process.cwd(), prompt: "[approval] hold" });
+  await until(() => !!store.getJob(first.id)?.sessionId);
+  const sessionId = store.getJob(first.id)!.sessionId!;
+  const rejected = await client.callTool({ name: "dispatch", arguments: { kind: "codex", cwd: process.cwd(), prompt: "immediate", interrupt: true } });
+  assert.equal(rejected.isError, true);
+  assert.match((rejected.content as { type: string; text: string }[]).map(item => item.text).join(""), /interrupt requires a sessionId/);
+  const calls: Record<string, unknown>[] = [];
+  const original = server.jobs.dispatchChecked.bind(server.jobs);
+  t.mock.method(server.jobs, "dispatchChecked", async (input: Parameters<typeof original>[0], action?: Parameters<typeof original>[1]) => {
+    calls.push(input as Record<string, unknown>);
+    return server.jobs.get(first.id);
+  });
+  await call(client, "dispatch", { sessionId, prompt: "send now", interrupt: true });
+  assert.equal(calls.at(-1)!.sessionId, sessionId);
+  assert.equal(calls.at(-1)!.interrupt, true);
+  await call(client, "dispatch", { sessionId, prompt: "queue later" });
+  assert.equal(calls.at(-1)!.sessionId, sessionId);
+  assert.ok(calls.at(-1)!.interrupt === undefined || calls.at(-1)!.interrupt === false);
+});
+
 test("MCP close_session cancels work and releases control while retaining session history", async t => {
   const source = new FakeSource("local", 10, false, "codex");
   const store = new HubStore(":memory:", [source]);
@@ -365,15 +394,17 @@ test("MCP Claude follow-ups accept permission modes, model, effort and structure
   const { port } = await server.listen();
   t.after(async () => { await server.close(); await source.stop(); store.close(); });
   const client = await connect(t, `http://127.0.0.1:${port}`);
-  const first = await call(client, "dispatch", { kind: "claude", cwd: process.cwd(), prompt: "[approval] first", permissionMode: "plan" });
+  const first = await call(client, "dispatch", { kind: "claude", cwd: process.cwd(), prompt: "[approval] first", permissionMode: "plan", profile: "deepseek" });
   await until(() => !!store.getJob(first.id)?.sessionId);
   const sessionId = store.getJob(first.id)!.sessionId!;
+  assert.equal(first.profile, "deepseek");
   Object.assign(source, { refreshTerminal: async () => ({ state: "open", holder: "terminal" }) });
   const blocked = await client.callTool({ name: "dispatch", arguments: { sessionId, prompt: "next" } });
   assert.equal(blocked.isError, true);
   const next = await call(client, "dispatch", { sessionId, prompt: "", permissionMode: "acceptEdits", model: "sonnet", effort: "high", confirmTerminal: true, items: [{ type: "command", name: "inspect" }] });
   assert.equal(next.state, "queued");
   assert.equal(next.permissionMode, "acceptEdits");
+  assert.equal(next.profile, "deepseek");
   assert.equal(next.model, "sonnet");
   assert.equal(next.effort, "high");
   assert.equal(next.confirmTerminal, true);

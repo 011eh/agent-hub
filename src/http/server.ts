@@ -242,6 +242,10 @@ export class HubHttpServer {
         await this.testPeer(req, res);
         return;
       }
+      if (url.pathname === "/api/guard/approvals") {
+        await this.guardApproval(req, res, lan);
+        return;
+      }
       if (await this.peerSettingsRoute(req, res, url)) return;
       if (url.pathname === "/mcp") {
         if (req.method !== "POST") {
@@ -396,6 +400,22 @@ export class HubHttpServer {
     }
     res.once("finish", () => { void this.lifecycle!.execute(action); });
     json(res, result, 202);
+  }
+
+  /** Long poll used by the local guard hook: shows an approval card on a Codex session and returns the answer. */
+  private async guardApproval(req: IncomingMessage, res: ServerResponse, lan: boolean): Promise<void> {
+    if (lan) { json(res, { error: "forbidden" }, 403); return; }
+    if (req.method !== "POST") { res.setHeader("Allow", "POST"); json(res, { error: "POST required" }, 405); return; }
+    const body = await readJson(req) as Record<string, unknown> | null;
+    const { sessionId, text, details, timeoutMs } = body ?? {};
+    if (typeof sessionId !== "string" || !sessionId || typeof text !== "string" || !text || typeof details !== "string"
+      || typeof timeoutMs !== "number" || !(timeoutMs > 0 && timeoutMs <= 240_000)) throw new ControlError("invalid", "Invalid hook approval request");
+    const control = this.store.source("codex")?.control;
+    if (!control?.requestHookApproval || !control.controllable(sessionId)) { json(res, { error: "session not available" }, 409); return; }
+    const abort = new AbortController();
+    res.on("close", () => abort.abort());
+    const decision = await control.requestHookApproval(sessionId, text, details, timeoutMs, abort.signal);
+    if (!res.destroyed) json(res, { decision });
   }
 
   private async jobsRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {

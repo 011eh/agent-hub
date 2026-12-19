@@ -109,11 +109,18 @@ export class CursorIndex {
     return { empty, lastPromptAt, previousSessionId };
   }
 
-  pendingAsyncQuestion(nativeId: string): { questions?: import("../../model/index.ts").ApprovalQuestion[]; at: string } | undefined {
-    for (const row of this.prepare("SELECT body FROM events WHERE native_id=? AND json_extract(body, '$.type')='message' ORDER BY json_extract(body, '$.ts') DESC, seq DESC").iterate(nativeId)) {
+  pendingAsyncQuestion(nativeId: string): { questions?: import("../../model/index.ts").ApprovalQuestion[]; at: string; requestId?: string } | undefined {
+    for (const row of this.prepare("SELECT seq, body FROM events WHERE native_id=? AND json_extract(body, '$.type') IN ('message', 'tool_call', 'async_question_resolved') ORDER BY json_extract(body, '$.ts') DESC, seq DESC").iterate(nativeId)) {
       const event = storedEvent(JSON.parse(row.body as string) as HubEvent);
+      if (event.type === "async_question_resolved") return { at: event.ts };
       if (event.type === "message" && event.role === "user" && !event.injected) return { at: event.ts };
-      if (event.type === "message" && event.role === "assistant" && event.questions?.length) return { questions: event.questions, at: event.ts };
+      const seq = Number(row.seq);
+      if (event.type === "message" && event.role === "assistant" && event.questions?.length) {
+        return { questions: event.questions, at: event.ts, requestId: event.itemId ? `m:${event.itemId}` : `e:${seq}` };
+      }
+      if (event.type === "tool_call" && /(?:^|[./])request_user_input_async$/.test(event.name) && event.questions?.length) {
+        return { questions: event.questions, at: event.ts, requestId: `m:${event.callId}` };
+      }
     }
     return;
   }

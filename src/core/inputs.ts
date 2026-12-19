@@ -2,7 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import { extname, isAbsolute } from "node:path";
 import { ControlError, type ControlSettings, type InputItem } from "../model/index.ts";
 
-export const controlSettingKeys = ["approvalPolicy", "sandbox", "model", "effort", "permissionMode"] as const;
+export const controlSettingKeys = ["approvalPolicy", "sandbox", "model", "effort", "permissionMode", "profile"] as const;
 export function controlSettings(value: ControlSettings): ControlSettings {
   return structuredClone(Object.fromEntries(controlSettingKeys.filter(key => value[key] !== undefined).map(key => [key, value[key]])));
 }

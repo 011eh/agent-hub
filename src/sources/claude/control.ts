@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
-import { rename, unlink, writeFile } from "node:fs/promises";
+import { readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { ControlError } from "../../model/index.ts";
@@ -74,6 +75,8 @@ export interface CompactionChange {
 export interface ClaudeControlOptions {
   command?: string;
   idleMinutes?: number;
+  /** Alternate DeepSeek settings file. Defaults to ~/.claude/delegate/deepseek-settings.json. */
+  deepseekSettingsFile?: string;
   /** Alternate process launcher for embedding and deterministic protocol tests. */
   launch?: (args: string[], cwd: string, env: Record<string, string>) => ChildProcessWithoutNullStreams;
   changed?: (nativeId: string, request: ControlStartRequest, status: "running" | "compacting" | "idle" | "waiting_approval" | "error", compactError?: string, result?: TurnResult, compaction?: CompactionChange) => void;
@@ -210,7 +213,7 @@ export class ClaudeControl implements SourceControl {
     if (session.busy || session.autonomous && session.completion || session.restarting || session.rewinding) throw new ControlError("busy", "Claude turn is already running");
     const settings = controlSettings(policy);
     const next = { ...session.request, ...settings, items: policy.items };
-    const changed = ["model", "effort", "permissionMode"].some(key => next[key as keyof ControlStartRequest] !== session!.request[key as keyof ControlStartRequest]);
+    const changed = ["model", "effort", "permissionMode", "profile"].some(key => next[key as keyof ControlStartRequest] !== session!.request[key as keyof ControlStartRequest]);
     if (changed && session.child) {
       clearTimeout(session.idleTimer);
       const child = session.child;
@@ -596,7 +599,22 @@ export class ClaudeControl implements SourceControl {
     // so resumed child hooks must stay out of the original terminal's hook stream.
     const discardSpool = process.platform === "win32" ? "NUL" : "/dev/null";
     // Older deployed hooks still read the legacy variable until bin is redeployed.
-    args.push("--settings", JSON.stringify({ env: { ...codeModeEnv, AGENTHUB_CLAUDE_SPOOL: discardSpool, WHEELHOUSE_CLAUDE_SPOOL: discardSpool, AGENT_HUB_CLAUDE_SPOOL: discardSpool } }));
+    const inlineSettings = { env: { ...codeModeEnv, AGENTHUB_CLAUDE_SPOOL: discardSpool, WHEELHOUSE_CLAUDE_SPOOL: discardSpool, AGENT_HUB_CLAUDE_SPOOL: discardSpool } };
+    let settings: Record<string, unknown> = inlineSettings;
+    if (request.profile === "deepseek") {
+      try {
+        const profileSettings: unknown = JSON.parse(await readFile(this.options.deepseekSettingsFile ?? join(homedir(), ".claude", "delegate", "deepseek-settings.json"), "utf8"));
+        if (!profileSettings || typeof profileSettings !== "object" || Array.isArray(profileSettings)) throw new Error("Invalid settings object");
+        const configured = profileSettings as Record<string, unknown>;
+        const profileEnv = configured.env === undefined ? {} : configured.env;
+        if (!profileEnv || typeof profileEnv !== "object" || Array.isArray(profileEnv)) throw new Error("Invalid settings env");
+        settings = { ...configured, ...inlineSettings, env: { ...profileEnv, ...inlineSettings.env,
+          ...(request.effort ? { CLAUDE_CODE_EFFORT_LEVEL: request.effort } : {}) } };
+      } catch {
+        throw new ControlError("unavailable", "DeepSeek profile is not configured; run sync-agent-config.ps1 in agent-config");
+      }
+    }
+    args.push("--settings", JSON.stringify(settings));
     const child = this.options.launch ? this.options.launch(args, request.cwd, { ...codeModeEnv, ...checkpointEnv }) : launchClaude(this.options.command ?? "claude", args, request.cwd, { ...process.env, ...codeModeEnv, ...checkpointEnv });
     this.children.add(child);
     session.backgroundTasks.clear(); session.taskCalls.clear();
@@ -793,7 +811,7 @@ export class ClaudeControl implements SourceControl {
   }
   private limitsRequestedAt = 0;
   private refreshLimits(session: Session): void {
-    if (!this.options.limits || !session.child || Date.now() - this.limitsRequestedAt < 60_000) return;
+    if (session.request.profile === "deepseek" || !this.options.limits || !session.child || Date.now() - this.limitsRequestedAt < 60_000) return;
     this.limitsRequestedAt = Date.now();
     // Older CLIs reject the request; the statusline report remains their only source.
     void this.control(session, { subtype: "get_usage" }, 10_000).then(response => {

@@ -200,6 +200,7 @@ export type HubEvent = {
   | { type: "approval_request"; callId?: string; text: string; details?: string; requestId?: string; options?: ApprovalDecision[]; questions?: ApprovalQuestion[] }
   /** A hub-answerable approval left the pending list; decision is absent when it was answered or withdrawn elsewhere. */
   | ({ type: "approval_resolved"; requestId: string } & QuestionResponse)
+  | { type: "async_question_resolved"; requestId: string; decision: "cancel" }
   | { type: "status_changed"; status: SessionStatus; marker?: TurnMarker; error?: string; turnId?: string }
   | { type: "other"; label: string }
 );
@@ -254,7 +255,7 @@ export interface SessionMeta {
   /** Unanswered approval requests the hub can answer. Present only on controllable sessions. */
   pendingApprovals?: PendingApproval[];
   /** Unanswered Codex questions, retained after the turn ends. Active turns accept answers via steer. */
-  pendingAsyncQuestion?: { questions: ApprovalQuestion[]; turnActive: boolean };
+  pendingAsyncQuestion?: { questions: ApprovalQuestion[]; turnActive: boolean; requestId?: string };
   /** Finished external Codex jobs awaiting the parent's explicit continuation or dismissal. */
   uncollectedCodexResults?: UncollectedCodexResult[];
   terminal?: TerminalState;
@@ -323,6 +324,8 @@ export interface PendingApproval {
 }
 
 export type PermissionMode = "default" | "acceptEdits" | "plan" | "bypassPermissions";
+/** Optional hub-managed Claude connection profile. "deepseek" loads the DeepSeek settings file into `--settings`. */
+export type ClaudeProfile = "deepseek";
 export interface TerminalState {
   state: "open" | "closed" | "unknown";
   pid?: number;
@@ -337,6 +340,7 @@ export interface ControlSettings {
   approvalPolicy?: ApprovalPolicy | null;
   sandbox?: SandboxMode | null;
   permissionMode?: PermissionMode | null;
+  profile?: ClaudeProfile | null;
 }
 export interface ComposerCommand {
   name: string;
@@ -433,6 +437,10 @@ export interface SourceControl {
   interrupt(nativeId: string): Promise<void>;
   close?(nativeId: string): Promise<void>;
   respond(nativeId: string, requestId: string, decision: ApprovalDecision, answers?: ApprovalAnswers, notes?: ApprovalAnswers): Promise<void>;
+  /** Raises a hub-answerable approval for a local hook. Never resolves "accept" without an explicit answer. */
+  requestHookApproval?(nativeId: string, text: string, details: string, timeoutMs: number, signal: AbortSignal): Promise<"accept" | "decline" | "timeout">;
+  /** Cancels a retained Codex question after its turn has ended. */
+  cancelAsyncQuestion?(nativeId: string, requestId: string): Promise<void>;
   controllable(nativeId: string): boolean;
   /** Waits for a (re)connecting backend for a short grace period; resolves either way, callers recheck controllable. */
   ready?(): Promise<void>;

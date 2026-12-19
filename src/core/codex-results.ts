@@ -73,8 +73,10 @@ export class CodexResultNotices {
         const parent = this.store.sessions.get(job.parentSessionId);
         if (!this.localHubParent(parent)) continue;
         const parentResults = results.get(job.parentSessionId) ?? [];
+        const nativeId = job.sessionId ? this.store.sessions.get(job.sessionId)?.nativeId : undefined;
         parentResults.push({ job: job.id, code: job.exitCode ?? 1, finished: Date.parse(job.endedAt), source: "hub",
-          state: job.state, ...(job.sessionId ? { sessionId: job.sessionId } : {}), ...(job.tag ? { tag: job.tag } : {}) });
+          state: job.state, ...(job.sessionId ? { sessionId: job.sessionId } : {}), ...(nativeId ? { nativeId } : {}),
+          ...(job.tag ? { tag: job.tag } : {}) });
         results.set(job.parentSessionId, parentResults);
       }
       const parentIds = new Set([...this.results.keys(), ...results.keys()]);

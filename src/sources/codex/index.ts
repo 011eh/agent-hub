@@ -110,7 +110,7 @@ export class CodexSource implements AgentSource {
   private readonly liveTurns = new Map<string, { body: Extract<EventBody, { type: "status_changed" }>; at: string }>();
   // When an app-server last reported the thread as active; newer than a rollout terminal marker means a new turn.
   private readonly activeAt = new Map<string, string>();
-  private readonly asyncQuestions = new Map<string, { questions?: import("../../model/index.ts").ApprovalQuestion[]; at: string }>();
+  private readonly asyncQuestions = new Map<string, { questions?: import("../../model/index.ts").ApprovalQuestion[]; at: string; requestId?: string }>();
   private readonly attachments = new Map<string, Set<string>>();
   private readonly streamOwners = new Map<string, string>();
   private readonly epoch = randomUUID();
@@ -302,7 +302,7 @@ export class CodexSource implements AgentSource {
       debug: this.debug,
     }) : undefined;
     this.observers = [...new Set(urls)].map((url, index) => new CodexObserver(url, sink, this.debug, positive(options.reconnectMs, 500, "reconnectMs"), index === 0 ? appServer : undefined));
-    this.control = new CodexControl(this.observers[0], id => { void this.serial(async () => { if (this.active) this.refreshMeta(id, true); }); }, options.controlConnectGraceMs ?? 20_000, options.controlRecoverMs ?? 60_000, id => this.metas.has(id), (id, purpose) => this.refreshTerminal(id, purpose), id => this.metas.get(id));
+    this.control = new CodexControl(this.observers[0], id => { void this.serial(async () => { if (this.active) this.refreshMeta(id, true); }); }, options.controlConnectGraceMs ?? 20_000, options.controlRecoverMs ?? 60_000, id => this.metas.has(id), (id, purpose) => this.refreshTerminal(id, purpose), id => this.metas.get(id), (id, requestId) => this.cancelAsyncQuestion(id, requestId));
     const commands = this.control.commands.bind(this.control);
     this.control.commands = async cwd => {
       const prompts = await markdownCommands(join(this.homeDir, "prompts"), "user", false, "prompts:");
@@ -574,6 +574,28 @@ export class CodexSource implements AgentSource {
     return { items, nextCursor: items[0]?.seq ?? before, hasMore: rows.length > limit };
   }
 
+  async cancelAsyncQuestion(nativeId: string, requestId: string): Promise<void> {
+    if (!this.active || !this.index) throw new ControlError("unavailable", "Codex history is unavailable");
+    await this.ensureIndexed(nativeId);
+    await this.serial(async () => {
+      if (!this.active || !this.index) throw new ControlError("unavailable", "Codex history is unavailable");
+      const pending = this.index.pendingAsyncQuestion(nativeId);
+      if (!pending?.questions?.length) throw new ControlError("not_found", "Codex question is no longer pending");
+      if (pending.requestId !== requestId) throw new ControlError("busy", "Codex question changed");
+      const meta = this.ensureMeta(nativeId);
+      this.refreshMeta(nativeId, true);
+      const current = this.metas.get(nativeId);
+      if (current?.status === "running" || current?.status === "compacting" || current?.pendingAsyncQuestion?.turnActive) throw new ControlError("busy", "Codex question belongs to an active turn");
+      const at = new Date().toISOString();
+      const event = this.index.append(nativeId, meta.sessionId, at, { aliases: [], body: { type: "async_question_resolved", requestId, decision: "cancel" } }, `async-question-resolved:${requestId}:${at}`);
+      if (!event) throw new ControlError("busy", "Codex question was already cancelled");
+      this.trackAsyncQuestion(nativeId, event, at);
+      this.refreshMeta(nativeId, true);
+      this.observed?.(event);
+      this.emit?.(event);
+    });
+  }
+
   private ensureMeta(id: string): SessionMeta {
     let meta = this.metas.get(id);
     if (!meta) {
@@ -592,7 +614,10 @@ export class CodexSource implements AgentSource {
     const summaries = [...(this.sessionFiles.get(id)?.values() ?? [])].map(file => file.summary);
     for (const summary of summaries) {
       if (summary.pendingAsyncQuestionAt && (!this.asyncQuestions.has(id) || summary.pendingAsyncQuestionAt > this.asyncQuestions.get(id)!.at)) {
-        this.asyncQuestions.set(id, { questions: summary.pendingAsyncQuestion, at: summary.pendingAsyncQuestionAt });
+        const indexed = this.index?.pendingAsyncQuestion(id);
+        this.asyncQuestions.set(id, { questions: summary.pendingAsyncQuestion, at: summary.pendingAsyncQuestionAt,
+          ...((indexed?.at === summary.pendingAsyncQuestionAt ? indexed.requestId : summary.pendingAsyncQuestionRequestId) ?
+            { requestId: indexed?.at === summary.pendingAsyncQuestionAt ? indexed.requestId : summary.pendingAsyncQuestionRequestId } : {}) });
       }
     }
     for (const summary of summaries) {
@@ -671,15 +696,16 @@ export class CodexSource implements AgentSource {
     const turnActive = !terminal && (reportedStatus === "running" || reportedStatus === "compacting" || reportedStatus === "waiting_approval");
     const answerable = turnActive || !!question && Date.now() - Date.parse(question.at) < this.questionWindowMs && !(terminal && summary?.source === "exec");
     const questions = answerable ? question?.questions : undefined;
-    const stale = !questions && !terminal && reportedStatus !== "idle" && reportedStatus !== "error" && reportedStatus !== "waiting_approval" && reportedStatus !== "compacting" && summary?.marker === "task_started" && (Date.now() - lastActivity >= this.stalledMs || spinning);
+    const awaitingApproval = !!this.control?.pendingApprovals(id).length;
+    const stale = !awaitingApproval && !questions &&!terminal && reportedStatus !== "idle" && reportedStatus !== "error" && reportedStatus !== "waiting_approval" && reportedStatus !== "compacting" && summary?.marker === "task_started" && (Date.now() - lastActivity >= this.stalledMs || spinning);
     const staleReason = stale ? spinning ? "spinning" : "inactive" : undefined;
     const nextStatus = stale ? "unknown" : reportedStatus;
     const liveDelta = !!this.attachments.get(id)?.size;
     const control = this.control?.controllable(id) ?? false;
     const loaded = this.control?.loaded(id) ?? false;
     const pendingApprovals = control ? this.control?.pendingApprovals(id) : undefined;
-    const pendingAsyncQuestion = questions ? { questions, turnActive } : undefined;
-    const effectiveStatus = pendingAsyncQuestion && nextStatus !== "error" ? "waiting_approval" : nextStatus;
+    const pendingAsyncQuestion = questions ? { questions, turnActive, ...(question?.requestId ? { requestId: question.requestId } : {}) } : undefined;
+    const effectiveStatus = (pendingAsyncQuestion || pendingApprovals?.length) && nextStatus !== "error" ? "waiting_approval" : nextStatus;
     changed ||= meta.status !== effectiveStatus || meta.loaded !== loaded || meta.capabilities.liveDelta !== liveDelta || meta.capabilities.control !== control || !!meta.stale !== stale || meta.staleReason !== staleReason || JSON.stringify(meta.pendingApprovals) !== JSON.stringify(pendingApprovals) || JSON.stringify(meta.pendingAsyncQuestion) !== JSON.stringify(pendingAsyncQuestion);
     meta.loaded = loaded;
     meta.stale = stale;
@@ -931,10 +957,18 @@ export class CodexSource implements AgentSource {
     this.emit?.(event);
   }
 
-  private trackAsyncQuestion(id: string, body: EventBody, at: string): void {
-    if (body.type !== "message" || at < (this.asyncQuestions.get(id)?.at ?? "")) return;
-    if (body.role === "assistant" && body.questions?.length) this.asyncQuestions.set(id, { questions: body.questions, at });
-    if (body.role === "user" && !body.injected) this.asyncQuestions.set(id, { at });
+  private trackAsyncQuestion(id: string, event: HubEvent, at: string): void {
+    if (event.type === "async_question_resolved") {
+      if (at >= (this.asyncQuestions.get(id)?.at ?? "")) this.asyncQuestions.set(id, { at });
+      return;
+    }
+    if (event.type === "tool_call" && /(?:^|[./])request_user_input_async$/.test(event.name) && event.questions?.length && at >= (this.asyncQuestions.get(id)?.at ?? "")) {
+      this.asyncQuestions.set(id, { questions: event.questions, at, requestId: `m:${event.callId}` });
+      return;
+    }
+    if (event.type !== "message" || at < (this.asyncQuestions.get(id)?.at ?? "")) return;
+    if (event.role === "assistant" && event.questions?.length) this.asyncQuestions.set(id, { questions: event.questions, at, requestId: event.itemId ? `m:${event.itemId}` : `e:${event.seq}` });
+    if (event.role === "user" && !event.injected) this.asyncQuestions.set(id, { at });
   }
 
   private applyTasks(id: string, mapped: MappedEvent, at: string): void {

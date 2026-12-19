@@ -12,6 +12,8 @@ const RESUME_MAX_EVENTS = 20;
 const RESUME_SCAN_LIMIT = 500;
 const RESUME_MESSAGE_FIELD = 1800;
 const RESUME_TOOL_FIELD = 500;
+const DIGEST_RAW_CAP = 1000;
+const DIGEST_LOOKAHEAD = 200;
 
 export function truncate(text: string, limit = MAX_FIELD): string {
   if (text.length <= limit) return text;
@@ -175,6 +177,148 @@ function boundedText(value: unknown, maxLength = MAX_TEXT): string {
     text = JSON.stringify(value, (_key, field: unknown) => typeof field === "string" ? truncate(field, fieldLimit) : field);
   }
   return text;
+}
+
+type DigestCandidate = {
+  summary: Record<string, unknown>;
+  firstSeq: number;
+  seq: number;
+};
+
+type DeltaGroup = { itemId: string; deltas: Extract<HubEvent, { type: "message_delta" }>[] };
+
+function digestDeltaGroups(events: HubEvent[]): Map<string, DeltaGroup> {
+  const groups = new Map<string, DeltaGroup>();
+  for (const event of events) {
+    if (event.type !== "message_delta") continue;
+    const group = groups.get(event.itemId) ?? { itemId: event.itemId, deltas: [] };
+    group.deltas.push(event);
+    groups.set(event.itemId, group);
+  }
+  return groups;
+}
+
+function digestRecord(event: HubEvent, fieldLimit: number | undefined, firstSeq = event.seq, lastEvent = event): DigestCandidate {
+  const summary = eventSummary(event, fieldLimit);
+  summary.seq = lastEvent.seq;
+  summary.ts = truncate(lastEvent.ts, 100);
+  if (firstSeq !== lastEvent.seq) summary.firstSeq = firstSeq;
+  return { summary, firstSeq, seq: lastEvent.seq };
+}
+
+function digestMessage(group: DeltaGroup, complete: Extract<HubEvent, { type: "message" }> | undefined, fieldLimit: number | undefined, streaming: boolean): DigestCandidate {
+  const first = group.deltas[0]!;
+  const last = complete ?? group.deltas.at(-1)!;
+  if (complete) {
+    const record = digestRecord(complete, fieldLimit, first.seq, complete);
+    if (!complete.text) record.summary.text = truncate(group.deltas.map(delta => delta.text).join(""), fieldLimit ?? MAX_FIELD);
+    return record;
+  }
+  const summary: Record<string, unknown> = {
+    seq: last.seq,
+    ts: truncate(last.ts, 100),
+    type: "message",
+    role: "assistant",
+    itemId: truncate(group.itemId, 200),
+    text: truncate(group.deltas.map(delta => delta.text).join(""), fieldLimit ?? MAX_FIELD),
+    streaming,
+  };
+  if (first.seq !== last.seq) summary.firstSeq = first.seq;
+  return { summary, firstSeq: first.seq, seq: last.seq };
+}
+
+function digestToolCall(events: HubEvent[], fieldLimit: number | undefined): DigestCandidate | undefined {
+  const call = events.find((event): event is Extract<HubEvent, { type: "tool_call" }> => event.type === "tool_call");
+  if (!call) return undefined;
+  const ordered = [...events].sort((a, b) => a.seq - b.seq);
+  const first = ordered[0]!;
+  const last = ordered.at(-1)!;
+  const summary = eventSummary(call, fieldLimit);
+  let status: unknown;
+  let exitCode: unknown;
+  let output: string | undefined;
+  let sawOutput = false;
+  let outputDelta = "";
+  for (const event of ordered) {
+    if (event.type !== "tool_call_update") continue;
+    if (event.status !== undefined) status = event.status;
+    if (event.exitCode !== undefined) exitCode = event.exitCode;
+    if (event.output !== undefined) {
+      output = event.output;
+      sawOutput = true;
+    } else if (!sawOutput && event.outputDelta !== undefined) {
+      outputDelta += event.outputDelta;
+    }
+  }
+  if (status !== undefined) summary.status = status;
+  if (exitCode !== undefined) summary.exitCode = exitCode;
+  if (output !== undefined || outputDelta) summary.output = truncate(output ?? outputDelta, fieldLimit ?? MAX_TOOL_FIELD);
+  summary.seq = last.seq;
+  summary.ts = truncate(last.ts, 100);
+  if (first.seq !== last.seq) summary.firstSeq = first.seq;
+  return { summary, firstSeq: first.seq, seq: last.seq };
+}
+
+function digestCandidates(events: HubEvent[], fieldLimit: number | undefined, resolved: Map<string, Extract<HubEvent, { type: "message" }>>, tail: boolean, blockedEdgeItems = new Set<string>(), priorStatusEvents: HubEvent[] = []): { records: DigestCandidate[]; omittedFirstSeq?: number } {
+  const ordered = [...events].sort((a, b) => a.seq - b.seq);
+  const groups = digestDeltaGroups(ordered);
+  const messages = new Map<string, Extract<HubEvent, { type: "message" }>>();
+  for (const event of ordered) {
+    if (event.type === "message" && event.itemId !== undefined) messages.set(event.itemId, event);
+  }
+  for (const [itemId, event] of resolved) messages.set(itemId, event);
+  const rawMax = ordered.at(-1)?.seq ?? 0;
+  const records: DigestCandidate[] = [];
+  const groupedItems = new Set<string>();
+  for (const group of groups.values()) {
+    const complete = messages.get(group.itemId);
+    const lastDelta = group.deltas.at(-1)!;
+    const edge = !complete && (lastDelta.seq === rawMax || blockedEdgeItems.has(group.itemId));
+    if (edge && !tail) {
+      // The caller can retry from this boundary once the final message exists.
+      continue;
+    }
+    records.push(digestMessage(group, complete, fieldLimit, !complete));
+    groupedItems.add(group.itemId);
+  }
+  const toolGroups = new Map<string, HubEvent[]>();
+  for (const event of ordered) {
+    if (event.type !== "tool_call" && event.type !== "tool_call_update") continue;
+    const group = toolGroups.get(event.callId) ?? [];
+    group.push(event);
+    toolGroups.set(event.callId, group);
+  }
+  const groupedToolSeqs = new Set<number>();
+  for (const group of toolGroups.values()) {
+    const candidate = digestToolCall(group, fieldLimit);
+    if (!candidate) continue;
+    records.push(candidate);
+    for (const event of group) groupedToolSeqs.add(event.seq);
+  }
+  const lastStatus = { signature: "" };
+  for (const event of [...priorStatusEvents].sort((a, b) => a.seq - b.seq)) {
+    if (event.type !== "status_changed") continue;
+    const signature = JSON.stringify({ status: event.status, marker: event.marker, error: event.error, turnId: event.turnId });
+    if (!event.error || signature !== lastStatus.signature) lastStatus.signature = signature;
+  }
+  for (const event of ordered) {
+    if (event.type === "message_delta") continue;
+    if (event.type === "message" && event.itemId !== undefined && groupedItems.has(event.itemId)) continue;
+    if ((event.type === "tool_call" || event.type === "tool_call_update") && groupedToolSeqs.has(event.seq)) continue;
+    const candidate = digestRecord(event, fieldLimit);
+    if (event.type === "status_changed") {
+      const signature = JSON.stringify({ status: event.status, marker: event.marker, error: event.error, turnId: event.turnId });
+      if (!event.error && signature === lastStatus.signature) continue;
+      lastStatus.signature = signature;
+    }
+    records.push(candidate);
+  }
+  records.sort((a, b) => a.seq - b.seq || a.firstSeq - b.firstSeq);
+  const unresolved = [...groups.values()]
+    .filter(group => !tail && !messages.has(group.itemId) && (group.deltas.at(-1)!.seq === rawMax || blockedEdgeItems.has(group.itemId)))
+    .map(group => group.deltas[0]!.seq)
+    .sort((a, b) => a - b);
+  return { records, omittedFirstSeq: unresolved[0] };
 }
 
 export class HubTools {
@@ -379,15 +523,14 @@ export class HubTools {
   }
 
   /** Without `since`, returns the newest events (or those before `before`); with it, pages forward. */
-  async getSession(requestedId: string, options: { since?: number; before?: number; limit?: number; maxFieldChars?: number; includeDetails?: boolean } = {}): Promise<string> {
+  async getSession(requestedId: string, options: { since?: number; before?: number; limit?: number; maxFieldChars?: number; includeDetails?: boolean; view?: "digest" | "raw" } = {}): Promise<string> {
     const { since, before, includeDetails } = options;
     if (since !== undefined && before !== undefined) throw new Error("Use either since or before");
     const id = await this.hub.resolveSessionId(requestedId);
     const meta = await this.hub.session(id);
     const forward = since !== undefined;
-    const limit = String(Math.max(1, Math.min(options.limit ?? 30, 100)));
-    const params = new URLSearchParams(forward ? { since: String(since), limit } : before !== undefined ? { before: String(before), limit } : { tail: "1", limit });
-    const page = await this.hub.events(id, params);
+    const requestedLimit = Math.max(1, Math.min(options.limit ?? 30, 100));
+    const limit = String(requestedLimit);
     const fieldLimit = options.maxFieldChars === undefined ? undefined : Math.min(options.maxFieldChars, MAX_REQUESTED_FIELD);
     const events: Record<string, unknown>[] = [];
     const result: Record<string, unknown> = {
@@ -398,6 +541,131 @@ export class HubTools {
         ? "Long fields are marked [truncated]; raise maxFieldChars to read them."
         : "Long fields are marked [truncated]; raise maxFieldChars to read them. To continue or review this session, get_resume_context gives a compact handoff with the latest user request and assistant reply.",
     };
+    if (options.view !== "raw") {
+      const tail = !forward && before === undefined;
+      const raw: HubEvent[] = [];
+      const resolved = new Map<string, Extract<HubEvent, { type: "message" }>>();
+      let cursor = forward ? since! : before;
+      let more = false;
+      let candidates: DigestCandidate[] = [];
+      let omittedFirstSeq: number | undefined;
+      let rawReadCount = 0;
+      const blockedEdgeItems = new Set<string>();
+      let priorStatusEvents: HubEvent[] = [];
+      if (forward && since !== undefined && since > 0 && rawReadCount < DIGEST_RAW_CAP) {
+        const contextLimit = Math.min(200, DIGEST_RAW_CAP - rawReadCount);
+        const context = await this.hub.events(id, new URLSearchParams({ before: String(Math.min(Number.MAX_SAFE_INTEGER, since + 1)), limit: String(contextLimit) }));
+        rawReadCount += context.items.length;
+        priorStatusEvents = context.items.filter(event => event.type === "status_changed");
+      }
+      while (rawReadCount < DIGEST_RAW_CAP) {
+        const batchLimit = Math.min(500, DIGEST_RAW_CAP - rawReadCount, Math.max(requestedLimit * 3, 30));
+        const params = new URLSearchParams(forward
+          ? { since: String(cursor), limit: String(batchLimit) }
+          : cursor !== undefined ? { before: String(cursor), limit: String(batchLimit) }
+            : { tail: "1", limit: String(batchLimit) });
+        const page = await this.hub.events(id, params);
+        if (!page.items.length) { more = false; break; }
+        rawReadCount += page.items.length;
+        if (forward) raw.push(...page.items);
+        else raw.unshift(...page.items);
+        more = page.hasMore;
+        const next = forward ? page.items.at(-1)!.seq : page.items[0]!.seq;
+        if (cursor !== undefined && (forward ? next <= cursor : next >= cursor)) { more = false; break; }
+        cursor = next;
+
+        const groups = digestDeltaGroups(raw);
+        const messages = new Set(raw.filter((event): event is Extract<HubEvent, { type: "message" }> => event.type === "message" && event.itemId !== undefined).map(event => event.itemId!));
+        const rawMax = raw.at(-1)!.seq;
+        const unresolved = [...groups.values()].filter(group => !messages.has(group.itemId) && !resolved.has(group.itemId));
+        const lookupGroups = forward ? unresolved.filter(group => group.deltas.at(-1)!.seq === rawMax) : unresolved;
+        if (lookupGroups.length) {
+          const lookupFrom = Math.min(...lookupGroups.map(group => group.deltas.at(-1)!.seq));
+          const remaining = DIGEST_RAW_CAP - rawReadCount;
+          if (remaining > 0) {
+            const lookahead = await this.hub.events(id, new URLSearchParams({ since: String(lookupFrom), limit: String(Math.min(DIGEST_LOOKAHEAD, remaining)) }));
+            rawReadCount += lookahead.items.length;
+            for (const event of lookahead.items) {
+              if (event.type === "message" && event.itemId !== undefined && lookupGroups.some(group => group.itemId === event.itemId)) resolved.set(event.itemId, event);
+            }
+            if (forward) {
+              const finalSeqs = lookupGroups.map(group => resolved.get(group.itemId)?.seq).filter((seq): seq is number => seq !== undefined);
+              const through = finalSeqs.length ? Math.max(...finalSeqs) : lookahead.items.at(-1)?.seq;
+              if (through !== undefined) {
+                const seen = new Set(raw.map(event => event.seq));
+                for (const event of lookahead.items) if (event.seq <= through && !seen.has(event.seq)) { raw.push(event); seen.add(event.seq); }
+                raw.sort((a, b) => a.seq - b.seq);
+                cursor = Math.max(cursor ?? 0, through);
+              }
+              more = lookahead.hasMore;
+            }
+            for (const group of lookupGroups) if (!resolved.has(group.itemId) && (forward || group.deltas.at(-1)!.seq === rawMax)) blockedEdgeItems.add(group.itemId);
+          }
+        }
+
+        // Backward pages must not split a delta group at the oldest raw boundary. Pull a bounded prefix
+        // until the first event before the window belongs to another group.
+        if (!forward && raw.length && rawReadCount < DIGEST_RAW_CAP) {
+          for (;;) {
+            const minSeq = raw[0]!.seq;
+            const boundary = [...digestDeltaGroups(raw).values()].filter(group => group.deltas[0]!.seq === minSeq);
+            if (!boundary.length) break;
+            const remaining = DIGEST_RAW_CAP - rawReadCount;
+            if (remaining <= 0) break;
+            const prefix = await this.hub.events(id, new URLSearchParams({ before: String(minSeq), limit: String(Math.min(DIGEST_LOOKAHEAD, remaining)) }));
+            rawReadCount += prefix.items.length;
+            if (!prefix.items.length) break;
+            const seen = new Set(raw.map(event => event.seq));
+            for (const event of prefix.items) if (!seen.has(event.seq)) { raw.unshift(event); seen.add(event.seq); }
+            raw.sort((a, b) => a.seq - b.seq);
+            cursor = raw[0]!.seq;
+            more = more || prefix.hasMore;
+            if (prefix.items.length < Math.min(DIGEST_LOOKAHEAD, remaining)) break;
+          }
+        }
+
+        const digest = digestCandidates(raw, fieldLimit, resolved, tail, blockedEdgeItems, priorStatusEvents);
+        candidates = digest.records;
+        omittedFirstSeq = digest.omittedFirstSeq;
+        const visibleCount = omittedFirstSeq === undefined ? candidates.length : candidates.filter(candidate => candidate.seq < omittedFirstSeq!).length;
+        if (visibleCount >= requestedLimit || !more) break;
+      }
+
+      const outputCandidates = forward && omittedFirstSeq !== undefined
+        ? candidates.filter(candidate => candidate.seq < omittedFirstSeq)
+        : candidates;
+      const ordered = forward ? outputCandidates : [...outputCandidates].reverse();
+      const consumed: DigestCandidate[] = [];
+      for (const candidate of ordered) {
+        if (consumed.length >= requestedLimit) break;
+        let summary = candidate.summary;
+        if (JSON.stringify(result).length + JSON.stringify(summary).length > MAX_TEXT - 200) {
+          if (events.length) break;
+          summary = {
+            seq: candidate.seq,
+            ts: summary.ts,
+            type: summary.type,
+            ...(summary.firstSeq === undefined ? {} : { firstSeq: summary.firstSeq }),
+            note: "[truncated] Event summary exceeds the response budget",
+          };
+        }
+        if (forward) events.push(summary);
+        else events.unshift(summary);
+        consumed.push(candidate);
+      }
+      const incomplete = omittedFirstSeq !== undefined;
+      if (forward) {
+        result.nextCursor = incomplete ? omittedFirstSeq! - 1 : consumed.length ? Math.max(...consumed.map(record => record.seq)) : since ?? 0;
+        result.hasMore = more || consumed.length < candidates.length || incomplete;
+      } else {
+        result.nextCursor = consumed.length ? Math.max(...consumed.map(record => record.seq)) : 0;
+        result.hasOlder = more || consumed.length < candidates.length || incomplete;
+        if (result.hasOlder) result.olderBefore = incomplete ? omittedFirstSeq : consumed.length ? Math.min(...consumed.map(record => record.firstSeq)) : undefined;
+      }
+      return JSON.stringify(result);
+    }
+    const params = new URLSearchParams(forward ? { since: String(since), limit } : before !== undefined ? { before: String(before), limit } : { tail: "1", limit });
+    const page = await this.hub.events(id, params);
     // A backward page fills from the newest event, so the budget drops the oldest ones.
     for (const event of forward ? page.items : [...page.items].reverse()) {
       let summary = eventSummary(event, fieldLimit);

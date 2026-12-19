@@ -1,6 +1,7 @@
 import { ControlError, isApprovalPolicy, isSandboxMode } from "../../model/index.ts";
 import type { ApprovalAnswers, ApprovalDecision, ApprovalPolicy, ComposerCommand, ComposerModel, ControlStartRequest, ForwardedInput, InputAdmission, InputItem, InputPromotion, PendingApproval, SandboxMode, SessionAction, SessionMeta, SourceControl, TerminalState, TurnHandle, TurnPolicy, TurnResult } from "../../model/index.ts";
 import { approvalQuestions } from "../../model/questions.ts";
+import { randomUUID } from "node:crypto";
 import { CodexObserver } from "./observer.ts";
 import { clip, mapItem, object, promptHookReply, statusFrom, string, type JsonObject } from "./mapping.ts";
 import type { JsonValue } from "./protocol/serde_json/JsonValue.ts";
@@ -97,11 +98,14 @@ export class CodexControl implements SourceControl {
   private readonly startingActions = new Set<string>();
   private readonly turnIds = new Map<string, string>();
   private readonly approvals = new Map<string, Map<string, Approval>>();
+  /** Approvals raised by local hooks rather than the app-server; the waiting HTTP request owns each one. */
+  private readonly hookApprovals = new Map<string, Map<string, { meta: PendingApproval; done: (decision: ApprovalDecision) => void }>>();
   private readonly threadPolicies = new Map<string, TurnPolicy>();
   private readonly owned = new Set<string>();
   private readonly known?: (id: string) => boolean;
   private readonly refreshTerminal?: (id: string, purpose?: "steer") => Promise<TerminalState | undefined>;
   private readonly lookup?: (id: string) => SessionMeta | undefined;
+  private readonly cancelAsyncQuestionHandler?: (id: string, requestId: string) => Promise<void>;
   private readonly defaultProbeCache = new Map<string, { value: TurnPolicy; expiresAt: number }>();
   private readonly defaultProbePending = new Map<string, Promise<TurnPolicy>>();
   private readonly ephemeralProbeThreads = new Set<string>();
@@ -118,11 +122,12 @@ export class CodexControl implements SourceControl {
    */
   private readonly recoverMs: number;
 
-  constructor(observer: CodexObserver | undefined, changed: (id: string) => void, connectGraceMs = 20_000, recoverMs = 60_000, known?: (id: string) => boolean, refreshTerminal?: CodexControl["refreshTerminal"], lookup?: (id: string) => SessionMeta | undefined) {
+  constructor(observer: CodexObserver | undefined, changed: (id: string) => void, connectGraceMs = 20_000, recoverMs = 60_000, known?: (id: string) => boolean, refreshTerminal?: CodexControl["refreshTerminal"], lookup?: (id: string) => SessionMeta | undefined, cancelAsyncQuestion?: (id: string, requestId: string) => Promise<void>) {
     this.observer = observer; this.changed = changed; this.connectGraceMs = connectGraceMs; this.recoverMs = recoverMs;
     this.known = known;
     this.refreshTerminal = refreshTerminal;
     this.lookup = lookup;
+    this.cancelAsyncQuestionHandler = cancelAsyncQuestion;
     this.inputQueue = new CodexInputQueue((method, params) => this.rpc(method, params),
       (turn, finalText) => codexTurnResult(turn as unknown as Turn, finalText), id => {
         observer?.releaseIdleControlThread(id);
@@ -285,7 +290,31 @@ export class CodexControl implements SourceControl {
       throw error;
     }
   }
-  pendingApprovals(nativeId: string): PendingApproval[] { return [...(this.approvals.get(nativeId)?.values() ?? [])].map(value => structuredClone(value.meta)); }
+  pendingApprovals(nativeId: string): PendingApproval[] { return [...(this.approvals.get(nativeId)?.values() ?? []), ...(this.hookApprovals.get(nativeId)?.values() ?? [])].map(value => structuredClone(value.meta)); }
+
+  /** Shows an approval card for a hook and resolves with the answer. Timeout and abort never accept. */
+  requestHookApproval(nativeId: string, text: string, details: string, timeoutMs: number, signal: AbortSignal): Promise<"accept" | "decline" | "timeout"> {
+    if (signal.aborted) return Promise.resolve("timeout");
+    const requestId = `hook:${randomUUID()}`;
+    return new Promise(resolve => {
+      const finish = (outcome: "accept" | "decline" | "timeout") => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", expire);
+        const requests = this.hookApprovals.get(nativeId);
+        if (!requests?.delete(requestId)) return;
+        if (!requests.size) this.hookApprovals.delete(nativeId);
+        this.changed(nativeId);
+        resolve(outcome);
+      };
+      const expire = () => finish("timeout");
+      const timer = setTimeout(expire, timeoutMs);
+      signal.addEventListener("abort", expire, { once: true });
+      const requests = this.hookApprovals.get(nativeId) ?? new Map<string, { meta: PendingApproval; done: (decision: ApprovalDecision) => void }>();
+      requests.set(requestId, { meta: { requestId, text, details, options: ["accept", "decline"], at: new Date().toISOString() }, done: decision => finish(decision === "accept" ? "accept" : "decline") });
+      this.hookApprovals.set(nativeId, requests);
+      this.changed(nativeId);
+    });
+  }
 
   private available(): CodexObserver {
     if (!this.observer?.connected()) throw new ControlError("unavailable", "Codex app-server unavailable");
@@ -610,6 +639,14 @@ export class CodexControl implements SourceControl {
     if (running && this.running.get(nativeId) === running && (!running.turnId || running.turnId === turnId)) running.interrupted = true;
   }
 
+  async cancelAsyncQuestion(nativeId: string, requestId: string): Promise<void> {
+    this.session(nativeId);
+    if (!this.cancelAsyncQuestionHandler) throw new ControlError("not_controllable", "Codex question cancellation is unavailable");
+    const meta = this.lookup?.(nativeId);
+    if (meta?.status === "running" || meta?.status === "compacting" || meta?.pendingAsyncQuestion?.turnActive) throw new ControlError("busy", "Codex question belongs to an active turn");
+    await this.cancelAsyncQuestionHandler(nativeId, requestId);
+  }
+
   async close(nativeId: string): Promise<void> {
     const observer = this.session(nativeId);
     const terminal = this.owns(nativeId) ? undefined : await this.refreshTerminal?.(nativeId);
@@ -624,6 +661,12 @@ export class CodexControl implements SourceControl {
   }
 
   async respond(nativeId: string, requestId: string, decision: ApprovalDecision, answers?: ApprovalAnswers, notes?: ApprovalAnswers): Promise<void> {
+    const hook = this.hookApprovals.get(nativeId)?.get(requestId);
+    if (hook) {
+      if (!hook.meta.options.includes(decision)) throw new ControlError("invalid", "Decision is not supported by this request");
+      hook.done(decision);
+      return;
+    }
     const observer = this.session(nativeId);
     const approval = this.approvals.get(nativeId)?.get(requestId);
     if (!approval) throw new ControlError("not_found", "Approval request is no longer pending");

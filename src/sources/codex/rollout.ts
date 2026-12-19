@@ -16,7 +16,7 @@ const HEAD = 256 * 1024;
 const FINGERPRINT_BYTES = 4 * 1024;
 export const MAX_LINE_BYTES = 8 * 1024 * 1024;
 // Bump whenever rollout summarization changes, including its mapping and accumulators.
-export const SUMMARY_FORMAT_VERSION = 6;
+export const SUMMARY_FORMAT_VERSION = 7;
 /** Consecutive records without visible progress that mark an open turn as looping. */
 export const NO_PROGRESS_RUN_LIMIT = 300;
 export interface Line { start: number; end: number; record: JsonObject }
@@ -54,6 +54,7 @@ export interface Summary {
   ownStart?: number;
   pendingAsyncQuestion?: ApprovalQuestion[];
   pendingAsyncQuestionAt?: string;
+  pendingAsyncQuestionRequestId?: string;
 }
 
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7/;
@@ -85,10 +86,13 @@ export function updateSummary(summary: Summary, record: JsonObject): void {
     if (event.role === "assistant" && event.questions?.length) {
       summary.pendingAsyncQuestion = event.questions;
       summary.pendingAsyncQuestionAt = timestamp;
+      if (event.itemId) summary.pendingAsyncQuestionRequestId = `m:${event.itemId}`;
+      else delete summary.pendingAsyncQuestionRequestId;
     }
     if (event.role === "user" && !event.injected) {
       delete summary.pendingAsyncQuestion;
       summary.pendingAsyncQuestionAt = timestamp;
+      delete summary.pendingAsyncQuestionRequestId;
     }
   }
   const recordItem = record.type === "response_item" ? payload

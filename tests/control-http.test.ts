@@ -178,6 +178,20 @@ test("approval responses route to SourceControl.respond and session interrupts r
   assert.equal((await post(`/api/sessions/${encodeURIComponent(id)}/approvals`, { requestId: 1, decision: "allow" })).status, 400);
 });
 
+test("HTTP cancel responses dismiss retained Codex questions through SourceControl", async t => {
+  const { source, store, post } = await fixture(t);
+  const handle = await source.control.start({ cwd: process.cwd(), prompt: "completed turn" });
+  await handle.done;
+  const id = `local:codex:${handle.nativeId}`;
+  const question = { question: "Which format?", options: [{ label: "JSON" }] };
+  store.upsertSession({ ...store.sessions.get(id)!, status: "waiting_approval", pendingAsyncQuestion: { questions: [question], turnActive: false, requestId: "m:question" } });
+  const calls: unknown[] = [];
+  Object.assign(source.control, { cancelAsyncQuestion: async (...args: unknown[]) => { calls.push(args); } });
+  const response = await post(`/api/sessions/${encodeURIComponent(id)}/approvals`, { requestId: "m:question", decision: "cancel" });
+  assert.equal(response.status, 204);
+  assert.deepEqual(calls, [[handle.nativeId, "m:question"]]);
+});
+
 test("HTTP close releases the native session, rejects terminal holders and applies control authorization", async t => {
   const { source, store, post, lanUrl } = await fixture(t);
   const handle = await source.control.start({ cwd: process.cwd(), prompt: "[approval] close" });

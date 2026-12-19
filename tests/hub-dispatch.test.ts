@@ -258,6 +258,27 @@ test("--sandbox and --guarded apply per-job modes with explicit options taking p
   assert.equal((await cli([...run, "--guarded", "--guarded"], { home: hub.home })).code, 2);
 });
 
+test("send --interrupt posts interrupt true and run --interrupt exits 2", async t => {
+  const hub = await fixture(t);
+  const created = await cli(["run", "--kind", "codex", "--cwd", process.cwd(), "--prompt", "first"], { home: hub.home });
+  assert.equal(created.code, 0, created.stderr);
+  const initial = hub.server.jobs.get(jobIdFrom(created.stderr));
+  assert.ok(initial.sessionId);
+  const calls: Record<string, unknown>[] = [];
+  const original = hub.server.jobs.dispatchChecked.bind(hub.server.jobs);
+  t.mock.method(hub.server.jobs, "dispatchChecked", async (input: Parameters<typeof original>[0], action?: Parameters<typeof original>[1]) => {
+    calls.push(input as Record<string, unknown>);
+    return original(input, action);
+  });
+  const result = await cli(["send", "--session", initial.sessionId!, "--prompt", "now", "--interrupt", "--no-parent", "--no-wait"], { home: hub.home });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(calls.at(-1)!.sessionId, initial.sessionId);
+  assert.equal(calls.at(-1)!.interrupt, true);
+  const rejected = await cli(["run", "--kind", "codex", "--cwd", process.cwd(), "--prompt", "x", "--interrupt"], { home: hub.home });
+  assert.equal(rejected.code, 2);
+  assert.match(rejected.stderr, /--interrupt requires send/);
+});
+
 test("missing hub exits 69 with one stderr line", async t => {
   const home = await mkdtemp(join(tmpdir(), "agenthub-dispatch-missing-"));
   t.after(() => rm(home, { recursive: true, force: true }));

@@ -39,6 +39,7 @@ export interface ClaudeOptions {
   contextWindows?: Record<string, number>;
   command?: string;
   idleMinutes?: number;
+  deepseekSettingsFile?: string;
   launch?: ClaudeControlOptions["launch"];
 }
 interface SessionState extends TaskTracking {
@@ -84,7 +85,7 @@ export class ClaudeSource implements AgentSource {
   readonly durableHistory = true;
   readonly capabilities = { liveDelta: false, status: true, control: true };
   readonly control: ClaudeControl;
-  readonly options: Required<Omit<ClaudeOptions, "launch" | "processStarts">>;
+  readonly options: Required<Omit<ClaudeOptions, "launch" | "processStarts" | "deepseekSettingsFile">>;
   private terminals: ClaudeTerminals;
   private terminalPollAt = 0;
   private machine: string;
@@ -147,7 +148,7 @@ export class ClaudeSource implements AgentSource {
       command: options.command ?? "claude",
       idleMinutes: positive(options.idleMinutes, 30, "idleMinutes"),
     };
-    this.control = new ClaudeControl({ command: this.options.command, idleMinutes: this.options.idleMinutes, launch: options.launch,
+    this.control = new ClaudeControl({ command: this.options.command, idleMinutes: this.options.idleMinutes, launch: options.launch, deepseekSettingsFile: options.deepseekSettingsFile,
       turnStarted: (id, at) => this.controlWork(() => {
         const state = this.session(id);
         if (!state.meta.lastTurnStartedAt || at > state.meta.lastTurnStartedAt) state.meta.lastTurnStartedAt = at;
@@ -210,8 +211,8 @@ export class ClaudeSource implements AgentSource {
         if (compactError !== undefined) state.meta.compactError = compactError || undefined;
         else if (status === "running") state.meta.compactError = undefined;
         if (compaction) this.controlCompaction(state, compaction, receivedAt, compactError || result?.error);
-        const { model, effort, permissionMode } = request;
-        state.meta.controlSettings = { model, effort, permissionMode };
+        const { model, effort, permissionMode, profile } = request;
+        state.meta.controlSettings = { model, effort, permissionMode, profile };
         this.save(state);
       };
       if (compaction) this.transaction(apply);

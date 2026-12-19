@@ -47,7 +47,7 @@ function parseArgs(args) {
 
     const equals = argument.indexOf("=");
     const name = argument.slice(2, equals === -1 ? undefined : equals);
-    if (name === "no-wait" || name === "no-parent" || name === "guarded" || name === "confirm-terminal") {
+    if (name === "no-wait" || name === "no-parent" || name === "guarded" || name === "confirm-terminal" || name === "interrupt") {
       if (equals !== -1 || flags.has(name)) throw new CliError(`Invalid or repeated option: --${name}`, 2);
       flags.add(name);
       continue;
@@ -300,6 +300,10 @@ async function runCommand(command, parsed) {
   }
   if (parsed.values.has("permission-mode")) body.permissionMode = requiredOption(parsed, "permission-mode");
   if (parsed.flags.has("confirm-terminal")) body.confirmTerminal = true;
+  if (parsed.flags.has("interrupt")) {
+    if (command === "run") throw new CliError("--interrupt requires send (a follow-up to an existing session)", 2);
+    body.interrupt = true;
+  }
 
   const job = await request(hub, "/api/jobs", {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
@@ -348,7 +352,7 @@ async function waitSessionCommand(args) {
 async function main() {
   const [command, ...args] = process.argv.slice(2);
   if (command === "wait-session") return waitSessionCommand(args);
-  if (!["run", "send", "wait", "cancel"].includes(command)) throw new CliError("Usage: hub-dispatch.mjs <run|send|wait|wait-session|cancel> ...", 2);
+  if (!["run", "send", "wait", "cancel"].includes(command)) throw new CliError("Usage: hub-dispatch.mjs <run|send|wait|wait-session|cancel> ... (send --interrupt sends immediately)", 2);
   if (command === "wait" || command === "cancel") {
     if (args.length !== 1 || args[0].startsWith("-")) throw new CliError(`${command} requires exactly one job ID`, 2);
     const hub = await loadHub();

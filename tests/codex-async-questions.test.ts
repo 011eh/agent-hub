@@ -113,6 +113,65 @@ test("Codex async questions appear in durable session metadata and clear on a re
   assert.equal(store.sessions.get(waiting.sessionId)?.pendingAsyncQuestion, undefined);
 });
 
+test("cancelling an idle Codex async question records a durable resolution without creating a user message", async t => {
+  const root = await mkdtemp(join(tmpdir(), "agenthub-codex-question-cancel-"));
+  const sessions = join(root, "sessions"); await mkdir(sessions);
+  const path = join(sessions, "rollout-cancel.jsonl");
+  const at = new Date().toISOString();
+  const record = (timestamp: string, type: string, payload: unknown) => JSON.stringify({ timestamp, type, payload }) + "\n";
+  const question = { question: "Which format?", options: [{ label: "JSON" }] };
+  await writeFile(path, record(at, "session_meta", { id: "thread-cancel", cwd: root }) +
+    record(at, "event_msg", { type: "task_started", turn_id: "turn-1" }) +
+    record(at, "response_item", { type: "message", id: "question-1", role: "assistant", content: [], delivery: "async", questions: [question] }) +
+    record(at, "event_msg", { type: "task_complete", turn_id: "turn-1" }));
+  const makeSource = () => new CodexSource("test", { sessionsDir: sessions, statePath: join(root, "state.sqlite"), appServerUrls: [], pollMs: 20 });
+  let source = makeSource();
+  t.after(async () => { await source.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(() => {});
+  const waiting = await waitFor(async () => (await source.listSessions()).find(meta => meta.nativeId === "thread-cancel" && meta.pendingAsyncQuestion));
+  assert.equal(waiting.pendingAsyncQuestion?.requestId, "m:question-1");
+  assert.equal(waiting.pendingAsyncQuestion?.turnActive, false);
+
+  await source.cancelAsyncQuestion("thread-cancel", "m:question-1");
+  const cancelled = await waitFor(async () => {
+    const meta = (await source.listSessions()).find(value => value.nativeId === "thread-cancel");
+    return meta?.pendingAsyncQuestion === undefined ? meta : undefined;
+  });
+  assert.equal(cancelled.status, "idle");
+  let events = await source.readEvents("thread-cancel", 0, 100);
+  const resolution = events.items.at(-1);
+  assert.equal(resolution?.type, "async_question_resolved");
+  if (resolution?.type === "async_question_resolved") assert.equal(resolution.decision, "cancel");
+  assert.equal(events.items.filter(event => event.type === "message" && event.role === "user").length, 0);
+
+  await source.stop();
+  source = makeSource();
+  await source.start(() => {});
+  const restored = (await source.listSessions()).find(value => value.nativeId === "thread-cancel");
+  assert.equal(restored?.pendingAsyncQuestion, undefined);
+  events = await source.readEvents("thread-cancel", 0, 100);
+  assert.equal(events.items.at(-1)?.type, "async_question_resolved");
+});
+
+test("an active Codex async question cannot be cancelled as an idle question", async t => {
+  const root = await mkdtemp(join(tmpdir(), "agenthub-codex-question-active-cancel-"));
+  const sessions = join(root, "sessions"); await mkdir(sessions);
+  const path = join(sessions, "rollout-active-cancel.jsonl");
+  const at = new Date().toISOString();
+  const record = (timestamp: string, type: string, payload: unknown) => JSON.stringify({ timestamp, type, payload }) + "\n";
+  const question = { question: "Which format?", options: [{ label: "JSON" }] };
+  await writeFile(path, record(at, "session_meta", { id: "thread-active-cancel", cwd: root }) +
+    record(at, "event_msg", { type: "task_started", turn_id: "turn-1" }) +
+    record(at, "response_item", { type: "message", id: "question-active", role: "assistant", content: [], delivery: "async", questions: [question] }));
+  const source = new CodexSource("test", { sessionsDir: sessions, statePath: join(root, "state.sqlite"), appServerUrls: [], pollMs: 20, debug: () => {} });
+  t.after(async () => { await source.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(() => {});
+  const waiting = await waitFor(async () => (await source.listSessions()).find(meta => meta.nativeId === "thread-active-cancel" && meta.pendingAsyncQuestion));
+  assert.equal(waiting.pendingAsyncQuestion?.turnActive, true);
+  await assert.rejects(source.cancelAsyncQuestion("thread-active-cancel", "m:question-active"), { code: "busy" });
+  assert.equal((await source.readEvents("thread-active-cancel", 0, 100)).items.some(event => event.type === "async_question_resolved"), false);
+});
+
 test("unanswered questions expire by their own age, except while a turn is active", async t => {
   const root = await mkdtemp(join(tmpdir(), "agenthub-codex-question-expiry-"));
   const sessions = join(root, "sessions"); await mkdir(sessions);
