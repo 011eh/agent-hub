@@ -253,10 +253,15 @@ test("completion waves stay consumed while kind, machine, search and recent filt
     await row.waitFor();
     await assertNoWave();
 
+    const clear = page.getByRole("button", { name: "Clear search", exact: true });
+    await expect(clear).toHaveCount(0);
     await page.locator(".sidebar-search input").fill("does-not-match");
     await row.waitFor({ state: "detached" });
-    await page.locator(".sidebar-search input").fill("");
+    await clear.click();
     await row.waitFor();
+    await expect(page.locator(".sidebar-search input")).toHaveValue("");
+    await expect(page.locator(".sidebar-search input")).toBeFocused();
+    await expect(clear).toHaveCount(0);
     await assertNoWave();
 
     await page.locator(".sidebar-heading .segmented").getByRole("button", { name: "Recent", exact: true }).click();

@@ -133,6 +133,25 @@ test("native async question-only messages remain visible, deduplicate tool copie
   assert.equal(groupBlocks(replay.blocks).filter(row => row.blocks.some(block => block.k === "msg" && block.questions?.length)).length, 1);
 });
 
+test("cancelled async questions stay resolved through replay and compaction", () => {
+  const questions = [{ question: "Choose a format", options: [{ label: "JSON" }] }];
+  const ask = event(1, { type: "message", role: "assistant", itemId: "ask-1", text: "", delivery: "async", questions });
+  const cancelled = event(2, { type: "async_question_resolved", requestId: "m:ask-1", decision: "cancel" });
+  let timeline = applyEvents(emptyTimeline(), [ask, cancelled]);
+  assert.equal(pendingAsyncQuestion(timeline.blocks), undefined);
+  assert.equal(timeline.blocks[0].questionDecision, "cancel");
+  const nextAsk = event(3, { type: "message", role: "assistant", itemId: "ask-2", text: "", delivery: "async", questions });
+  timeline = applyEvents(timeline, [nextAsk]);
+  assert.equal(pendingAsyncQuestion(timeline.blocks)?.key, "m:ask-2");
+  assert.equal(timeline.blocks.length, 2);
+
+  const many = Array.from({ length: 5001 }, (_, index) => event(index + 4, { type: "message_delta", itemId: "later", text: "." }));
+  const compact = applyEvents(timeline, many);
+  const replay = applyEvents(emptyTimeline(), [...compact.events.values()]);
+  assert.equal(replay.blocks.find(block => block.k === "msg" && block.questionRequestId === "m:ask-1")?.questionDecision, "cancel");
+  assert.equal(pendingAsyncQuestion(replay.blocks)?.key, "m:ask-2");
+});
+
 test("Codex async free-text replies share the question card while later prompts and attachments stay visible", () => {
   const question = "你说的特效是哪一种？";
   const call = event(1, { type: "tool_call", name: "request_user_input_async", callId: "ask", input: { questions: [{ title: question, options: ["状态点跳动"] }] } });

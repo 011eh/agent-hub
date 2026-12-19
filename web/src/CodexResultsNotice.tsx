@@ -70,8 +70,13 @@ function CodexResults({ session, continueDisabledReason, dismissDisabledReason, 
   const summary = locale === "zh" ? `${results.length} 个委派结果待收取` :
     `${results.length} delegated ${results.length === 1 ? "result" : "results"} ready`;
   return <section className={compact ? "sc-codex-results" : "codex-results-notice"} aria-label={t.uncollectedCodexResults} role="status">
-    {compact ? <span className={error ? "sc-line codex-results-error" : "sc-line sc-warning"}
-      role={error ? "alert" : undefined} title={error || summary}>{error || summary}</span> :
+    {compact ? <>
+      <span className={error ? "sc-line codex-results-error" : "sc-line sc-warning"}
+        role={error ? "alert" : undefined} title={error || summary}>{error || summary}</span>
+      {results.map(result => result.nativeId && <CopyButton key={result.job} value={result.nativeId}
+        accessibleLabel={`${text.copySessionId} · ${result.tag || result.job}`}
+        title={`${text.copySessionId}\n${result.nativeId}`} />)}
+    </> :
       <div className="codex-results-summary"><Icon name="alert" size={14} /><strong>{t.uncollectedCodexResults}</strong>
         <ul>{results.map(result => {
           const label = result.source === "hub" && result.state === "completed" ? t.jobResultCompleted

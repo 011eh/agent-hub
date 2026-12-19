@@ -99,50 +99,62 @@ const sections = [
   { id: "settings-section-session-list", label: t.sessionList },
   { id: "settings-section-security", label: t.securityNodes },
   { id: "settings-section-readonly", label: t.readOnlyInfo },
+  // Not a setting of the selected machine, so it comes last and is set apart in the list.
+  { id: "settings-section-browser", label: t.thisBrowser },
 ] as const;
 type SectionId = typeof sections[number]["id"];
 
-export function BrowserPreferences() {
+function BrowserPreferences() {
   const soundReminders = useSoundReminders();
   const [soundUnavailable, setSoundUnavailable] = useState(false);
   const fontSize = useFontSize();
   const fontLabels: Record<FontSize, string> = { small: t.fontSizeSmall, standard: t.fontSizeStandard, large: t.fontSizeLarge };
-  return <div className="settings-local-preferences" role="group" aria-label={t.browserPreferences}>
-    <div className="settings-local-preference-row">
-      <label htmlFor="settings-font-size">{t.fontSize}</label>
-      <select id="settings-font-size" className="settings-input" value={fontSize} onChange={event => setFontSize(event.target.value as FontSize)}>
-        {fontSizes.map(value => <option key={value} value={value}>{fontLabels[value]}</option>)}
-      </select>
+  return <div id="settings-section-browser" className="system-section settings-local-preferences" role="group" aria-label={t.browserPreferences}>
+    <div className="system-section-heading">
+      <h2>{t.browserPreferences}</h2>
     </div>
-    <p className="system-secondary settings-hint">{t.fontSizeHint}</p>
-    <div className="settings-local-preference-row">
-      <label htmlFor="settings-activity-detail">{text.activityDetail}</label>
-      <ActivityDetailSelect id="settings-activity-detail" />
+    <p className="system-secondary system-note">{t.browserPreferencesHint}</p>
+    <div className="settings-local-grid">
+      <div className="settings-local-preference">
+        <div className="settings-local-preference-row">
+          <label htmlFor="settings-font-size">{t.fontSize}</label>
+          <select id="settings-font-size" className="settings-input" value={fontSize} onChange={event => setFontSize(event.target.value as FontSize)}>
+            {fontSizes.map(value => <option key={value} value={value}>{fontLabels[value]}</option>)}
+          </select>
+        </div>
+        <p className="system-secondary settings-hint">{t.fontSizeHint}</p>
+      </div>
+      <div className="settings-local-preference">
+        <div className="settings-local-preference-row">
+          <label htmlFor="settings-activity-detail">{text.activityDetail}</label>
+          <ActivityDetailSelect id="settings-activity-detail" />
+        </div>
+        <p className="system-secondary settings-hint">{t.activityDetailHint}</p>
+      </div>
+      <div className="settings-local-preference">
+        <div className="settings-local-preference-row">
+          <label className="settings-checkbox" htmlFor="settings-sound-reminders">
+            <input id="settings-sound-reminders" type="checkbox" checked={soundReminders}
+              aria-describedby="settings-sound-reminders-hint"
+              onChange={event => {
+                setSoundReminders(event.target.checked);
+                setSoundUnavailable(false);
+              }} />
+            <span>{t.soundReminders}</span>
+          </label>
+          <button type="button" className="text-button" onClick={async () => setSoundUnavailable(!(await previewSound("completion")))}>
+            {t.previewCompletionSound}
+          </button>
+          <button type="button" className="text-button" onClick={async () => setSoundUnavailable(!(await previewSound("approval")))}>
+            {t.previewApprovalSound}
+          </button>
+        </div>
+        <p id="settings-sound-reminders-hint" className="system-secondary settings-hint">{t.soundRemindersHint}</p>
+        {soundUnavailable && <p className="settings-error" role="status">{t.soundUnavailable}</p>}
+      </div>
     </div>
-    <p className="system-secondary settings-hint">{t.activityDetailHint}</p>
-    <div className="settings-local-preference-row settings-sound-reminders">
-      <label className="settings-checkbox" htmlFor="settings-sound-reminders">
-        <input id="settings-sound-reminders" type="checkbox" checked={soundReminders}
-          aria-describedby="settings-sound-reminders-hint"
-          onChange={event => {
-            setSoundReminders(event.target.checked);
-            setSoundUnavailable(false);
-          }} />
-        <span>{t.soundReminders}</span>
-      </label>
-      <button type="button" className="text-button" onClick={async () => setSoundUnavailable(!(await previewSound("completion")))}>
-        {t.previewCompletionSound}
-      </button>
-      <button type="button" className="text-button" onClick={async () => setSoundUnavailable(!(await previewSound("approval")))}>
-        {t.previewApprovalSound}
-      </button>
-    </div>
-    <p id="settings-sound-reminders-hint" className="system-secondary settings-hint">{t.soundRemindersHint}</p>
-    {soundUnavailable && <p className="system-secondary settings-hint" role="status">{t.soundUnavailable}</p>}
-    <p className="system-secondary settings-hint">{t.browserPreferencesHint}</p>
   </div>;
 }
-
 /** Same-size round swatches: "default" (empty value, assigned by the hub) and a few distinct colors. */
 function ColorPicker({ id, label, value, auto, invalid, onChange }: { id: string; label: string; value: string; auto: string; invalid?: boolean; onChange: (value: string) => void }) {
   const options = value && !pickerColors.includes(value) ? [...pickerColors, value] : pickerColors;
@@ -243,6 +255,11 @@ function TestButton({ path, url, token, name }: { path: string; url: string; tok
   </span>;
 }
 
+/** The name the hub gives a peer added without one (barring a suffix for duplicates). */
+function urlHost(url: string): string {
+  try { return new URL(url.trim()).hostname.replace(/^\[|\]$/g, "").replace(/:+/g, "-"); } catch { return ""; }
+}
+
 const emptyAdd = { name: "", url: "", token: "", label: "", color: "", icon: "" };
 
 function AddPeerForm({ paths, onSaved }: { paths: SettingsPaths; onSaved: (view: SettingsView) => void }) {
@@ -268,12 +285,12 @@ function AddPeerForm({ paths, onSaved }: { paths: SettingsPaths; onSaved: (view:
   return <form className="peer-form" noValidate aria-label={t.addPeer} onSubmit={event => { event.preventDefault(); if (!saving) void submit(); }}>
     <fieldset disabled={saving}>
       <div className="settings-grid">
-        {input("name", t.peerName, t.peerNameHint, { autoFocus: true })}
+        {input("name", t.peerName, t.peerNameHint, { autoFocus: true, placeholder: urlHost(draft.url) })}
         {input("url", t.peerUrl, t.peerUrlHint, { placeholder: "http://192.168.1.20:4711", inputMode: "url" })}
         {input("token", t.peerToken, t.peerTokenHint, { type: "password", autoComplete: "new-password" })}
         {input("label", t.peerLabel, undefined)}
         <Field id="peer-add-color" label={t.machineColor} hint={t.machineColorHint} error={errors.color}>
-          <ColorPicker id="peer-add-color" label={t.machineColor} value={draft.color} auto={defaultMachineColor(draft.name.trim())} invalid={Boolean(errors.color)} onChange={color => setDraft(value => ({ ...value, color }))} />
+          <ColorPicker id="peer-add-color" label={t.machineColor} value={draft.color} auto={defaultMachineColor(draft.name.trim() || urlHost(draft.url))} invalid={Boolean(errors.color)} onChange={color => setDraft(value => ({ ...value, color }))} />
         </Field>
         <Field id="peer-add-icon" label={t.machineIcon} hint={t.peerIconHint} error={errors.icon}>
           <IconPicker id="peer-add-icon" label={t.machineIcon} value={draft.icon} fallback="" invalid={Boolean(errors.icon)} onChange={icon => setDraft(value => ({ ...value, icon }))} />
@@ -512,7 +529,6 @@ export function SettingsPanel({ paths, view, shownAs, onSaved }: { paths: Settin
       </section>
       <section id="settings-section-session-list" className="system-section" aria-labelledby="settings-session-list">
         <div className="system-section-heading"><h2 id="settings-session-list">{t.sessionList}</h2></div>
-        <p className="system-secondary system-note">{t.machineSettingsHint} {editable ? t.editableHint : t.noConfigFile}</p>
         <fieldset disabled={!editable || save.kind === "saving"}>
           <div className="settings-grid">
             <Field id="settings-stalled" label={t.stalled} hint={t.stalledHint} error={errors.codexStalledMinutes}>
@@ -544,7 +560,6 @@ export function SettingsPanel({ paths, view, shownAs, onSaved }: { paths: Settin
     </form>
     <section id="settings-section-security" className="system-section settings-security" aria-labelledby="settings-security">
       <div className="system-section-heading"><h2 id="settings-security">{t.securityNodes}</h2></div>
-      <p className="system-secondary system-note">{t.machineSettingsHint} {editable ? t.editableHint : t.noConfigFile}</p>
       {draft.lanControl !== undefined && <fieldset disabled={!editable || save.kind === "saving"}>
         <Field id="settings-lan-control" label={t.lanControl} hint={t.lanControlHint} error={errors["control.lan"]}>
           <label className="settings-checkbox"><input form="settings-runtime-form" id="settings-lan-control" type="checkbox" checked={draft.lanControl} aria-describedby={describedBy("settings-lan-control", "control.lan")} onChange={event => update({ lanControl: event.target.checked })} /><span>{t.peerEnabled}</span></label>
@@ -572,6 +587,7 @@ export function SettingsPanel({ paths, view, shownAs, onSaved }: { paths: Settin
         <ReadOnlyRow label={t.webRoot} env={env.webRoot}><code>{readOnly.webRoot}</code></ReadOnlyRow>
       </dl>
     </details>
+    <BrowserPreferences />
     </div>
     <div className={`settings-actions settings-save-bar ${dirty ? "is-dirty" : ""}`}>
       <button type="submit" form="settings-runtime-form" className="settings-save" disabled={!dirty || !editable || save.kind === "saving"}>{save.kind === "saving" ? t.saving : t.save}</button>
@@ -583,5 +599,8 @@ export function SettingsPanel({ paths, view, shownAs, onSaved }: { paths: Settin
 }
 
 export function SettingsLoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
-  return <section className="system-section settings-load-error" role="status"><p>{message}</p><button type="button" className="text-button" onClick={onRetry}>{text.retry}</button></section>;
+  return <div className="system-stack">
+    <section className="system-section settings-load-error" role="status"><p>{message}</p><button type="button" className="text-button" onClick={onRetry}>{text.retry}</button></section>
+    <BrowserPreferences />
+  </div>;
 }

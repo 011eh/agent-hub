@@ -8,8 +8,17 @@ import "./messageAttachments.css";
 
 export { messageAttachments } from "./sessionSends";
 
-export interface MessageImage { src: string; alt?: string }
+export interface MessageImage { src: string; alt?: string; file?: string }
 export interface MessageFile { name: string; path: string }
+
+// A file shown as a thumbnail needs no name chip; the chip returns if the thumbnail fails to load.
+export function useFileChips(files: MessageFile[] = [], images: MessageImage[] = []) {
+  const [failed, setFailed] = useState<Set<string>>(() => new Set());
+  return {
+    chips: files.filter(file => !images.some(image => image.file === file.path && !failed.has(image.src))),
+    onImageFailure: (src: string) => setFailed(value => value.has(src) ? value : new Set(value).add(src)),
+  };
+}
 
 function useAttachmentSrc(src: string, enabled = true) {
   const [loaded, setLoaded] = useState<{ path: string; url?: string; failed?: boolean }>();
@@ -194,16 +203,19 @@ function MessageThumbnail({ image, index, onOpen, onFailure }: { image: MessageI
   </button>;
 }
 
-export function MessageImages({ images = [] }: { images?: MessageImage[] }) {
+export function MessageImages({ images = [], onFailure }: { images?: MessageImage[]; onFailure?: (src: string) => void }) {
   const [viewer, setViewer] = useState<number>();
-  const [failed, setFailed] = useState<Set<number>>(() => new Set());
+  const [failed, setFailed] = useState<Set<string>>(() => new Set());
   if (!images.length) return null;
-  const visible = images.flatMap((image, index) => failed.has(index) ? [] : [{ image, index }]);
-  const markFailed = (index: number) => setFailed(value => value.has(index) ? value : new Set(value).add(index));
+  const visible = images.flatMap((image, index) => failed.has(image.src) ? [] : [{ image, index }]);
+  const markFailed = (src: string) => {
+    setFailed(value => value.has(src) ? value : new Set(value).add(src));
+    onFailure?.(src);
+  };
   const viewerImages = visible.map(value => value.image);
   const viewerInitial = viewer === undefined ? -1 : visible.findIndex(value => value.index === viewer);
   return <>
-    <div className="message-images">{visible.map(({ image, index }) => <MessageThumbnail key={index} image={image} index={index} onOpen={() => setViewer(index)} onFailure={() => markFailed(index)} />)}</div>
+    <div className="message-images">{visible.map(({ image, index }) => <MessageThumbnail key={index} image={image} index={index} onOpen={() => setViewer(index)} onFailure={() => markFailed(image.src)} />)}</div>
     {viewerInitial >= 0 ? <ImageViewer images={viewerImages} initial={viewerInitial} onClose={() => setViewer(undefined)} /> : null}
   </>;
 }

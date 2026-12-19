@@ -16,7 +16,7 @@ import type { IconName } from "./icons";
 import { compactTool, failedTool, stripTerminalControls, toolCommand, toolKind, toolPath, toolQualifier } from "./toolRows";
 import { shortenPath, type PathRoots } from "./toolPaths";
 import { ApprovalRequest, RewindFilesButton } from "./ControlUI";
-import { messageAttachments, MessageFiles, MessageImages } from "./MessageAttachments";
+import { messageAttachments, MessageFiles, MessageImages, useFileChips } from "./MessageAttachments";
 import { TaskContext } from "./TaskContext";
 import { TaskRow } from "./TaskUI";
 import type { ActivityDetail } from "./activityDetail";
@@ -346,6 +346,7 @@ const MessageBlock = memo(function MessageBlock({ block, views, onLayoutChange }
   const attachments = user ? messageAttachments({ text: block.text, files: block.files, images: block.images,
     sessionId: session?.sessionId, cwd: session?.cwd,
     clientRequestId: block.key.startsWith("send:") ? block.key.slice(5) : undefined }) : { files: block.files, images: block.images };
+  const { chips, onImageFailure } = useFileChips(attachments.files, attachments.images);
   const hookFeedback = isHookFeedback(block);
   useLayoutEffect(() => {
     if (!user || !body.current) return;
@@ -374,7 +375,7 @@ const MessageBlock = memo(function MessageBlock({ block, views, onLayoutChange }
     const context = block.text.trim() === generated ? "" : block.text.replace(generated, "").trim();
     return <>
       {context ? <article className="timeline-block message message-assistant"><Markdown value={context} /></article> : null}
-      <ApprovalRequest requestId={block.key} value="" questions={block.questions} answers={block.answers} resolved={!!block.answers} decision={block.answers ? "accept" : undefined} asynchronous><Timestamp ts={block.ts} /></ApprovalRequest>
+      <ApprovalRequest requestId={block.questionRequestId ?? block.key} value="" questions={block.questions} answers={block.answers} resolved={!!block.answers || !!block.questionDecision} decision={block.questionDecision ?? (block.answers ? "accept" : undefined)} asynchronous><Timestamp ts={block.ts} /></ApprovalRequest>
     </>;
   }
   if (!hasVisibleText(shown) && !attachments.images?.length && !attachments.files?.length) return null;
@@ -382,10 +383,10 @@ const MessageBlock = memo(function MessageBlock({ block, views, onLayoutChange }
     <article className={`timeline-block message message-${block.role}${hookFeedback ? " hook-feedback" : ""}`} aria-label={hookFeedback ? labels.hookFeedback : undefined}>
       <div ref={bubble} className={`message-main ${user && long && !expanded ? "message-collapsed" : ""}`}>
         {hookFeedback ? <div className="hook-feedback-heading">{labels.hookFeedback}</div> : null}
-        <MessageImages images={attachments.images} />
+        <MessageImages images={attachments.images} onFailure={onImageFailure} />
         {block.role === "assistant" ? <Markdown value={block.text} /> : <p ref={body} className="message-text">{shown}</p>}
         {user && long ? <button className="message-expand text-button" aria-expanded={expanded} onClick={toggle}>{expanded ? text.collapse : text.more}</button> : null}
-        {user ? <MessageFiles files={attachments.files} /> : null}
+        {user ? <MessageFiles files={chips} /> : null}
       </div>
       {block.role !== "system" ? <div className="message-meta"><MessageTime ts={block.ts} /><CopyButton value={block.text} />{user && block.key.startsWith("m:") ? <RewindFilesButton itemId={block.key.slice(2)} /> : null}</div> : null}
     </article>

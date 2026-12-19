@@ -99,19 +99,20 @@ function fileImageSrc(path: string, context: MessageAttachmentContext): string |
   return params.size > 1 ? `/api/files/image?${params}` : undefined;
 }
 
-export function composerImages(tokens: ComposerToken[], context: MessageAttachmentContext = {}): { src: string; alt?: string }[] {
+// `file` is the path of the file reference a preview stands for.
+export function composerImages(tokens: ComposerToken[], context: MessageAttachmentContext = {}): { src: string; alt?: string; file?: string }[] {
   return tokens.flatMap(token => {
     const item = token.item;
     if (item?.type !== "image" && (item?.type !== "file" || !imageFile.test(item.path))) return [];
     const src = token.src ?? (item.type === "image" ? inputItemToken(item, token.id).src : undefined) ?? fileImageSrc(item.path, context);
-    return src ? [{ src, ...(item.type === "file" ? { alt: item.name } : {}) }] : [];
+    return src ? [{ src, ...(item.type === "file" ? { alt: item.name, file: item.path } : {}) }] : [];
   });
 }
 
 export function messageAttachments({ text, files = [], images = [], tokens = [], ...context }: MessageAttachmentContext & {
   text: string;
   files?: { name: string; path: string }[];
-  images?: { src: string; alt?: string }[];
+  images?: { src: string; alt?: string; file?: string }[];
   tokens?: ComposerToken[];
 }) {
   const attachments = [...files];
@@ -141,13 +142,14 @@ export function messageAttachments({ text, files = [], images = [], tokens = [],
   for (const file of attachments) {
     if (!imageFile.test(file.path)) continue;
     const src = fileImageSrc(file.path, context);
-    const included = previews.some(image => {
-      if (image.src === src || sameFile(image.src, file.path)) return true;
+    const included = previews.findIndex(image => {
+      if (image.src === src || sameFile(image.src, file.path) || image.file && sameFile(image.file, file.path)) return true;
       if (!image.src.startsWith("/api/files/image?")) return false;
       const path = new URLSearchParams(image.src.split("?")[1]).get("path");
       return path !== null && sameFile(path, file.path);
     });
-    if (src && !included) previews.push({ src, alt: file.name });
+    if (included >= 0) previews[included] = { ...previews[included]!, file: file.path };
+    else if (src) previews.push({ src, alt: file.name, file: file.path });
   }
   return { files: attachments, images: previews };
 }
@@ -157,13 +159,18 @@ function inputFiles({ job, send }: Input, includeSkills = false) {
   return items.flatMap(item => item.type === "file" || includeSkills && item.type === "skill" ? [{ name: item.name, path: item.path }] : []);
 }
 
+// Claude stores a slash command's name and arguments apart, so the whitespace typed between them
+// (often a newline) comes back from the transcript as a single space.
+const commandText = (text: string) => text.trim().replace(/^(\/[^\s/]+)\s+/, "$1 ");
+
 function matchesInputText(block: UserMessage, prompt: string, files: NonNullable<UserMessage["files"]>) {
   const native = block.files;
   if (native?.length && (native.length !== files.length || native.some((file, i) => !sameDirectory(file.path, files[i]!.path)))) return false;
-  if (block.text.trim() === prompt) return true;
+  const expected = commandText(prompt);
+  if (commandText(block.text) === expected) return true;
   if (!files.length) return false;
   const stripped = withoutFileMentions(block.text, files);
-  if (stripped.trim() !== prompt) return false;
+  if (commandText(stripped) !== expected) return false;
   // Older Claude transcripts can carry file paths only in trailing @mentions.
   const mentions = block.text.slice(stripped.length).split("\n").map(line => line.trim()).filter(Boolean);
   return mentions.length === files.length && mentions.every((line, i) => {

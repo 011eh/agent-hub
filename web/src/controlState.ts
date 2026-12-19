@@ -1,4 +1,4 @@
-import type { ApprovalPolicy, ComposerConfiguration, ComposerModel, ComposerSettings, InputItem, Job, JobKind, MachineMeta, SessionMeta } from "./model";
+import type { ApprovalPolicy, ClaudeProfile, ComposerConfiguration, ComposerModel, ComposerSettings, InputItem, Job, JobKind, MachineMeta, SessionMeta } from "./model";
 import { isApprovalPolicy, isSandboxMode } from "./model.ts";
 import { attachmentText as a, composerText as c, controlText as t } from "./strings.ts";
 import { readPreference, savePreference } from "./utils.ts";
@@ -127,10 +127,12 @@ export const rulesPolicy: ApprovalPolicy = { granular: {
 export function requestSettings(kind: string, settings: ComposerSettings): ComposerSettings {
   if (kind === "agy") return {};
   const { model, effort, approvalPolicy, sandbox, permissionMode } = settings;
+  const deepseek = kind === "claude" && settings.profile === "deepseek";
   return {
-    ...(model !== undefined ? { model } : {}), ...(effort !== undefined ? { effort } : {}),
+    ...(!deepseek && model !== undefined ? { model } : {}), ...(effort !== undefined ? { effort } : {}),
     ...(kind === "codex" ? { ...(approvalPolicy !== undefined ? { approvalPolicy } : {}), ...(sandbox !== undefined ? { sandbox } : {}) }
       : permissionMode !== undefined ? { permissionMode } : {}),
+    ...(deepseek ? { profile: "deepseek" } : {}),
   };
 }
 
@@ -165,16 +167,19 @@ export function lastAgent(): JobKind {
   return kind === "claude" ? kind : "codex";
 }
 
-export function newConversationHash(cwd = "", kind = lastAgent(), machine?: string): string {
-  return withMachineQuery(`#/new?cwd=${encodeURIComponent(cwd)}&kind=${kind}`, machine);
+export function newConversationHash(cwd = "", kind = lastAgent(), machine?: string, profile?: ClaudeProfile): string {
+  const query = `#/new?cwd=${encodeURIComponent(cwd)}&kind=${kind}${kind === "claude" && profile === "deepseek" ? "&profile=deepseek" : ""}`;
+  return withMachineQuery(query, machine);
 }
 
-export function newConversationFromHash(hash: string): { cwd: string; kind: JobKind; machine?: string } | undefined {
+export function newConversationFromHash(hash: string): { cwd: string; kind: JobKind; machine?: string; profile?: ClaudeProfile } | undefined {
   if (!/^#\/new(?:\?|$)/.test(hash)) return undefined;
   const params = new URLSearchParams(hash.split("?")[1]);
   const kind = params.get("kind");
   const machine = params.get("machine");
-  return { cwd: params.get("cwd") ?? "", kind: kind === "claude" ? kind : "codex", ...(machine ? { machine } : {}) };
+  const resolvedKind = kind === "claude" ? kind : "codex";
+  const profile = resolvedKind === "claude" && params.get("profile") === "deepseek" ? "deepseek" : undefined;
+  return { cwd: params.get("cwd") ?? "", kind: resolvedKind, ...(machine ? { machine } : {}), ...(profile ? { profile } : {}) };
 }
 
 export function directoryName(cwd: string): string {

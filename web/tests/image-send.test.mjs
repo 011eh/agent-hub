@@ -205,8 +205,7 @@ for (const first of [false, true]) for (const typed of [false, true]) test(`imag
   assert.deepEqual(submitted.items ?? [], typed ? [] : [{ type: "file", path: file.path, name: file.name }]);
   const bubble = page.locator(".message-user").last(), images = bubble.locator(".message-images img");
   const visibleReference = async () => {
-    await expect(bubble.locator(".message-file")).toHaveText(file.name);
-    await expect(bubble.locator(".message-file")).toHaveAttribute("title", file.path);
+    await expect(bubble.locator(".message-file")).toHaveCount(0);
     await expect(bubble.locator(".message-text")).toHaveText(prompt);
     await expect(images).toHaveCount(1);
     await expect.poll(() => images.evaluateAll(images => images.length === 1 && images[0].complete && images[0].naturalWidth === 320)).toBe(true);
@@ -289,8 +288,8 @@ test("SVG and BMP file references authenticate thumbnails and the image viewer",
   const files = referenceFiles.slice(1, 3).map(({ path, name }) => ({ path, name }));
   hub.emit(hub.id, { type: "message", role: "user", itemId: "authenticated-image-files", text: "Review the files", files });
   const bubble = page.locator(".message-user").last(), images = bubble.locator(".message-images img");
-  await expect(bubble.locator(".message-file")).toHaveText(files.map(file => file.name));
   await expect(images).toHaveCount(2);
+  await expect(bubble.locator(".message-file")).toHaveCount(0);
   await expect.poll(() => images.evaluateAll(images => images.length === 2 && images.every(image => image.complete && image.naturalWidth > 0))).toBe(true);
   for (const image of await images.all()) await expect(image).toHaveAttribute("loading", "lazy");
   await bubble.getByRole("button", { name: "查看图片 1", exact: true }).click();

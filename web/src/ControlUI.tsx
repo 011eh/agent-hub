@@ -187,7 +187,7 @@ function DeliveryProvider({ session, allowed, online, local, remoteAllowed, mode
     if (!board) return pendingAsyncQuestion(timeline.blocks, delivery.echoes);
     // The board only reads previews. A cached transcript may be missing or from an older turn.
     const questions = session.pendingAsyncQuestion?.questions;
-    return questions?.length ? { key: JSON.stringify([session.lastPromptAt, questions]), questions } : undefined;
+    return questions?.length ? { key: session.pendingAsyncQuestion?.requestId ?? JSON.stringify([session.lastPromptAt, questions]), questions } : undefined;
   }, [board, session.lastPromptAt, session.pendingAsyncQuestion, timeline.blocks, delivery.echoes]);
   const asyncSubmissionIds = useRef(new Map<string, string>());
   const [terminalAnswer, setTerminalAnswer] = useState<{ requestId: string; answers: ApprovalAnswers; notes?: ApprovalAnswers }>();
@@ -205,37 +205,46 @@ function DeliveryProvider({ session, allowed, online, local, remoteAllowed, mode
   }, [session.sessionId]);
   const respondAsync = async (requestId: string, decision: ApprovalDecision, answers?: ApprovalAnswers, notes?: ApprovalAnswers, confirmed = false) => {
     const requests = inFlight.current;
-    if (decision !== "accept" || !answers || !asyncQuestion || asyncQuestion.key !== requestId || asyncDisabledReason || requests.has(requestId) || approvals.answered.has(requestId)) return;
-    if (!asyncQuestion.questions.every(question => answers[question.question]?.trim())) return;
-    if (!confirmed && terminalNeedsConfirmation(session)) {
-      setTerminalAnswer({ requestId, answers, notes });
+    if ((decision !== "accept" && decision !== "cancel") || !asyncQuestion || asyncQuestion.key !== requestId || asyncDisabledReason || requests.has(requestId) || approvals.answered.has(requestId)) return;
+    if (decision === "accept" && (!answers || !asyncQuestion.questions.every(question => answers[question.question]?.trim()))) return;
+    if (decision === "cancel" && (session.status === "running" || session.status === "compacting" || session.pendingAsyncQuestion?.turnActive === true)) return;
+    if (decision === "accept" && !confirmed && terminalNeedsConfirmation(session)) {
+      setTerminalAnswer({ requestId, answers: answers!, notes });
       return;
     }
     requests.add(requestId);
     setAnswering(new Set(requests));
     setErrors(value => ({ ...value, [requestId]: "" }));
-    const prompt = asyncQuestion.questions.map(question => [question.question, answers[question.question], notes?.[question.question]].filter(Boolean).join("\n")).join("\n\n");
-    const submissionKey = `${session.sessionId}\n${requestId}\n${prompt}`;
-    const previousSubmission = asyncSubmissionIds.current.get(submissionKey);
-    const submissionId = previousSubmission ?? newClientId();
-    asyncSubmissionIds.current.set(submissionKey, submissionId);
-    const optimistic: Job = { id: submissionId, sessionId: session.sessionId, kind: session.kind as Job["kind"], state: "queued", prompt, attempts: 0, createdAt: new Date().toISOString() };
-    setSends(value => value.some(send => send.id === submissionId) ? value : [...value, { id: submissionId, job: optimistic, baseSeq: timeline.lastSeq,
-      baseMessageKeys: timeline.blocks.filter(block => block.k === "msg" && block.role === "user").map(block => block.key), queued: false, tokens: [] }]);
     try {
-      if (session.status === "running" || session.pendingAsyncQuestion?.turnActive) {
-        await controlApi<void>(`/api/sessions/${encodeURIComponent(session.sessionId)}/steer`, { method: "POST", body: JSON.stringify({ prompt }) });
+      if (decision === "cancel") {
+        await controlApi<void>(`/api/sessions/${encodeURIComponent(session.sessionId)}/approvals`, { method: "POST", body: JSON.stringify({ requestId, decision }) });
       } else {
-        const prior = previousSubmission ? (await controlApi<Job[]>("/api/jobs?limit=100")).find(job => job.clientRequestId === submissionId && job.sessionId === session.sessionId) : undefined;
-        const job = prior ?? await createJob({ sessionId: session.sessionId, prompt, clientRequestId: submissionId, ...(confirmed || session.terminal?.state === "open" ? { confirmTerminal: true } : {}) });
-        if (prior) recordJob(prior);
-        setSends(value => value.map(send => send.id === submissionId ? { ...send, jobId: job.id, job: matchSendJob({ ...send, jobId: job.id }, catalog.value.jobs) ?? job } : send));
-        if (session.kind === "codex" && session.terminal?.holder === "other") setAsyncForkJobId(job.id);
+        const prompt = asyncQuestion.questions.map(question => [question.question, answers![question.question], notes?.[question.question]].filter(Boolean).join("\n")).join("\n\n");
+        const submissionKey = `${session.sessionId}\n${requestId}\n${prompt}`;
+        const previousSubmission = asyncSubmissionIds.current.get(submissionKey);
+        const submissionId = previousSubmission ?? newClientId();
+        asyncSubmissionIds.current.set(submissionKey, submissionId);
+        const optimistic: Job = { id: submissionId, sessionId: session.sessionId, kind: session.kind as Job["kind"], state: "queued", prompt, attempts: 0, createdAt: new Date().toISOString() };
+        setSends(value => value.some(send => send.id === submissionId) ? value : [...value, { id: submissionId, job: optimistic, baseSeq: timeline.lastSeq,
+          baseMessageKeys: timeline.blocks.filter(block => block.k === "msg" && block.role === "user").map(block => block.key), queued: false, tokens: [] }]);
+        try {
+          if (session.status === "running" || session.pendingAsyncQuestion?.turnActive) {
+            await controlApi<void>(`/api/sessions/${encodeURIComponent(session.sessionId)}/steer`, { method: "POST", body: JSON.stringify({ prompt }) });
+          } else {
+            const prior = previousSubmission ? (await controlApi<Job[]>("/api/jobs?limit=100")).find(job => job.clientRequestId === submissionId && job.sessionId === session.sessionId) : undefined;
+            const job = prior ?? await createJob({ sessionId: session.sessionId, prompt, clientRequestId: submissionId, ...(confirmed || session.terminal?.state === "open" ? { confirmTerminal: true } : {}) });
+            if (prior) recordJob(prior);
+            setSends(value => value.map(send => send.id === submissionId ? { ...send, jobId: job.id, job: matchSendJob({ ...send, jobId: job.id }, catalog.value.jobs) ?? job } : send));
+            if (session.kind === "codex" && session.terminal?.holder === "other") setAsyncForkJobId(job.id);
+          }
+        } catch (reason) {
+          setSends(value => value.filter(send => send.id !== submissionId));
+          throw reason;
+        }
       }
       if (inFlight.current === requests) setAnswered(value => new Set([...value, requestId]));
       questionDrafts.delete(questionDraftKey(session.sessionId, requestId));
     } catch (reason) {
-      setSends(value => value.filter(send => send.id !== submissionId));
       if (inFlight.current === requests) setErrors(value => ({ ...value, [requestId]: errorMessage(reason) }));
     } finally {
       requests.delete(requestId);
@@ -279,8 +288,8 @@ function questionAnswer(choice: QuestionChoice | undefined): string {
   return [...(choice?.labels ?? []), choice?.other.trim() ?? ""].filter(Boolean).join(", ");
 }
 
-function QuestionForm({ requestId, questions, options, onRespond, disabledReason, autoFocus = false }: {
-  requestId: string; questions: ApprovalQuestion[]; options: ApprovalDecision[]; onRespond?: SessionControl["respond"]; disabledReason?: string; autoFocus?: boolean;
+function QuestionForm({ requestId, questions, options, onRespond, disabledReason, cancelLabel, autoFocus = false }: {
+  requestId: string; questions: ApprovalQuestion[]; options: ApprovalDecision[]; onRespond?: SessionControl["respond"]; disabledReason?: string; cancelLabel?: string; autoFocus?: boolean;
 }) {
   const control = useContext(ApprovalContext)!;
   const key = questionDraftKey(control.session.sessionId, requestId);
@@ -338,7 +347,7 @@ function QuestionForm({ requestId, questions, options, onRespond, disabledReason
     <div className="approval-actions" role="group" aria-label={t.approvalRequest}>
       <button type="submit" className="approval-action approval-accept" disabled={disabled || !complete}>{t.submitAnswers}</button>
       {options.filter(decision => decision === "decline" || decision === "cancel").map(decision => <button key={decision} type="button" className={`approval-action approval-${decision}`} disabled={disabled}
-        onClick={() => void respond(requestId, decision)}>{decision === "decline" ? t.skipQuestions : t[decision]}</button>)}
+        onClick={() => void respond(requestId, decision)}>{decision === "decline" ? t.skipQuestions : cancelLabel ?? t[decision]}</button>)}
     </div>
     {control.errors[requestId] ? <div className="inline-error" role="status">{control.errors[requestId]}</div> : null}
     {disabledReason ? <p role="status">{disabledReason}</p> : null}
@@ -485,22 +494,42 @@ function DockedApproval({ requestId, value, details, asks }: { requestId: string
   </article>;
 }
 
-export function QueuedMessages() {
+// An agent often takes a queued input within a few hundred milliseconds. Showing the row for that
+// long only makes it flash, so a row appears once it has stayed queued for this long.
+const queuedRowDelayMs = 400;
+
+function useSettledKeys(keys: string[]): ReadonlySet<string> {
+  const [settled, setSettled] = useState<ReadonlySet<string>>(new Set());
+  const signature = keys.join("\n");
+  useEffect(() => {
+    const current = new Set(signature ? signature.split("\n") : []);
+    setSettled(previous => [...previous].every(key => current.has(key)) ? previous : new Set([...previous].filter(key => current.has(key))));
+    const timer = setTimeout(() => setSettled(new Set(current)), queuedRowDelayMs);
+    return () => clearTimeout(timer);
+  }, [signature]);
+  return settled;
+}
+
+export function QueuedMessages({ onSendNow, sendNowDisabled }: { onSendNow?: () => void; sendNowDisabled?: boolean }) {
   const control = useContext(ControlContext);
   const { jobs, machines, controlAllowed, controlError } = useCatalog();
-  if (!control?.delivery.queued.length || controlError) return null;
+  const settled = useSettledKeys(control?.delivery.queued.map(entry => entry.key) ?? []);
+  const rows = control?.delivery.queued.filter(entry => settled.has(entry.key)) ?? [];
+  if (!control || !rows.length || controlError) return null;
   const { session, allowed, local, online } = control;
   const machine = machines.find(machine => machine.name === session.machine);
   const retryAccess = controlAllowed && (local || machine?.online && machine.controlAllowed !== false) &&
     jobs.some(job => job.sessionId === session.sessionId && job.state === "running" && job.retry);
   const writable = online && (retryAccess || allowed && !session.stale);
   return <ul className="queued-messages" aria-label={t.queuedMessages}>
-    {control.delivery.queued.map(({ key, job, optimistic }) =>
-      <QueuedMessage key={key} job={job} writable={!optimistic && writable} />)}
+    {rows.map(({ key, job, optimistic }, index) =>
+      <QueuedMessage key={key} job={job} writable={!optimistic && writable}
+        // The send-queued endpoint promotes the head of the queue, so only the first message offers it.
+        onSendNow={index === 0 && !optimistic ? onSendNow : undefined} sendNowDisabled={sendNowDisabled} />)}
   </ul>;
 }
 
-function QueuedMessage({ job, writable }: { job: Job; writable: boolean }) {
+function QueuedMessage({ job, writable, onSendNow, sendNowDisabled }: { job: Job; writable: boolean; onSendNow?: () => void; sendNowDisabled?: boolean }) {
   const [prompt, setPrompt] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -545,6 +574,8 @@ function QueuedMessage({ job, writable }: { job: Job; writable: boolean }) {
         <button type="button" className="text-button" disabled={!writable || saving || !canSave} onClick={() => void change(false)}>{t.saveQueued}</button>
         <button type="button" className="text-button" disabled={saving} onClick={close}>{t.cancel}</button>
       </> : <>
+        {onSendNow && !awaitingNativeInputConfirmation(job) ? <button type="button" className="text-button" title={t.sendNowHint}
+          disabled={saving || sendNowDisabled} onClick={onSendNow}>{t.sendNow}</button> : null}
         {!forwarded ? <button ref={editButton} type="button" className="text-button" disabled={saving} onClick={() => { setPrompt(job.prompt); setError(""); }}>{t.editQueued}</button> : null}
         <button type="button" className="text-button" disabled={saving} onClick={() => void change(true)}>{t.deleteQueued}</button>
       </>}
@@ -618,7 +649,7 @@ export function SessionControlFooter() {
   const composerAllowed = allowed || retryAccess;
   const reason = composerDisabledReason(session, online, { local, allowed: controlAllowed, remoteAllowed: control.remoteAllowed, retrying: retryAccess });
   const terminalRunning = session.terminal?.state === "open" && (session.terminal.busy || session.status === "running");
-  const canInterrupt = retryJob ? retryAccess : allowed && !terminalRunning && (session.status === "running" || session.status === "compacting" || session.status === "waiting_approval");
+  const canInterrupt = retryJob ? retryAccess : allowed && !terminalRunning && (session.status === "running" || session.status === "compacting" || session.status === "waiting_approval" && session.pendingAsyncQuestion?.turnActive !== false);
   const interruptDisabled = !online || (session.stale && !retryAccess) || interrupting || interrupted;
   useEffect(() => { setInterrupted(false); }, [session.status, session.lastPromptAt, retryJob?.retry?.nextRetryAt]);
   const hasNativeQueue = jobs.some(job => job.sessionId === session.sessionId && !immediateInput(job, matched.get(job.id)) && canPromoteInput(job, delivered));
@@ -697,7 +728,7 @@ export function SessionControlFooter() {
     {allowed && asyncQuestion ? <section className="pending-approvals" aria-label={t.questionsTitle}>
       <article className="control-approval">
         <div className="approval-title"><Icon name="alert" /><p>{t.questionsTitle}</p></div>
-        <QuestionForm key={asyncQuestion.key} requestId={asyncQuestion.key} questions={asyncQuestion.questions} options={[]} onRespond={control.respondAsync} disabledReason={control.asyncDisabledReason} autoFocus={!control.board} />
+        <QuestionForm key={asyncQuestion.key} requestId={asyncQuestion.key} questions={asyncQuestion.questions} options={session.status !== "running" && session.status !== "compacting" && session.pendingAsyncQuestion?.turnActive !== true ? ["cancel"] : []} onRespond={control.respondAsync} disabledReason={control.asyncDisabledReason} cancelLabel={t.cancelQuestion} autoFocus={!control.board} />
       </article>
     </section> : null}
     {!control.board && allowed && !retryJob && pending.length ? <section className="pending-approvals" aria-label={t.pendingApprovals} onKeyDown={event => {
@@ -708,7 +739,7 @@ export function SessionControlFooter() {
       {canInterrupt ? <button type="button" className="text-button" disabled={interruptDisabled} onClick={() => void interrupt()}>{t.interrupt}</button> : null}</div> : null}
     {local || session.terminal?.state === "open" ? <TerminalHint session={session} /> : null}
     {currentFork ? <StartingConversation prompt={currentFork.prompt} job={forkJob} tokens={currentFork.tokens} /> : null}
-    <QueuedMessages />
+    <QueuedMessages onSendNow={canSendQueued ? () => void interrupt(true) : undefined} sendNowDisabled={interruptDisabled} />
     {retryJob?.retry ? <JobRetryNotice key={retryJob.retry.nextRetryAt} id={retryJob.id} retry={retryJob.retry} writable={retryAccess && !terminalRunning} /> : null}
     {forkJob?.retry && !retryJob ? <JobRetryNotice key={forkJob.retry.nextRetryAt} id={forkJob.id} retry={forkJob.retry} writable={online && controlAllowed} showStop /> : null}
     <CodexResultsNotice key={session.sessionId} session={session}

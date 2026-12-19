@@ -116,9 +116,9 @@ test("settings fixes keep machine focus colors and end scrolling at the last car
         await scrollport.evaluate(element => { element.scrollTo({ top: 0, behavior: "instant" }); });
         await expect(nav.locator('[aria-controls="settings-section-appearance"]')).toHaveAttribute("aria-current", "location");
         await scrollport.evaluate(element => { element.scrollTo({ top: element.scrollHeight, behavior: "instant" }); });
-        await expect(nav.locator('[aria-controls="settings-section-readonly"]')).toHaveAttribute("aria-current", "location");
+        await expect(nav.locator('[aria-controls="settings-section-browser"]')).toHaveAttribute("aria-current", "location");
         const layout = await scrollport.evaluate(element => {
-          const last = document.querySelector("#settings-section-readonly").getBoundingClientRect();
+          const last = document.querySelector("#settings-section-browser").getBoundingClientRect();
           const bounds = element.getBoundingClientRect();
           const ancestors = [];
           for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {

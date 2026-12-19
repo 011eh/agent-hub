@@ -28,6 +28,8 @@ export type Block = Base &
         questions?: ApprovalQuestion[];
         delivery?: "async";
         answers?: ApprovalAnswers;
+        questionRequestId?: string;
+        questionDecision?: "cancel";
       }
     | { k: "reasoning"; text: string }
     | { k: "subagent_message"; sender: string; recipient: string; messageType?: string; text: string; encrypted?: boolean }
@@ -138,6 +140,11 @@ export function applyEvents(
   if (!fresh.length && !merged) return timeline;
   for (const event of fresh) events.set(event.seq, event);
   let ordered = [...events.values()].sort((a, b) => a.seq - b.seq);
+  const asyncQuestionResolutions = new Map<string, { decision: "cancel"; ts: string }>();
+  for (const event of ordered) if (event.type === "async_question_resolved") {
+    const previous = asyncQuestionResolutions.get(event.requestId);
+    if (!previous || event.ts >= previous.ts) asyncQuestionResolutions.set(event.requestId, { decision: event.decision, ts: event.ts });
+  }
   const questionsByCall = new Map<string, ApprovalQuestion[]>();
   const asyncCalls = new Set<string>();
   for (const event of ordered) {
@@ -150,7 +157,7 @@ export function applyEvents(
     event.callId && questionsByCall.has(event.callId) ? `t:${event.callId}` : event.requestId ? `a:${event.requestId}` : `e:${event.seq}`;
   const requests = new Map(ordered.flatMap(event => event.type === "approval_request" && event.requestId ? [[event.requestId, approvalKey(event)] as const] : []));
   const overflow = ordered.length > MAX_EVENTS;
-  const rebuild = merged || fresh.some((event) => event.seq <= timeline.lastSeq || event.type === "approval_request" || event.type === "approval_resolved" || event.type === "message" && !!event.questions?.length || "callId" in event && !!event.callId && questionsByCall.has(event.callId));
+  const rebuild = merged || fresh.some((event) => event.seq <= timeline.lastSeq || event.type === "approval_request" || event.type === "approval_resolved" || event.type === "async_question_resolved" || event.type === "message" && !!event.questions?.length || "callId" in event && !!event.callId && questionsByCall.has(event.callId));
   const blocks: Block[] = rebuild ? [] : timeline.blocks.slice();
   const index = rebuild ? new Map<string, number>() : new Map(timeline.index);
   const get = (key: string) => blocks[index.get(key) ?? -1];
@@ -167,6 +174,7 @@ export function applyEvents(
       const block = blocks[position];
       if (block.k !== "msg") continue;
       if (block.role === "user" && !block.injected) break;
+      if (block.questionDecision) break;
       if (block.delivery === "async" && block.questions && JSON.stringify(block.questions.map(question => [question.question, question.options])) === signature) return block.key;
     }
     return fallback;
@@ -181,6 +189,8 @@ export function applyEvents(
         const messageKey = event.itemId ? `m:${event.itemId}` : base.key;
         const key = event.questions?.length ? questionKey(event.questions, messageKey) : messageKey;
         const previous = get(key);
+        const questionRequestId = event.questions?.length ? event.itemId ? `m:${event.itemId}` : `e:${event.seq}` : previous?.k === "msg" ? previous.questionRequestId : undefined;
+        const questionResolution = questionRequestId ? asyncQuestionResolutions.get(questionRequestId) : undefined;
         const raw = event.raw as { uuid?: unknown; parentUuid?: unknown } | undefined;
         const claudeCommandRecord = event.role === "user" && event.injected?.kind === "command" && typeof raw?.uuid === "string"
           ? { uuid: raw.uuid, parentUuid: typeof raw.parentUuid === "string" ? raw.parentUuid : undefined } : undefined;
@@ -199,6 +209,9 @@ export function applyEvents(
           files: event.files?.length ? event.files : previous?.k === "msg" ? previous.files : undefined,
           questions: event.questions ?? (previous?.k === "msg" ? previous.questions : undefined),
           delivery: event.delivery ?? (event.questions?.length ? "async" : previous?.k === "msg" ? previous.delivery : undefined),
+          questionRequestId,
+          questionDecision: event.questions?.length ? questionResolution && event.ts <= questionResolution.ts ? questionResolution.decision : undefined
+            : previous?.k === "msg" ? previous.questionDecision : undefined,
         });
         break;
       }
@@ -216,7 +229,7 @@ export function applyEvents(
           text: content,
           streaming: true,
           injected: codexToolCallText(event.sessionId, content),
-          ...(previous?.k === "msg" ? { questions: previous.questions, delivery: previous.delivery } : {}),
+          ...(previous?.k === "msg" ? { questions: previous.questions, delivery: previous.delivery, questionRequestId: previous.questionRequestId, questionDecision: previous.questionDecision } : {}),
         });
         break;
       }
@@ -235,7 +248,11 @@ export function applyEvents(
         if (questions && asyncCalls.has(event.callId)) {
           const key = questionKey(questions, `m:${event.callId}`);
           const previous = get(key);
-          if (previous?.k !== "msg") put({ ...base, key, k: "msg", role: "assistant", text: "", streaming: false, questions, delivery: "async" });
+          const questionRequestId = `m:${event.callId}`;
+          const resolution = asyncQuestionResolutions.get(questionRequestId);
+          const questionDecision = resolution && event.ts <= resolution.ts ? resolution.decision : undefined;
+          if (previous?.k !== "msg" || previous.questionDecision) put({ ...base, key, k: "msg", role: "assistant", text: "", streaming: false, questions, delivery: "async", questionRequestId, questionDecision });
+          else put({ ...previous, questionRequestId, questionDecision });
           break;
         }
         if (questions) {
@@ -322,6 +339,11 @@ export function applyEvents(
           answers: { ...previous.answers, ...event.answers }, notes: { ...previous.notes, ...event.notes }, endTs: event.ts });
         break;
       }
+      case "async_question_resolved": {
+        const previous = blocks.find((block): block is AsyncQuestionBlock => isAsyncQuestion(block) && block.questionRequestId === event.requestId);
+        if (previous && previous.ts <= event.ts) put({ ...previous, questionDecision: event.decision, endTs: event.ts, endSeq: event.seq });
+        break;
+      }
       case "status_changed":
         put({ ...base, k: "status", status: event.status, marker: event.marker, error: event.error, turnId: event.turnId });
         if (event.status !== "running") {
@@ -382,9 +404,10 @@ export function applyEvents(
         case "msg":
           compact.push({
             ...base,
+            seq: block.questionDecision && block.endSeq !== undefined ? block.seq : seq,
             type: "message",
             role: block.role,
-            itemId: block.key.startsWith("m:") ? block.key.slice(2) : undefined,
+            itemId: block.questionRequestId?.startsWith("m:") ? block.questionRequestId.slice(2) : block.key.startsWith("m:") ? block.key.slice(2) : undefined,
             text: block.text,
             injected: block.injected,
             ...(block.claudeCommandRecord ? { raw: block.claudeCommandRecord } : {}),
@@ -393,6 +416,8 @@ export function applyEvents(
             questions: block.questions,
             delivery: block.delivery,
           });
+          if (block.questionDecision && block.endSeq !== undefined && block.questionRequestId)
+            compact.push({ ...base, seq: block.endSeq, ts: block.endTs ?? block.ts, type: "async_question_resolved", requestId: block.questionRequestId, decision: block.questionDecision });
           break;
         case "tool":
           if (isCompaction(block) && seq === block.seq && block.status !== "running") {
@@ -501,7 +526,7 @@ export function pendingAsyncQuestion(blocks: Block[], echoes: Block[] = []): Asy
     if (block.k !== "msg") continue;
     if (block.role === "user" && !block.injected) return;
     if (isAsyncQuestion(block)) {
-      return block.answers || echoes.some(echo => asyncQuestionAnswers(block, echo)) ? undefined : block;
+      return block.answers || block.questionDecision || echoes.some(echo => asyncQuestionAnswers(block, echo)) ? undefined : { ...block, key: block.questionRequestId ?? block.key };
     }
   }
 }
@@ -560,7 +585,7 @@ function withAsyncAnswers(blocks: Block[]): Block[] {
   const result: Block[] = [];
   let pending: { position: number; block: AsyncQuestionBlock } | undefined;
   for (const block of blocks) {
-    if (isAsyncQuestion(block)) pending = { position: result.length, block };
+    if (isAsyncQuestion(block)) pending = block.questionDecision ? undefined : { position: result.length, block };
     else if (pending && block.k === "msg" && block.role === "user" && !block.injected) {
       const answers = asyncQuestionAnswers(pending.block, block);
       if (answers) {

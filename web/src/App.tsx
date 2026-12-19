@@ -14,7 +14,7 @@ import {
   useCatalog,
   useSession,
 } from "./data";
-import type { Job, JobKind, MachineMeta, SessionMeta } from "./model";
+import type { ClaudeProfile, Job, JobKind, MachineMeta, SessionMeta } from "./model";
 type CounterStatus = "running" | "waiting_approval" | "error";
 const COUNTER_STATUSES: CounterStatus[] = ["running", "waiting_approval", "error"];
 /** "In progress" names the running and waiting pair; other selections list their statuses. */
@@ -1708,10 +1708,10 @@ export default function App() {
   const sidebarMachine = state.machines.find(machine => machine.name === machineFilter && !machine.local);
   const targetMachine = state.machines.find(machine => machine.name === newConversation?.machine);
   const conversationMachines = newConversation?.machine ? [newConversation.machine] : localMachines;
-  const openNew = (cwd?: string, kind?: JobKind, machine?: string) => {
+  const openNew = (cwd?: string, kind?: JobKind, machine?: string, profile?: ClaudeProfile) => {
     const names = machine ? [machine] : localMachines;
     const directory = cwd ?? state.sessions.find(session => session.sessionId === selected && names.includes(session.machine))?.cwd ?? recentDirectories(state.sessions, names)[0] ?? "";
-    const hash = newConversationHash(directory, kind, machine);
+    const hash = newConversationHash(directory, kind, machine, profile);
     setBoard(false);
     if (!kind) setNewConversationVersion(value => value + 1);
     setNewConversation(newConversationFromHash(hash)); setSystemTab(undefined); setSelected(undefined); setOpeningJob(undefined);
@@ -1910,6 +1910,8 @@ export default function App() {
               aria-label={text.search}
             />
             <kbd>/</kbd>
+            {query ? <button type="button" className="search-clear" aria-label={text.clearSearch} title={text.clearSearch}
+              onClick={() => { setQuery(""); search.current?.focus(); }}><Icon name="x" size={13} /></button> : null}
             <KindFilters value={kindFilter} counts={{ all: state.sessions.length, codex: state.sessions.filter(item => item.kind === "codex").length, claude: state.sessions.filter(item => item.kind === "claude").length, agy: state.sessions.filter(item => item.kind === "agy").length }} onChange={setKindFilter} />
           </div>
           <MachineTabs machines={state.machines} sessions={state.sessions} value={state.machines.some(item => item.name === machineFilter) ? machineFilter : undefined} onChange={chooseMachine} />
@@ -2039,9 +2041,9 @@ export default function App() {
           <div className="session-view" id="session-view-panel" role={activeTab ? "tabpanel" : undefined} tabIndex={activeTab ? 0 : -1}
             aria-labelledby={activeTab ? `session-tab-${encodeURIComponent(activeTab)}` : undefined}>
           {systemOpen ? <SystemPage tab={systemTab!} sessions={state.sessions} /> :
-          newConversation ? <NewConversation key={`${newConversationVersion}:${newConversation.machine ?? ""}`} cwd={newConversation.cwd} kind={newConversation.kind} directories={recentDirectories(state.sessions, conversationMachines)}
+          newConversation ? <NewConversation key={`${newConversationVersion}:${newConversation.machine ?? ""}`} cwd={newConversation.cwd} kind={newConversation.kind} profile={newConversation.profile} directories={recentDirectories(state.sessions, conversationMachines)}
             target={newConversation.machine} machine={targetMachine} sessionChildren={sessionChildren} sessions={state.sessions.filter(session => conversationMachines.includes(session.machine))}
-            onLocation={(cwd, kind) => openNew(cwd, kind, newConversation.machine)} onSelect={open} onBack={back}
+            onLocation={(cwd, kind, profile) => openNew(cwd, kind, newConversation.machine, profile)} onSelect={open} onBack={back}
             onCreated={(job: Job, prompt, tokens) => setOpeningJob({ id: job.id, prompt, tokens })} /> : session ? (
             <>
               {machine?.online === false ? (

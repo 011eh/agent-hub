@@ -61,14 +61,6 @@ test("settings machine selection loads and saves the selected hub", { timeout: 6
   await label.waitFor();
   await machine.waitFor();
   const browserPreferences = page.getByRole("group", { name: "Preferences for this browser" });
-  for (const width of [390, 1440]) {
-    await page.setViewportSize({ width, height: 900 });
-    const browserPreferencesBounds = await browserPreferences.boundingBox();
-    const machineBounds = await machine.boundingBox();
-    assert.ok(browserPreferencesBounds && machineBounds);
-    const gap = machineBounds.y - (browserPreferencesBounds.y + browserPreferencesBounds.height);
-    assert.ok(gap >= 12, `Machine selector gap at ${width}px is ${gap}px`);
-  }
   assert.equal(await label.inputValue(), "Local hub");
   await machine.getByRole("tab").nth(1).click();
   await label.waitFor();
@@ -217,7 +209,7 @@ test("browser preferences stay separate from machine drafts and the dirty save b
     assert.equal(await local.locator("#settings-machine-label").count(), 0);
     for (const heading of ["Machine appearance", "Session list", "Security and nodes"]) assert.equal(await page.getByRole("heading", { name: heading, exact: true }).count(), 1);
     const sectionNav = page.locator(".settings-sections-nav");
-    assert.deepEqual(await sectionNav.locator("button").allTextContents(), ["Machine appearance", "Session list", "Security and nodes", "Read-only information"]);
+    assert.deepEqual(await sectionNav.locator("button").allTextContents(), ["Machine appearance", "Session list", "Security and nodes", "Read-only information", "This browser"]);
     assert.equal(await sectionNav.getByRole("button", { name: "Machine appearance", exact: true }).getAttribute("aria-current"), "location");
     assert.equal(await sectionNav.evaluate(element => element.scrollWidth > element.clientWidth), false);
     assert.equal(await page.locator(".settings-local-preference-row").evaluateAll(elements => elements.some(element => element.scrollWidth > element.clientWidth)), false);
@@ -339,7 +331,7 @@ test("peers are added, shown on the status tab live, disabled and deleted with c
     await page.getByRole("button", { name: "添加", exact: true }).click();
     await page.getByText("须为 http/https URL，不含凭证", { exact: true }).waitFor();
     await page.getByText("添加节点时必须填写 token", { exact: true }).waitFor();
-    await page.getByLabel("名称", { exact: true }).fill("slow");
+    await page.getByLabel("名称（选填）", { exact: true }).fill("slow");
     await page.getByLabel("URL", { exact: true }).fill(peer.url);
     await page.getByLabel("Token", { exact: true }).fill("peer-token-abc123");
     await page.getByLabel("显示名称（选填）", { exact: true }).fill("慢节点");
@@ -380,6 +372,17 @@ test("peers are added, shown on the status tab live, disabled and deleted with c
     saved = JSON.parse(await readFile(hub.configPath, "utf8"));
     assert.deepEqual(saved.peers, []);
     assert.deepEqual(saved.extra, { keep: true });
+
+    // Without a name the URL host is used.
+    await page.getByRole("button", { name: "+ 添加节点", exact: true }).click();
+    await page.getByLabel("URL", { exact: true }).fill(peer.url);
+    await page.getByLabel("Token", { exact: true }).fill("peer-token-abc123");
+    await page.getByRole("button", { name: "添加", exact: true }).click();
+    await page.locator(".peer-row", { hasText: "127.0.0.1" }).first().waitFor();
+    assert.equal(JSON.parse(await readFile(hub.configPath, "utf8")).peers[0].name, "127.0.0.1");
+    await page.locator(".peer-row").getByRole("button", { name: "删除", exact: true }).click();
+    await page.getByRole("button", { name: "确认删除", exact: true }).click();
+    await page.getByText("未配置节点", { exact: true }).waitFor();
     await page.getByRole("tab", { name: "状态", exact: true }).click();
     await page.locator(".system-peer", { hasText: "慢节点" }).waitFor({ state: "detached" });
     assert.deepEqual(errors, []);

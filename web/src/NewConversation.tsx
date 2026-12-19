@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Job, JobKind, MachineMeta, SessionMeta } from "./model";
+import type { ClaudeProfile, Job, JobKind, MachineMeta, SessionMeta } from "./model";
 import { useCatalog } from "./data";
 import { Composer, JobRetryNotice } from "./Composer";
 import { CopyButton, Markdown, StatusDot } from "./components";
@@ -8,7 +8,7 @@ import { composerText as c, controlText as t, text } from "./strings";
 import { sessionRelativeTime } from "./utils";
 import { Icon } from "./icons";
 import type { ComposerToken } from "./controlState";
-import { messageAttachments, MessageFiles, MessageImages } from "./MessageAttachments";
+import { messageAttachments, MessageFiles, MessageImages, useFileChips } from "./MessageAttachments";
 import { useUnseenCompletion } from "./completionAcknowledgment";
 import { isDelegating, type ChildrenMap } from "./delegatedActivity";
 
@@ -17,11 +17,12 @@ export function StartingConversation({ prompt, job, tokens = [], cwd, clientRequ
 }) {
   const active = !job || job.state === "running" || job.state === "queued";
   const attachments = messageAttachments({ text: prompt, tokens, cwd, sessionId: job?.sessionId, jobId: job?.id, clientRequestId, machine });
+  const { chips, onImageFailure } = useFileChips(attachments.files, attachments.images);
   return <div className="starting-conversation">
     <article className="timeline-block message message-user"><div className="message-main">
-      <MessageImages images={attachments.images} />
+      <MessageImages images={attachments.images} onFailure={onImageFailure} />
       <p className="message-text">{prompt}</p>
-      <MessageFiles files={attachments.files} />
+      <MessageFiles files={chips} />
     </div></article>
     {active && !job?.retry ? <div className="conversation-starting" role="status"><span className="working-indicator" aria-hidden="true"><i /><i /><i /></span>{c.starting}</div> : null}
     {job?.finalText ? <article className="timeline-block message message-assistant"><div className="message-main"><Markdown value={job.finalText} /></div></article> : null}
@@ -30,10 +31,10 @@ export function StartingConversation({ prompt, job, tokens = [], cwd, clientRequ
   </div>;
 }
 
-export function NewConversation({ cwd, kind, directories, target, machine, sessions, sessionChildren, onLocation, onSelect, onCreated, onBack }: {
-  cwd: string; kind: JobKind; directories: string[]; target?: string; machine?: MachineMeta; sessions: SessionMeta[];
+export function NewConversation({ cwd, kind, profile, directories, target, machine, sessions, sessionChildren, onLocation, onSelect, onCreated, onBack }: {
+  cwd: string; kind: JobKind; profile?: ClaudeProfile; directories: string[]; target?: string; machine?: MachineMeta; sessions: SessionMeta[];
   sessionChildren: ChildrenMap;
-  onLocation: (cwd: string, kind: JobKind) => void;
+  onLocation: (cwd: string, kind: JobKind, profile?: ClaudeProfile) => void;
   onSelect: (id: string) => void;
   onCreated: (job: Job, prompt: string, tokens: ComposerToken[]) => void;
   onBack: () => void;
@@ -49,7 +50,7 @@ export function NewConversation({ cwd, kind, directories, target, machine, sessi
   const recent = useMemo(() => sessions.filter(session => session.empty !== true && sameDirectory(session.cwd, cwd))
     .sort((a, b) => (b.lastPromptAt || b.startedAt || b.updatedAt || "").localeCompare(a.lastPromptAt || a.startedAt || a.updatedAt || "")).slice(0, 3), [sessions, cwd]);
   const active = starting !== undefined && (!job || job.state === "running" || job.state === "queued");
-  useEffect(() => { setStarting(undefined); setJobId(undefined); }, [cwd, kind]);
+  useEffect(() => { setStarting(undefined); setJobId(undefined); }, [cwd, kind, profile]);
   const remoteReason = target && !machineAllowsNewConversation(machine) ? (machine?.online ? c.remoteReason : c.remoteOffline) : undefined;
   const reason = !state.controlAllowed ? t.denied : state.connection.state !== "connected" ? t.disconnected : remoteReason ?? (!cwd ? t.cwdRequired : active ? t.runningReason : undefined);
   return <section className={`new-conversation ${starting !== undefined ? "has-started" : ""}`}>
@@ -59,7 +60,7 @@ export function NewConversation({ cwd, kind, directories, target, machine, sessi
       <div className="new-conversation-composer">
         {job?.retry ? <JobRetryNotice key={job.retry.nextRetryAt} id={job.id} retry={job.retry}
           writable={state.controlAllowed && !state.controlError && state.connection.state === "connected" && !remoteReason} showStop /> : null}
-        <Composer kind={kind} cwd={cwd} directories={directories} target={target} machine={machine} allowed={state.controlAllowed && !state.controlError && !remoteReason}
+        <Composer kind={kind} profile={profile} cwd={cwd} directories={directories} target={target} machine={machine} allowed={state.controlAllowed && !state.controlError && !remoteReason}
           disabledReason={reason} running={active} onLocation={onLocation} autoFocus
           onStarting={(prompt, tokens, requestId) => { submittedTokens.current = tokens; setStarting(prompt); setTokens(tokens); setClientRequestId(requestId); }} onFailed={() => setStarting(undefined)}
           onCreated={created => { setJobId(created.id); onCreated(created, created.prompt, submittedTokens.current); }} />

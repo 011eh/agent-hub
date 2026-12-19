@@ -33,7 +33,7 @@ const zhText = {
   inProgress: "进行中",
   all: "全部",
   search: "搜索会话",
-  searchHint: "标题、路径、来源或 ID",
+  searchHint: "标题、路径、来源或 ID", clearSearch: "清除搜索",
   local: "本机",
   machineLocal: "本机",
   machineRemote: "远程",
@@ -286,7 +286,7 @@ const enText: typeof zhText = {
   app: "AgentHub", language: "Language", languageZh: "中文", languageEn: "English", clearError: "Mark handled", clearAllErrors: "Mark all errors handled", cleared: "Handled",
   justNow: "Just now", sessionMinutesAgo: "{n}m ago", sessionHoursAgo: "{n}h ago", sessionDaysAgo: "{n}d ago", tokenTenThousand: "k", listJoiner: ", ", separator: ": ", comma: ", ",
   sessions: "Sessions", active: "Recent", untitled: "Untitled session", inProgress: "In progress", all: "All",
-  search: "Search sessions", searchHint: "Title, path, source or ID", local: "Local", offline: "Offline", stale: "Cached",
+  search: "Search sessions", searchHint: "Title, path, source or ID", clearSearch: "Clear search", local: "Local", offline: "Offline", stale: "Cached",
   connected: "Connected", reconnecting: "Reconnecting…", retry: "Retry", loading: "Loading…", older: "Load earlier", machineLocal: "Local", machineRemote: "Remote", compactFailedPrefix: "Context compaction failed", compactManual: "Manual", compactAuto: "Automatic", compactBefore: "{n} tokens before", compactAfter: "{n} tokens after", subagentMessage: "Sub-agent message", machines: "Machines", allMachines: "All machines", machineActive: "{n} in progress",
   allKinds: "All agents", filterKind: "Filter by agent type", kindCodex: "Codex", kindClaude: "Claude", kindAgy: "agy",
   sessionTabs: "Open sessions", closeTab: "Close tab", reopenTab: "Open session", sessionUnavailable: "Session unavailable",
@@ -354,7 +354,7 @@ const enDetailText: typeof zhDetailText = {
 };
 const zhSettingsText = {
   display: "显示", machineAppearance: "机器外观", sessionList: "会话列表", securityNodes: "安全与节点", readOnlyInfo: "只读信息",
-  browserPreferences: "此浏览器的偏好设置", browserPreferencesHint: "立即生效，仅保存在此浏览器中，适用于所有会话。",
+  browserPreferences: "此浏览器的偏好设置", thisBrowser: "此浏览器", browserPreferencesHint: "立即生效，仅保存在此浏览器中，适用于所有会话。",
   fontSize: "字体大小", fontSizeHint: "调整界面文字大小。", fontSizeSmall: "小", fontSizeStandard: "标准", fontSizeLarge: "大",
   soundReminders: "声音提醒", previewCompletionSound: "试听完成音", previewApprovalSound: "试听审批音", soundUnavailable: "此浏览器暂时无法播放声音。",
   soundRemindersHint: "等待审批或执行成功完成时播放短提示音。刷新页面后，点击页面或按键即可启用声音。",
@@ -385,8 +385,8 @@ const zhSettingsText = {
   sources: "启用的来源", noSources: "无", peerAddresses: "节点地址", webRoot: "前端目录",
   accessDenied: "无权访问此 Hub 的设置。请检查访问令牌。",
   errInteger: "须为 {min}–{max} 的整数", errLabel: "须为不超过 100 个字符的单行文本", errWindows: "模型键不能为空，Token 数须为正整数", errDuplicate: "模型键重复",
-  peers: "节点管理", addPeer: "添加节点", peerName: "名称", peerUrl: "URL", peerToken: "Token", peerLabel: "显示名称（选填）",
-  peerNameHint: "唯一标识，不能含冒号，不能与本机同名", peerUrlHint: "http 或 https，不能含凭证", peerTokenHint: "连接鉴权令牌",
+  peers: "节点管理", addPeer: "添加节点", peerName: "名称（选填）", peerUrl: "URL", peerToken: "Token", peerLabel: "显示名称（选填）",
+  peerNameHint: "唯一标识，留空则使用 URL 主机名；不能含冒号或与本机同名", peerUrlHint: "http 或 https，不能含凭证", peerTokenHint: "连接鉴权令牌",
   peerTokenSet: "已设置", peerTokenPlaceholder: "留空保留原 token", peerEnabled: "已启用",
   peerAdd: "添加", peerEdit: "编辑", peerDelete: "删除", peerCancel: "取消", peerSave: "保存",
   peerDeleteConfirm: "确认删除节点 {name}？此操作不会删除该节点已缓存的会话记录，但节点将不再被轮询。",
@@ -394,7 +394,7 @@ const zhSettingsText = {
   peerEnvNote: "节点由环境变量设置，只读",
   peerTestBtn: "测试连接", peerTesting: "测试中…",
   peerTestOk: "连接成功", peerTestTimeout: "连接超时（5 秒内无响应）", peerTestRefused: "无法连接", peerTestUnauthorized: "认证失败（token 不正确）", peerTestBadResponse: "响应异常",
-  errPeerName: "名称须为非空单行文本，不含冒号，不与本机重名", errPeerUrl: "须为 http/https URL，不含凭证", errPeerToken: "添加节点时必须填写 token",
+  errPeerName: "名称须为单行文本，不含冒号，不与本机重名", errPeerUrl: "须为 http/https URL，不含凭证", errPeerToken: "添加节点时必须填写 token",
   errPeerDuplicate: "此节点名称已存在",
   peerDisabled: "已停用", peerEnable: "启用", peerDisable: "停用", peerTokenUnset: "未设置",
   peerRenameNote: "名称是会话 ID 的一部分，不能修改；如需改名请删除后重新添加。",
@@ -402,7 +402,7 @@ const zhSettingsText = {
 };
 const enSettingsText: typeof zhSettingsText = {
   display: "Display", machineAppearance: "Machine appearance", sessionList: "Session list", securityNodes: "Security and nodes", readOnlyInfo: "Read-only information",
-  browserPreferences: "Preferences for this browser", browserPreferencesHint: "Applies immediately to all sessions and is saved only in this browser.",
+  browserPreferences: "Preferences for this browser", thisBrowser: "This browser", browserPreferencesHint: "Applies immediately to all sessions and is saved only in this browser.",
   fontSize: "Font size", fontSizeHint: "Adjusts the interface text size.", fontSizeSmall: "Small", fontSizeStandard: "Standard", fontSizeLarge: "Large",
   soundReminders: "Sound reminders", previewCompletionSound: "Preview completion sound", previewApprovalSound: "Preview approval sound", soundUnavailable: "Sound is currently unavailable in this browser.",
   soundRemindersHint: "Play a short chime when approval is needed or execution completes successfully. After reloading, click or press a key to activate sound.",
@@ -433,8 +433,8 @@ const enSettingsText: typeof zhSettingsText = {
   sources: "Enabled sources", noSources: "None", peerAddresses: "Peer addresses", webRoot: "Web root",
   accessDenied: "Access to this hub's settings was denied. Check the access token.",
   errInteger: "Must be a whole number from {min} to {max}", errLabel: "Must be a single line of at most 100 characters", errWindows: "Model keys must not be empty and tokens must be positive whole numbers", errDuplicate: "Duplicate model key",
-  peers: "Peer management", addPeer: "Add peer", peerName: "Name", peerUrl: "URL", peerToken: "Token", peerLabel: "Label (optional)",
-  peerNameHint: "Unique identifier, no colon, must not equal this machine", peerUrlHint: "http or https, no credentials", peerTokenHint: "Authentication token for the connection",
+  peers: "Peer management", addPeer: "Add peer", peerName: "Name (optional)", peerUrl: "URL", peerToken: "Token", peerLabel: "Label (optional)",
+  peerNameHint: "Unique identifier; defaults to the URL host. No colon, not this machine's name", peerUrlHint: "http or https, no credentials", peerTokenHint: "Authentication token for the connection",
   peerTokenSet: "Set", peerTokenPlaceholder: "Leave empty to keep existing token", peerEnabled: "Enabled",
   peerAdd: "Add", peerEdit: "Edit", peerDelete: "Delete", peerCancel: "Cancel", peerSave: "Save",
   peerDeleteConfirm: "Delete peer {name}? This does not delete its cached sessions from the database, but the peer will no longer be polled.",
@@ -442,7 +442,7 @@ const enSettingsText: typeof zhSettingsText = {
   peerEnvNote: "Peers are set by an environment variable; read-only",
   peerTestBtn: "Test connection", peerTesting: "Testing…",
   peerTestOk: "Connection successful", peerTestTimeout: "Connection timed out (no response within 5 s)", peerTestRefused: "Connection refused", peerTestUnauthorized: "Authentication failed (wrong token)", peerTestBadResponse: "Unexpected response",
-  errPeerName: "Name must be a nonempty single-line string, no colon, different from this machine", errPeerUrl: "Must be an http/https URL with no credentials", errPeerToken: "Token is required when adding a peer",
+  errPeerName: "Name must be a single-line string, no colon, different from this machine", errPeerUrl: "Must be an http/https URL with no credentials", errPeerToken: "Token is required when adding a peer",
   errPeerDuplicate: "A peer with this name already exists",
   peerDisabled: "Disabled", peerEnable: "Enable", peerDisable: "Disable", peerTokenUnset: "Not set",
   peerRenameNote: "The name is part of session IDs and cannot be changed. To rename a peer, delete it and add it again.",
@@ -517,13 +517,13 @@ const zhControlText = {
   approvalDocked: "等待审批，在输入框上方处理", approvalEnded: "审批已结束",
   approvalResult: { accept: "已允许", accept_session: "已允许（本会话内）", decline: "已拒绝", cancel: "已取消" },
   approvalAnswer: "回答",
-  questionsTitle: "Agent 在提问", otherAnswer: "其他（自行输入）", submitAnswers: "提交回答", skipQuestions: "不回答",
-  questionPending: "等待回答", questionAnswered: "已回答", questionDeclined: "已拒绝回答", questionCancelled: "已取消回答", questionEnded: "提问已结束", questionNotes: "备注",
+  questionsTitle: "Agent 在提问", otherAnswer: "其他（自行输入）", submitAnswers: "提交回答", skipQuestions: "不回答", cancelQuestion: "取消提问",
+  questionPending: "等待回答", questionAnswered: "已回答", questionDeclined: "已拒绝回答", questionCancelled: "提问已取消", questionEnded: "提问已结束", questionNotes: "备注",
   questionUnanswered: "未回答",
   questionNotesPlaceholder: "备注（可选）",
   jobs: "任务", jobsHint: "排队、执行中和最近 100 个已结束任务", noJobs: "暂无任务", result: "结果", error: "错误", openSession: "打开会话",
   queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", cancelled: "已取消",
-  queuedMessages: "排队消息", editQueued: "编辑", deleteQueued: "删除", saveQueued: "保存", queuedPrompt: "编辑排队消息",
+  queuedMessages: "排队消息", editQueued: "编辑", deleteQueued: "删除", sendNow: "立即发送", sendNowHint: "中断当前任务，立即发送这条排队消息", saveQueued: "保存", queuedPrompt: "编辑排队消息",
   forwardedInput: "已交给代理", nativeQueuedInput: "代理队列中", nativeInputUnconfirmed: "等待 Codex 确认", inputConsumed: "这条消息已被代理处理，无法取回。", inputNotCancellable: "这条 Codex 消息当前无法撤回。",
   cancelJob: "取消任务", cancelling: "正在取消…", stopTurn: "停止当前任务", tag: "标签", duration: "耗时",
   denied: "当前客户端没有控制权限", conflict: "会话忙碌或无法控制", unavailable: "控制服务暂时不可用", requestFailed: "控制请求失败",
@@ -555,13 +555,13 @@ const enControlText: typeof zhControlText = {
   approvalDocked: "Waiting for approval, answer above the composer", approvalEnded: "Approval ended",
   approvalResult: { accept: "Allowed", accept_session: "Allowed for session", decline: "Declined", cancel: "Cancelled" },
   approvalAnswer: "Answer",
-  questionsTitle: "The agent is asking", otherAnswer: "Other (type your own)", submitAnswers: "Submit answers", skipQuestions: "Skip",
-  questionPending: "Waiting for an answer", questionAnswered: "Answered", questionDeclined: "Declined to answer", questionCancelled: "Answer cancelled", questionEnded: "Question ended", questionNotes: "Notes",
+  questionsTitle: "The agent is asking", otherAnswer: "Other (type your own)", submitAnswers: "Submit answers", skipQuestions: "Skip", cancelQuestion: "Cancel question",
+  questionPending: "Waiting for an answer", questionAnswered: "Answered", questionDeclined: "Declined to answer", questionCancelled: "Question cancelled", questionEnded: "Question ended", questionNotes: "Notes",
   questionUnanswered: "Unanswered",
   questionNotesPlaceholder: "Notes (optional)",
   jobs: "Jobs", jobsHint: "Queued, running and the latest 100 finished jobs", noJobs: "No jobs yet", result: "Result", error: "Error", openSession: "Open session",
   queued: "Queued", running: "Running", completed: "Completed", failed: "Failed", cancelled: "Cancelled",
-  queuedMessages: "Queued messages", editQueued: "Edit", deleteQueued: "Delete", saveQueued: "Save", queuedPrompt: "Edit queued message",
+  queuedMessages: "Queued messages", editQueued: "Edit", deleteQueued: "Delete", sendNow: "Send now", sendNowHint: "Interrupt the current turn and send this queued message now", saveQueued: "Save", queuedPrompt: "Edit queued message",
   forwardedInput: "Sent to agent", nativeQueuedInput: "Queued in agent", nativeInputUnconfirmed: "Waiting for Codex confirmation", inputConsumed: "The agent has already consumed this message. It cannot be recalled.", inputNotCancellable: "This Codex message cannot be withdrawn at this stage.",
   cancelJob: "Cancel job", cancelling: "Cancelling…", stopTurn: "Stop current turn", tag: "Tag", duration: "Duration",
   denied: "This client is not allowed to control the hub", conflict: "The session is busy or cannot be controlled", unavailable: "Control is temporarily unavailable", requestFailed: "Control request failed",
@@ -573,7 +573,7 @@ const enControlText: typeof zhControlText = {
 };
 
 const zhComposerText = {
-  newConversation: "新对话", newConversationButton: "新建对话", newInDirectory: "在此目录新建对话", startIn: "在 {dir} 中开始",
+  newConversation: "新对话", newConversationButton: "新建对话", newInDirectory: "在此目录新建对话", startIn: "在 {dir} 中开始", deepseek: "DeepSeek",
   messageCodex: "给 Codex 发消息…", messageClaude: "给 Claude 发消息…", messageAgy: "给 agy 发消息…",
   permission: "权限", model: "模型", defaultModel: "默认模型", effort: "推理强度", defaultEffort: "默认强度", nextTurn: "下一轮生效",
   guarded: "受控", readOnly: "只读", fullAccess: "完全访问", ask: "询问", acceptEdits: "自动接受编辑", plan: "计划", custom: "自定义…",
@@ -591,7 +591,7 @@ const zhComposerText = {
   sendHint: "Enter 发送 · Ctrl+Enter 直接发送 · Shift+Enter 换行", sendHintMac: "⌘+Enter 发送 · Ctrl+Enter 直接发送 · Shift+Enter 换行", low: "低", medium: "中", high: "高", xhigh: "极高", minimal: "最低", max: "最高", none: "无",
 };
 const enComposerText: typeof zhComposerText = {
-  newConversation: "New conversation", newConversationButton: "New conversation", newInDirectory: "New conversation in this directory", startIn: "Start in {dir}",
+  newConversation: "New conversation", newConversationButton: "New conversation", newInDirectory: "New conversation in this directory", startIn: "Start in {dir}", deepseek: "DeepSeek",
   messageCodex: "Message Codex…", messageClaude: "Message Claude…", messageAgy: "Message agy…",
   permission: "Permission", model: "Model", defaultModel: "Default model", effort: "Reasoning effort", defaultEffort: "Default effort", nextTurn: "Applies to the next turn",
   guarded: "Guarded", readOnly: "Read only", fullAccess: "Full access", ask: "Ask", acceptEdits: "Accept edits", plan: "Plan", custom: "Custom…",
@@ -653,6 +653,9 @@ export const labels = locale === "zh" ? zhLabels : enLabels;
 export const statusText = locale === "zh" ? zhStatusText : enStatusText;
 export const controlText = locale === "zh" ? zhControlText : enControlText;
 export const composerText = locale === "zh" ? zhComposerText : enComposerText;
+export const agentDisplayNames: Readonly<Record<string, string>> = {
+  claude: "Claude", codex: "Codex", deepseek: "DeepSeek",
+};
 
 export function subsessionCount(count: number): string {
   return (locale === "en" && count === 1 ? text.delegated.replace("subsessions", "subsession") : text.delegated).replace("{n}", String(count));

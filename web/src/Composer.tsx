@@ -1,13 +1,13 @@
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
-import type { ComposerConfiguration, ComposerJobRequest, ComposerSettings, InputItem, Job, JobKind, SessionMeta } from "./model";
+import type { ClaudeProfile, ComposerConfiguration, ComposerJobRequest, ComposerSettings, InputItem, Job, JobKind, SessionMeta } from "./model";
 import { cancelJob, catalog, ControlRequestError, controlApi, createJob, retryJob, unqueueJob, useCatalog, useSessionFailures } from "./data";
 import { sameFailure, type Failure } from "../../src/model/failures.ts";
 import { useComposerConfiguration, useComposerModels } from "./composerCatalog";
 import { composerModel, conversationApiPath, defaultSettings, directoryName, draftKey, effectiveComposerSettings, inputItemToken, loadDraft, newConversationHash, permissionPreset, permissionPresets, presetSettings, rememberSettings, rememberTerminalConsent, requestSettings, rulesPolicy, sendsPrompt, storeDraftLater, terminalBusyReason, terminalNeedsConfirmation } from "./controlState";
 import type { ComposerToken, Draft } from "./controlState";
-import { attachmentText as a, composerText as c, controlText as t } from "./strings";
+import { agentDisplayNames, attachmentText as a, composerText as c, controlText as t } from "./strings";
 import { KindIcon } from "./brandIcons";
 import { Icon, Spinner } from "./icons";
 import { absolutePath, hubActionText, slashTrigger, type HubActionName, type SlashTrigger, type Suggestion } from "./composerSuggestions";
@@ -92,9 +92,10 @@ function ComposerMenu({ label, children, close, anchor, chip }: { label: string;
   }}>{children}</div>, document.body);
 }
 
-function RadioItem({ checked, children, description, onClick }: { checked: boolean; children: ReactNode; description?: string; onClick: () => void }) {
-  return <button type="button" role="menuitemradio" aria-checked={checked} onClick={onClick}>
+function RadioItem({ checked, children, description, icon, onClick }: { checked: boolean; children: ReactNode; description?: string; icon?: ReactNode; onClick: () => void }) {
+  return <button type="button" role="menuitemradio" aria-checked={checked} className={icon ? "menu-item-with-icon" : undefined} onClick={onClick}>
     <span className="menu-check">{checked ? <Icon name="check" /> : null}</span>
+    {icon ? <span className="menu-item-icon" aria-hidden="true">{icon}</span> : null}
     <span className="menu-item-copy"><span>{children}</span>{description ? <small>{description}</small> : null}</span>
   </button>;
 }
@@ -124,6 +125,7 @@ export interface ComposerProps {
   variant?: "default" | "embedded";
   session?: SessionMeta;
   kind: JobKind;
+  profile?: ClaudeProfile;
   cwd: string;
   directories?: string[];
   allowed: boolean;
@@ -139,7 +141,7 @@ export interface ComposerProps {
   onInterrupt?: () => void;
   onSendQueued?: () => void;
   canSendQueued?: boolean;
-  onLocation?: (cwd: string, kind: JobKind) => void;
+  onLocation?: (cwd: string, kind: JobKind, profile?: ClaudeProfile) => void;
   onStarting?: (prompt: string, tokens: ComposerToken[], requestId: string, immediate: boolean) => void;
   onSettled?: (requestId: string, job?: Job, sendQueued?: boolean) => void;
   onCreated?: (job: Job) => void;
@@ -153,7 +155,7 @@ export interface ComposerProps {
 
 export const ComposerVariant = createContext<ComposerProps["variant"]>("default");
 
-export function Composer({ variant: variantProp, session, kind, cwd, directories = [], allowed, disabledReason, jobError, resendJob, onDismissJobError, operationError, editable = allowed, running = false,
+export function Composer({ variant: variantProp, session, kind, profile, cwd, directories = [], allowed, disabledReason, jobError, resendJob, onDismissJobError, operationError, editable = allowed, running = false,
   canInterrupt, interruptDisabled, onInterrupt, onSendQueued, canSendQueued = Boolean(onSendQueued), onLocation, onStarting, onSettled, onCreated, onFailed, onShortcut, queuedJobId, autoFocus, machine, target }: ComposerProps) {
   const inheritedVariant = useContext(ComposerVariant);
   const variant = variantProp ?? inheritedVariant;
@@ -165,8 +167,9 @@ export function Composer({ variant: variantProp, session, kind, cwd, directories
   const drafts = useRef(new Map<string, Draft>([[key, draft]]));
   const currentKey = useRef(key);
   const [overrides, setOverrides] = useState<ComposerSettings>({});
-  const settings = { ...(session ? session.controlSettings : defaultSettings(kind)), ...overrides };
-  const [menu, setMenu] = useState<"permission" | "model" | "agent">();
+  const settings = { ...(session ? session.controlSettings : { ...defaultSettings(kind), ...(profile ? { profile } : {}) }), ...overrides };
+  const deepseek = kind === "claude" && (session ? session.controlSettings?.profile === "deepseek" : profile === "deepseek");
+  const [menu, setMenu] = useState<"permission" | "model" | "effort" | "agent">();
   const [directoryOpen, setDirectoryOpen] = useState(false);
   const [custom, setCustom] = useState(false);
   const modelCatalog = useComposerModels(kind, allowed && kind !== "agy", target);
@@ -242,7 +245,7 @@ export function Composer({ variant: variantProp, session, kind, cwd, directories
     setActionJob(undefined); setConfirm(false); setServerTerminalOpen(false); setDragging(false); setImagePreview(undefined);
     dragDepth.current = 0; composing.current = false;
   }, [key]);
-  useLayoutEffect(() => { setOverrides({}); setCustom(false); }, [kind, session?.sessionId]);
+  useLayoutEffect(() => { setOverrides({}); setCustom(false); }, [kind, profile, session?.sessionId]);
   useLayoutEffect(() => { if (configuration) lastConfiguration.current[kind] = configuration; }, [kind, configuration]);
   useEffect(() => {
     mounted.current = true;
@@ -431,7 +434,7 @@ export function Composer({ variant: variantProp, session, kind, cwd, directories
     const localCommand = /^\/(model|permission|new)\s*$/i.exec(draftRef.current.text.trim())?.[1]?.toLowerCase();
     if (localCommand) {
       updateDraft(""); setSlash(undefined);
-      if (localCommand === "new") location.hash = newConversationHash(cwd, kind, machine?.local ? undefined : machine?.name);
+      if (localCommand === "new") location.hash = newConversationHash(cwd, kind, machine?.local ? undefined : machine?.name, session?.controlSettings?.profile ?? undefined);
       else {
         const chip = localCommand === "model" ? modelChip.current : permissionChip.current;
         if (chip) toggle(localCommand as "model" | "permission", chip);
@@ -466,8 +469,20 @@ export function Composer({ variant: variantProp, session, kind, cwd, directories
       const items = tokens.map(token => token.item!);
       if (!prompt.trim() && !items.length) return;
       const filePreview = !session && messageAttachments({ text: prompt, tokens, cwd }).images.some(image => image.src.startsWith("/api/files/image?"));
+      const requestSettingsSource = resend ?? (session ? { ...effective, ...settings } : settings);
+      const hasEffortOverride = Object.hasOwn(overrides, "effort");
+      const deepseekEffortWasSet = Boolean(resend && Object.hasOwn(resend, "effort")) || hasEffortOverride || Boolean(session?.controlSettings?.effort);
+      const deepseekEffort = resend && Object.hasOwn(resend, "effort") ? resend.effort
+        : hasEffortOverride ? overrides.effort : session?.controlSettings?.effort;
+      const deepseekRequestSettings: ComposerSettings = deepseek ? {
+        ...requestSettingsSource,
+        profile: "deepseek",
+        effort: deepseekEffortWasSet && (session || typeof deepseekEffort === "string") ? deepseekEffort : undefined,
+      } : {};
       const body: ComposerJobRequest = { ...(session ? { sessionId: session.sessionId } : { kind, cwd }), ...(session || filePreview ? { clientRequestId: requestId } : {}), prompt,
-        ...(items.length ? { items } : {}), ...requestSettings(kind, resend ?? (session ? { ...effective, ...settings } : settings)),
+        // A DeepSeek session keeps its profile server-side, while explicit effort changes are carried forward.
+        ...(items.length ? { items } : {}), ...(session ? (({ profile: _profile, ...rest }) => rest)(requestSettings(kind, deepseek ? deepseekRequestSettings : { ...requestSettingsSource, profile: undefined }))
+          : requestSettings(kind, deepseek ? deepseekRequestSettings : requestSettingsSource)),
         // Codex follow-ups resolve permissions from the global config unless the user picked them here.
         ...(kind === "codex" && session && !resend ? { approvalPolicy: overrides.approvalPolicy ?? null, sandbox: overrides.sandbox ?? null } : {}),
         ...(confirmed && session || session?.terminal?.state === "open" ? { confirmTerminal: true } : {}),
@@ -481,7 +496,8 @@ export function Composer({ variant: variantProp, session, kind, cwd, directories
       pendingDraft = undefined;
       if (session && (!command || command.action === "compact")) onSettled?.(requestId, job,
         shortcutAfterAck.current.get(submittedKey) === "queue" && mounted.current && currentKey.current === submittedKey);
-      rememberSettings(kind, settings);
+      // A follow-up in an existing session must not replace the agent picked for new conversations.
+      if (!session) rememberSettings(kind, settings);
       if (mounted.current && currentKey.current === submittedKey) {
         setServerTerminalOpen(false); onCreated?.(job);
         if (command) setActionJob({ id: job.id, name: command.action });
@@ -515,7 +531,8 @@ export function Composer({ variant: variantProp, session, kind, cwd, directories
   const modelLabel = displayed.model ? model?.label ?? displayed.model : c.defaultModel;
   const efforts = model?.efforts ?? [];
   const effort = displayed.effort ?? model?.defaultEffort;
-  const effortLabel = (value: string) => c[value as "low" | "medium" | "high" | "xhigh"] ?? value;
+  const deepseekEfforts = ["low", "medium", "high", "xhigh", "max"] as const;
+  const effortLabel = (value: string) => c[value as "low" | "medium" | "high" | "xhigh" | "max"] ?? value;
   const queueHint = [canSendQueued && t.sendQueuedHint, queuedJobId && t.queueRecallHint].filter(Boolean).join(" · ");
   const hint = sending && ([...uploads.current.values()].some(upload => upload.key === key) || [...checks.current].some(check => check.key === key)) ? a.waitingUploads
     : disabledReason && disabledReason !== blockedReason ? disabledReason : blockedReason ? c.sendHint : (queuedJobId || canSendQueued) && !draft.text.trim() && !draft.tokens?.length ? queueHint : c.sendHint;
@@ -645,12 +662,14 @@ export function Composer({ variant: variantProp, session, kind, cwd, directories
           {showControls ? <><input ref={picker} className="attachment-picker" type="file" multiple tabIndex={-1} aria-label={a.attach} onChange={event => { addFiles([...event.target.files ?? []]); event.target.value = ""; }} />
             <button type="button" className="composer-chip" disabled={!writable || sending} aria-label={a.attach} title={a.attach} onClick={() => picker.current?.click()}>📎</button></> : null}
           {showControls && onLocation ? <>
-            <button type="button" className="composer-chip" disabled={sending} aria-label={t.kind} aria-haspopup="menu" aria-expanded={menu === "agent"} onClick={event => toggle("agent", event.currentTarget)}><KindIcon kind={kind} />{kind}</button>
+            <button type="button" className="composer-chip" disabled={sending} aria-label={t.kind} aria-haspopup="menu" aria-expanded={menu === "agent"} onClick={event => toggle("agent", event.currentTarget)}><KindIcon kind={kind} />{agentDisplayNames[deepseek ? "deepseek" : kind] ?? kind}</button>
             <button type="button" className="composer-chip directory-chip" disabled={sending} aria-label={c.chooseDirectory} title={cwd} aria-haspopup="dialog" aria-expanded={directoryOpen} onClick={() => { setMenu(undefined); setSlash(undefined); setDirectoryOpen(true); }}><Icon name="folder" /><span>{directoryName(cwd)}</span></button>
           </> : null}
+          {session && deepseek ? <span className="composer-chip composer-profile-badge" title={c.deepseek}><span aria-hidden="true"><KindIcon kind="claude" /></span><span>{c.deepseek}</span></span> : null}
           {showControls && kind !== "agy" ? <>
             <button ref={permissionChip} type="button" className={`composer-chip ${preset === "fullAccess" ? "full-access" : ""}`} aria-label={`${c.permission} · ${permissionKnown ? c[preset] : c.defaultOption}`} aria-haspopup="menu" aria-expanded={menu === "permission"} onClick={event => toggle("permission", event.currentTarget)}><Icon name="shield" /><span>{permissionKnown ? c[preset] : c.defaultOption}</span></button>
-            <button ref={modelChip} type="button" className="composer-chip" aria-label={c.model} aria-haspopup="menu" aria-expanded={menu === "model"} onClick={event => toggle("model", event.currentTarget)}><span>{`${modelLabel}${effort ? ` · ${effortLabel(effort)}` : ""}`}</span></button>
+            {deepseek ? <button type="button" className="composer-chip" aria-label={`${c.effort} · ${settings.effort ? effortLabel(settings.effort) : c.defaultEffort}`} aria-haspopup="menu" aria-expanded={menu === "effort"} onClick={event => toggle("effort", event.currentTarget)}><span>{settings.effort ? effortLabel(settings.effort) : c.defaultEffort}</span></button>
+              : <button ref={modelChip} type="button" className="composer-chip" aria-label={c.model} aria-haspopup="menu" aria-expanded={menu === "model"} onClick={event => toggle("model", event.currentTarget)}><span>{`${modelLabel}${effort ? ` · ${effortLabel(effort)}` : ""}`}</span></button>}
           </> : null}
         </div>
         <span className="composer-hint" id={hintId} role="status" title={hint}>{hint}</span>
@@ -660,7 +679,7 @@ export function Composer({ variant: variantProp, session, kind, cwd, directories
         </div> : null}
       </div>
     </form>
-    {menu ? <ComposerMenu key={menu} anchor={form} chip={trigger}label={menu === "permission" ? c.permission : menu === "model" ? c.model : t.kind} close={close}>
+    {menu ? <ComposerMenu key={menu} anchor={form} chip={trigger}label={menu === "permission" ? c.permission : menu === "model" ? c.model : menu === "effort" ? c.effort : t.kind} close={close}>
       {menu === "permission" ? <>
         {permissionPresets(kind).map(value => <RadioItem key={value} checked={value === "custom" ? custom || preset === value : !custom && preset === value}
           description={c[`${value}Description`]} onClick={() => {
@@ -676,21 +695,29 @@ export function Composer({ variant: variantProp, session, kind, cwd, directories
             {(["read-only", "workspace-write", "danger-full-access"] as const).map(value => <RadioItem key={value} checked={settings.sandbox === value} onClick={() => updateSettings({ sandbox: value })}>{value === "read-only" ? t.sandboxReadOnly : value === "workspace-write" ? t.sandboxWorkspaceWrite : t.sandboxFullAccess}</RadioItem>)}
           </div>
         </> : null}
-      </> : menu === "model" ? <>
+      </> : menu === "effort" ? <div role="group" aria-label={c.effort} className="composer-menu-group"><span>{c.effort}</span>
+        <RadioItem checked={!settings.effort} onClick={() => { updateSettings({ effort: null }); close(); }}>{c.defaultOption}</RadioItem>
+        {deepseekEfforts.map(value => <RadioItem key={value} checked={settings.effort === value} onClick={() => { updateSettings({ effort: value }); close(); }}>{effortLabel(value)}</RadioItem>)}
+      </div> : menu === "model" ? <>
         <RadioItem checked={!settings.model} onClick={() => { updateSettings({ model: null, effort: null }); close(); }}>{c.defaultOption}</RadioItem>
         {models.map(model => <RadioItem key={model.id} checked={settings.model === model.id} onClick={() => { updateSettings({ model: model.id, effort: model.efforts?.includes(settings.effort ?? "") ? settings.effort : null }); close(); }}>{model.label}</RadioItem>)}
         <div role="group" aria-label={c.effort} className="composer-menu-group"><span>{c.effort}</span>
           <RadioItem checked={!settings.effort} onClick={() => { updateSettings({ effort: null }); close(); }}>{c.defaultOption}</RadioItem>
           {efforts.map(effort => <RadioItem key={effort} checked={settings.effort === effort} onClick={() => { updateSettings({ effort }); close(); }}>{effortLabel(effort)}</RadioItem>)}
         </div>
-      </> : (["codex", "claude"] as const).map(value => <RadioItem key={value} checked={value === kind} onClick={() => {
-        if (value !== kind) onLocation?.(cwd, value);
-        close();
-      }}><span aria-hidden="true"><KindIcon kind={value} /></span> {value}</RadioItem>)}
-      {running && (menu === "permission" || menu === "model") ? <footer>{c.nextTurn}</footer> : null}
+      </> : (["codex", "claude", "deepseek"] as const).map(value => {
+        const nextKind = value === "deepseek" ? "claude" : value;
+        const nextProfile = value === "deepseek" ? "deepseek" : undefined;
+        return <RadioItem key={value} icon={<KindIcon kind={nextKind} />} checked={value === "deepseek" ? deepseek : !deepseek && value === kind} onClick={() => {
+          rememberSettings(nextKind, {});
+          if (nextKind !== kind || nextProfile !== profile) onLocation?.(cwd, nextKind, nextProfile);
+          close();
+        }}>{agentDisplayNames[value] ?? value}</RadioItem>;
+      })}
+      {running && (menu === "permission" || menu === "model" || menu === "effort") ? <footer>{c.nextTurn}</footer> : null}
     </ComposerMenu> : null}
     {directoryOpen ? <DirectoryDialog cwd={cwd} recent={directories} target={target}
-      onChoose={path => { setDirectoryOpen(false); onLocation?.(path, kind); }} onCancel={() => setDirectoryOpen(false)} /> : null}
+      onChoose={path => { setDirectoryOpen(false); onLocation?.(path, kind, profile); }} onCancel={() => setDirectoryOpen(false)} /> : null}
     {confirm && allowed && !terminalBusy ? <TerminalConfirm fork={kind === "codex" && session?.terminal?.holder === "other"} onCancel={() => setConfirm(false)} onConfirm={remember => {
       if (remember && session) rememberTerminalConsent(session.sessionId);
       setConfirm(false); void submit(true);

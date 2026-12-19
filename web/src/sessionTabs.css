@@ -163,8 +163,11 @@
 .icon-choice.is-selected, .icon-picker .icon-custom.is-selected { color: var(--text); background: var(--surface-2); border-color: var(--border-strong); }
 .delegation-toggle.holds-selection { color: var(--text); background: var(--surface-2); }
 .session-row.holds-selection { box-shadow: inset 2px 0 0 var(--border-strong); }
-.session-close-confirm .settings-save.is-danger, .row-close-confirm .settings-save.is-danger,
-.session-close-confirm .settings-save.is-danger:hover, .row-close-confirm .settings-save.is-danger:hover { color: #fff; background: var(--error); border-color: var(--error); }
+/* The close confirmation is a small inline prompt, so its button stays compact and only turns solid red on hover. */
+.session-close-confirm .settings-save.is-danger, .row-close-confirm .settings-save.is-danger { height: 24px; padding: 0 var(--space-2); font-size: var(--font-small); font-weight: 500; color: var(--error); background: transparent; border: 1px solid var(--error); }
+.session-close-confirm .settings-save.is-danger:hover:not(:disabled), .row-close-confirm .settings-save.is-danger:hover:not(:disabled),
+.session-close-confirm .settings-save.is-danger:focus-visible, .row-close-confirm .settings-save.is-danger:focus-visible { color: #fff; background: var(--error); border-color: var(--error); }
+.session-close-confirm .settings-save.is-danger:disabled, .row-close-confirm .settings-save.is-danger:disabled { color: var(--muted); border-color: var(--border); }
 @media (max-width: 1550px) {
   .top-bar { gap: var(--space-2); }
   .top-bar .counter:not(.nonzero) { display: inline-flex; }

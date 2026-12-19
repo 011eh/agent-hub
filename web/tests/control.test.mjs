@@ -180,6 +180,18 @@ test("merged follow-ups reconcile as separate replies or one native batch", () =
   assert.deepEqual([...batched.rowKeys.values()], ["send:send-a"]);
 });
 
+test("a slash command typed across lines reconciles with its single-line transcript form", () => {
+  const sessionId = "local:claude:one";
+  const job = { id: "command", kind: "claude", state: "running", sessionId, clientRequestId: "send-a", prompt: "/aistudio\n安排 搜索\n第二行", createdAt: "2026-12-10T10:00:00Z" };
+  const sends = [{ id: "send-a", jobId: job.id, job, baseSeq: 4, queued: false, tokens: [] }];
+  // The transcript keeps the line breaks inside the arguments; only the separator after the name is lost.
+  const message = { key: "m:5", seq: 5, k: "msg", role: "user", text: "/aistudio 安排 搜索\n第二行" };
+
+  const delivery = pendingUserMessages(sends, [job], [message]);
+  assert.equal(delivery.echoes.length, 0);
+  assert.deepEqual([...delivery.rowKeys.values()], ["send:send-a"]);
+});
+
 test("Claude queued inputs flushed into one transcript entry all leave the queue", () => {
   const sessionId = "local:claude:one";
   const base = { kind: "claude", sessionId, state: "running", mergedInto: "leader", createdAt: "2026-12-16T07:50:00Z" };
@@ -314,6 +326,22 @@ test("composer keyboard shortcuts, route encoding and permission request fields"
   const queued = [{ ...job, id: "a", queueOrder: 2 }, { ...job, id: "z", queueOrder: 1 },
     { ...job, id: "running", state: "running" }, { ...job, id: "other", sessionId: "other" }];
   assert.deepEqual(queuedSessionJobs(queued, session.sessionId).map(job => job.id), ["z", "a"]);
+});
+
+test("DeepSeek profile is preserved for new Claude routes and sent without model overrides", () => {
+  const cwd = "D:\\work\\a #&中文";
+  const route = newConversationHash(cwd, "claude", "peer", "deepseek");
+  assert.deepEqual(newConversationFromHash(route), { cwd, kind: "claude", machine: "peer", profile: "deepseek" });
+  assert.deepEqual(newConversationFromHash(newConversationHash(cwd, "claude", undefined, "deepseek")), { cwd, kind: "claude", profile: "deepseek" });
+  assert.deepEqual(newConversationFromHash(newConversationHash(cwd, "claude")), { cwd, kind: "claude" });
+  assert.deepEqual(newConversationFromHash(newConversationHash(cwd, "codex", undefined, "deepseek")), { cwd, kind: "codex" });
+  assert.deepEqual(newConversationFromHash("#/new?cwd=D%3A%5Cwork&kind=codex&profile=deepseek&machine=peer"), { cwd: "D:\\work", kind: "codex", machine: "peer" });
+
+  assert.deepEqual(requestSettings("claude", { profile: "deepseek", model: "ignored", effort: "high", permissionMode: "plan" }), { effort: "high", permissionMode: "plan", profile: "deepseek" });
+  assert.deepEqual(requestSettings("claude", { profile: "deepseek", model: "ignored", permissionMode: "plan" }), { permissionMode: "plan", profile: "deepseek" });
+  assert.deepEqual(requestSettings("claude", { model: "sonnet", effort: "high" }), { model: "sonnet", effort: "high" });
+  assert.deepEqual(requestSettings("codex", { profile: "deepseek", model: "gpt-5", effort: "high" }), { model: "gpt-5", effort: "high" });
+  assert.deepEqual(requestSettings("agy", { profile: "deepseek", model: "ignored" }), {});
 });
 
 test("approval identity, options and details survive timeline folding and older-page replay", () => {
@@ -537,7 +565,7 @@ async function fixture() {
     sessions: [session("one", "Existing conversation"), session("remote", "Peer conversation", { machine: "peer" }), session("terminal", "Terminal conversation", { terminal: { state: "open", pid: 24784, busy: false } })],
     machines: [{ name: "local", local: true, online: true }, { name: "peer", online: true, controlAllowed: true }],
     jobs: [], events: new Map(), requests: [], steers: [], approvals: [], interrupts: [], closes: [], retries: [], unqueueRequests: [], models: [{ id: "test-model", label: "Test model", efforts: ["low", "medium", "high", "xhigh"] }],
-    controlAllowed: true, failure: undefined, pathValid: true, streams: new Set(), details: new Map(), configurations: new Map(),
+    controlAllowed: true, failure: undefined, pathValid: true, streams: new Set(), details: new Map(), configurations: new Map(), questionCancellations: [],
     commands: [
       ...["compact", "review", "fork", "rename", "undo", "model", "permission", "new"].map(name => ({ name, description: `Run ${name}`, group: "session", source: "hub" })),
       { name: "coding", description: "Coding skill", group: "skill", source: "skill", path: "D:/skills/coding/SKILL.md" },
@@ -631,9 +659,14 @@ async function fixture() {
         return json(body.action === "fork" ? { sessionId: "local:codex:forked-action" } : {}, 202);
       }
       if (url.pathname.endsWith("/approvals")) {
-        state.approvals.push(body);
         const id = decodeURIComponent(url.pathname.split("/")[3]);
         const meta = state.sessions.find(value => value.sessionId === id);
+        if (body.decision === "cancel" && meta.pendingAsyncQuestion?.requestId === body.requestId) {
+          state.questionCancellations.push(body);
+          meta.pendingAsyncQuestion = undefined; meta.status = "idle"; broadcast("session", meta);
+          event(id, { type: "async_question_resolved", requestId: body.requestId, decision: "cancel" }); return json({}, 204);
+        }
+        state.approvals.push(body);
         meta.pendingApprovals = []; meta.status = "idle"; broadcast("session", meta); return json({}, 204);
       }
       if (url.pathname.endsWith("/steer")) {
@@ -722,6 +755,111 @@ async function fixture() {
   return { state, page, context, url, errors, update, sendJob, event, go, broadcast, session,
     async close() { await context.close(); await browser.close(); for (const response of state.streams) response.end(); for (const group of state.details.values()) for (const response of group) response.end(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } };
 }
+
+test("new conversations can start with Claude on DeepSeek and choose an effort", { timeout: 60000 }, async () => {
+  const hub = await fixture(); const { page, state } = hub;
+  try {
+    await hub.go();
+    await page.keyboard.press("n");
+    await page.waitForURL("**#/new?**kind=codex");
+    await page.getByRole("button", { name: "代理", exact: true }).click();
+    await page.getByRole("menuitemradio", { name: "DeepSeek", exact: true }).click();
+    await page.waitForURL("**#/new?**kind=claude&profile=deepseek");
+    await expect(page.locator(".composer-toolbar .composer-chip").filter({ hasText: "DeepSeek" })).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "权限", exact: false })).toBeVisible();
+    await expect(page.getByRole("button", { name: "模型", exact: true })).toHaveCount(0);
+    const effortChip = page.getByRole("button", { name: /推理强度/ });
+    await expect(effortChip).toContainText("默认强度");
+    await effortChip.click();
+    await page.getByRole("menuitemradio", { name: "高", exact: true }).click();
+    await expect(page.getByRole("button", { name: "推理强度 · 高", exact: true })).toBeVisible();
+
+    const prompt = page.getByRole("textbox", { name: "任务内容", exact: true });
+    await prompt.fill("Use the DeepSeek profile");
+    const post = page.waitForResponse(response => response.url().endsWith("/api/jobs") && response.request().method() === "POST");
+    await prompt.press("Enter");
+    await post;
+    assert.deepEqual(state.requests[0], { kind: "claude", cwd: "D:/work/composer", prompt: "Use the DeepSeek profile", effort: "high", profile: "deepseek" });
+    assert.equal("model" in state.requests[0], false);
+    assert.deepEqual(hub.errors, []);
+  } finally { await hub.close(); }
+});
+
+test("agent menu icons align in a fixed column and centre with labels", { timeout: 60000 }, async () => {
+  const hub = await fixture(); const { page } = hub;
+  try {
+    await hub.go();
+    await page.keyboard.press("n");
+    await page.waitForURL("**#/new?**kind=codex");
+    await page.getByRole("button", { name: "代理", exact: true }).click();
+    const rows = [];
+    assert.equal(await page.locator('.composer-toolbar .composer-chip[aria-label="代理"]').evaluate(element => element.lastChild?.textContent?.trim()), "Codex");
+    for (const name of ["Codex", "Claude", "DeepSeek"]) {
+      const item = page.getByRole("menuitemradio", { name, exact: true });
+      const icon = await item.locator(".kind-icon").boundingBox();
+      assert.ok(icon, `icon missing for ${name}`);
+      const text = await item.evaluate(el => {
+        const label = el.querySelector(".menu-item-copy > span");
+        const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT, {
+          acceptNode: node => node.parentElement?.closest('[aria-hidden="true"]') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+        });
+        const rects = [];
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (!node.textContent.trim()) continue;
+          const range = document.createRange(); range.selectNodeContents(node);
+          rects.push(...range.getClientRects());
+        }
+        if (!rects.length) throw new Error("label text not found");
+        const top = Math.min(...rects.map(rect => rect.top));
+        const bottom = Math.max(...rects.map(rect => rect.bottom));
+        return { centerY: (top + bottom) / 2 };
+      });
+      rows.push({ name, icon, text });
+    }
+    const xs = rows.map(row => row.icon.x);
+    assert.ok(Math.max(...xs) - Math.min(...xs) <= 0.5, `icon left edges differ: ${JSON.stringify(xs)}`);
+    for (const row of rows) {
+      const iconCenterY = row.icon.y + row.icon.height / 2;
+      assert.ok(Math.abs(iconCenterY - row.text.centerY) <= 1, `${row.name} icon centre ${iconCenterY} vs text centre ${row.text.centerY}`);
+    }
+    assert.deepEqual(hub.errors, []);
+  } finally { await hub.close(); }
+});
+
+test("existing DeepSeek sessions show effort controls and omit model and profile from follow-ups", { timeout: 60000 }, async () => {
+  const hub = await fixture(); const { page, state } = hub;
+  Object.assign(state.sessions[0], { kind: "claude", controlSettings: { profile: "deepseek", effort: "medium" }, details: { ...state.sessions[0].details, model: { id: "deepseek-test-model" }, effort: "high" } });
+  try {
+    await hub.go();
+    await expect(page.locator(".composer-profile-badge > span").last()).toHaveText("DeepSeek");
+    await expect(page.getByRole("button", { name: "代理", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "模型", exact: true })).toHaveCount(0);
+    const effortChip = page.getByRole("button", { name: "推理强度 · 中", exact: true });
+    await expect(effortChip).toBeVisible();
+
+    const prompt = page.getByRole("textbox", { name: "发送后续消息", exact: true });
+    await prompt.fill("Continue this DeepSeek session");
+    const post = page.waitForResponse(response => response.url().endsWith("/api/jobs") && response.request().method() === "POST");
+    await prompt.press("Enter");
+    await post;
+    assert.equal(state.requests[0].sessionId, state.sessions[0].sessionId);
+    assert.equal("profile" in state.requests[0], false);
+    assert.equal("model" in state.requests[0], false);
+    assert.equal(state.requests[0].effort, "medium");
+
+    await effortChip.click();
+    await page.getByRole("menuitemradio", { name: "极高", exact: true }).click();
+    await prompt.fill("Continue with an explicit effort");
+    const secondPost = page.waitForResponse(response => response.url().endsWith("/api/jobs") && response.request().method() === "POST");
+    await prompt.press("Enter");
+    await secondPost;
+    assert.equal(state.requests[1].sessionId, state.sessions[0].sessionId);
+    assert.equal(state.requests[1].effort, "xhigh");
+    assert.equal("profile" in state.requests[1], false);
+    assert.equal("model" in state.requests[1], false);
+    assert.deepEqual(hub.errors, []);
+  } finally { await hub.close(); }
+});
 
 test("running sessions accept queued follow-ups that can be edited, recalled or deleted", { timeout: 60000 }, async () => {
   const hub = await fixture(); const { page, state } = hub;
@@ -2279,7 +2417,12 @@ test("shared composer keys, presets, model menus, drafts and new-conversation en
     assert.equal(state.interrupts.length, 1);
     await page.getByRole("button", { name: "新建对话", exact: true }).click();
     await page.getByRole("button", { name: "代理", exact: true }).click();
-    await page.getByRole("menuitemradio", { name: "claude", exact: true }).click();
+    await page.getByRole("menuitemradio", { name: "Claude", exact: true }).click();
+    // The picked agent survives leaving the page before anything is sent.
+    await page.locator('[data-session="local:codex:one"]').click();
+    await page.getByRole("button", { name: "新建对话", exact: true }).click();
+    await page.waitForURL("**#/new?**kind=claude");
+    assert.equal(await page.locator('.composer-toolbar .composer-chip[aria-label="代理"]').evaluate(element => element.lastChild?.textContent?.trim()), "Claude");
     await page.getByRole("button", { name: "权限 · 询问", exact: true }).click();
     await page.getByRole("menuitemradio", { name: /自动接受编辑/ }).click();
     await prompt.fill("Claude message");
@@ -2733,6 +2876,32 @@ test("async questions support keyboard choices, free text, retry identity and id
   } finally { acknowledge?.(); await hub.close(); }
 });
 
+test("an idle async question can be cancelled without interrupting a turn or creating a follow-up", { timeout: 60000 }, async () => {
+  const hub = await fixture(); const { page, state } = hub;
+  const sessionId = state.sessions[0].sessionId;
+  const questions = [{ question: "Which format?", options: [{ label: "JSON" }, { label: "CSV" }] }];
+  state.sessions[0] = { ...state.sessions[0], status: "waiting_approval", pendingAsyncQuestion: { turnActive: false, requestId: "m:cancel-ask", questions } };
+  hub.event(sessionId, { type: "message", role: "assistant", itemId: "cancel-ask", text: "", delivery: "async", questions });
+  try {
+    await hub.go();
+    const form = page.locator(".pending-approvals .approval-questions");
+    await expect(form).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "停止当前任务", exact: true })).toHaveCount(0);
+    await form.getByRole("button", { name: "取消提问", exact: true }).click();
+    await expect(form).toHaveCount(0);
+    await expect(page.locator(".approval-record-cancel").getByText("提问已取消", { exact: true })).toBeVisible();
+    assert.deepEqual(state.questionCancellations, [{ requestId: "m:cancel-ask", decision: "cancel" }]);
+    assert.deepEqual(state.interrupts, []);
+    assert.deepEqual(state.requests, []);
+    assert.deepEqual(state.approvals, []);
+
+    await page.reload();
+    await expect(page.locator(".pending-approvals .approval-questions")).toHaveCount(0);
+    await expect(page.locator(".approval-record-cancel").getByText("提问已取消", { exact: true })).toBeVisible();
+    assert.deepEqual(hub.errors, []);
+  } finally { await hub.close(); }
+});
+
 test("async questions without delivery metadata render when empty and steer active turns", { timeout: 60000 }, async () => {
   const hub = await fixture(); const { page, state } = hub;
   const sessionId = state.sessions[0].sessionId;
@@ -2743,6 +2912,7 @@ test("async questions without delivery metadata render when empty and steer acti
     await hub.go();
     const form = page.locator(".pending-approvals .approval-questions");
     await expect(page.locator(".timeline-block.approval-record").getByText("Which format?", { exact: true })).toBeVisible();
+    await expect(form.getByRole("button", { name: "取消提问", exact: true })).toHaveCount(0);
     await expect(form.getByRole("button", { name: "提交回答", exact: true })).toBeDisabled();
     hub.update({ stale: false });
     await expect(form.getByRole("button", { name: "提交回答", exact: true })).toBeEnabled();
@@ -2840,7 +3010,9 @@ test("a job without a session stays in the conversation with final text, jobs re
     await expect(page.locator(".session-header .session-tab.selected .tab-title")).toHaveText("Existing conversation");
     await page.setViewportSize({ width: 1440, height: 900 }); await page.getByRole("button", { name: "New conversation", exact: true }).click();
     await page.getByRole("textbox", { name: "Prompt", exact: true }).waitFor();
-    await page.getByRole("button", { name: "Agent", exact: true }).click(); await page.getByRole("menuitemradio", { name: "codex", exact: true }).click();
+    const agentChip = page.getByRole("button", { name: "Agent", exact: true });
+    assert.equal(await agentChip.evaluate(element => element.lastChild?.textContent?.trim()), "Codex");
+    await agentChip.click(); await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
     state.models = []; await page.reload();
     await page.getByRole("button", { name: "Model", exact: true }).click(); assert.equal(await page.getByRole("menuitemradio").count(), 2);
     await page.getByRole("group", { name: "Reasoning effort", exact: true }).getByRole("menuitemradio", { name: "Default", exact: true }).waitFor();

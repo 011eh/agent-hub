@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import type { AppServerHealth, Job, MachineMeta, SessionMeta } from "./model";
 import type { SystemHealth, McpInfo, McpCallEntry, McpSessionEntry, HubLogEntry, LogLevel, SettingsView } from "../../src/model/system";
 import type { PeerErrorCategory } from "../../src/model/system";
-import { SettingsLoadError, SettingsPanel, settingsPaths, BrowserPreferences } from "./SettingsPanel";
+import { SettingsLoadError, SettingsPanel, settingsPaths } from "./SettingsPanel";
 import { AccountQuotas } from "./SessionDetails";
 import { MachineIcon, machineColorProps, machineDisplayName } from "./MachineBadge";
 import { CopyButton } from "./components";
@@ -381,7 +381,7 @@ export function SystemPage({ tab, sessions }: { tab: SystemTab; sessions: Sessio
       {tab === "jobs" ? <JobsList /> : null}
       {tab === "mcp" && info ? <Mcp info={info} calls={calls} usage={usage} sessions={sessions} /> : null}
       {tab === "logs" && !loading ? <Logs entries={logs} follow={follow} setFollow={setFollow} /> : null}
-      {tab === "settings" ? <><BrowserPreferences /><SettingsMachines machines={machines} target={settingsTarget} onSelect={setSettingsMachine} /></> : null}
+      {tab === "settings" ? <SettingsMachines machines={machines} target={settingsTarget} onSelect={setSettingsMachine} /> : null}
     </div>
   </div>;
 }
