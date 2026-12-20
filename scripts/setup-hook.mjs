@@ -22,14 +22,19 @@ function agenthubHome() {
 const source = fileURLToPath(new URL("./claude-hook.mjs", import.meta.url));
 const codexSource = fileURLToPath(new URL("./codex-hook.mjs", import.meta.url));
 const dispatchSource = fileURLToPath(new URL("./hub-dispatch.mjs", import.meta.url));
+// The Claude status line imports this module from the bin directory as well.
+const statuslineSource = fileURLToPath(new URL("./claude-statusline-report.mjs", import.meta.url));
 const targetDir = join(agenthubHome(), "bin");
 const target = join(targetDir, "claude-hook.mjs");
 const codexTarget = join(targetDir, "codex-hook.mjs");
 const dispatchTarget = join(targetDir, "hub-dispatch.mjs");
+const statuslineTarget = join(targetDir, "claude-statusline-report.mjs");
 await mkdir(targetDir, { recursive: true });
 await copyFile(source, target);
 await copyFile(codexSource, codexTarget);
 await copyFile(dispatchSource, dispatchTarget);
+await copyFile(statuslineSource, statuslineTarget);
 console.log(`Deployed ${target}`);
 console.log(`Deployed ${codexTarget}`);
 console.log(`Deployed ${dispatchTarget}`);
+console.log(`Deployed ${statuslineTarget}`);
