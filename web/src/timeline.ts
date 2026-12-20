@@ -53,7 +53,7 @@ export type Block = Base &
           status: "pending" | "in_progress" | "completed";
         }[];
       }
-    | { k: "approval"; text: string; details?: string; requestId?: string; options?: ApprovalDecision[]; callId?: string; questions?: ApprovalQuestion[]; resolved?: boolean; decision?: ApprovalDecision; answers?: ApprovalAnswers; notes?: ApprovalAnswers }
+    | { k: "approval"; text: string; details?: string; requestId?: string; options?: ApprovalDecision[]; callId?: string; questions?: ApprovalQuestion[]; readOnly?: boolean; resolved?: boolean; decision?: ApprovalDecision; answers?: ApprovalAnswers; notes?: ApprovalAnswers }
     | { k: "status"; status: SessionStatus; marker?: "completed" | "error" | "interrupted"; error?: string; turnId?: string; acknowledgmentAt?: string }
     | { k: "other"; label: string; raw?: unknown }
   );
@@ -154,7 +154,7 @@ export function applyEvents(
     if (event.type === "tool_call" && /(?:^|[./])request_user_input_async$/.test(event.name)) asyncCalls.add(event.callId);
   }
   const approvalKey = (event: Extract<HubEvent, { type: "approval_request" }>) =>
-    event.callId && questionsByCall.has(event.callId) ? `t:${event.callId}` : event.requestId ? `a:${event.requestId}` : `e:${event.seq}`;
+    event.callId && questionsByCall.has(event.callId) ? `t:${event.callId}` : event.callId ? `a:call:${event.callId}` : event.requestId ? `a:${event.requestId}` : `e:${event.seq}`;
   const requests = new Map(ordered.flatMap(event => event.type === "approval_request" && event.requestId ? [[event.requestId, approvalKey(event)] as const] : []));
   const overflow = ordered.length > MAX_EVENTS;
   const rebuild = merged || fresh.some((event) => event.seq <= timeline.lastSeq || event.type === "approval_request" || event.type === "approval_resolved" || event.type === "async_question_resolved" || event.type === "message" && !!event.questions?.length || "callId" in event && !!event.callId && questionsByCall.has(event.callId));
@@ -329,7 +329,8 @@ export function applyEvents(
         const key = approvalKey(event);
         const previous = get(key);
         const record = previous?.k === "approval" ? previous : undefined;
-        put({ ...base, ...record, key, k: "approval", text: event.text, details: event.details, requestId: event.requestId, options: event.options, callId: event.callId, questions: event.questions ?? record?.questions });
+        put({ ...base, ...record, key, k: "approval", text: event.text, details: event.details, requestId: event.requestId, options: event.options, callId: event.callId,
+          questions: event.questions ?? record?.questions, readOnly: event.readOnly, resolved: false, decision: undefined, answers: undefined, notes: undefined, endTs: undefined, endSeq: undefined });
         break;
       }
       case "approval_resolved": {
@@ -463,7 +464,7 @@ export function applyEvents(
           compact.push({ ...base, type: "plan", entries: block.entries });
           break;
         case "approval":
-          compact.push({ ...base, seq: block.seq, type: "approval_request", text: block.text, details: block.details, requestId: block.requestId, options: block.options, callId: block.callId, questions: block.questions });
+          compact.push({ ...base, seq: block.seq, type: "approval_request", text: block.text, details: block.details, requestId: block.requestId, options: block.options, callId: block.callId, questions: block.questions, readOnly: block.readOnly });
           if (block.resolved && block.requestId && seq !== block.seq)
             compact.push({ ...base, ts: block.endTs ?? block.ts, type: "approval_resolved", requestId: block.requestId, decision: block.decision, answers: block.answers, notes: block.notes });
           break;

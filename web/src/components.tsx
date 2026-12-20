@@ -504,7 +504,7 @@ export const TimelineBlock = memo(function TimelineBlock({
         </details>
       );
     case "approval":
-      return <ApprovalRequest value={block.text} details={block.details} requestId={block.requestId} resolved={block.resolved} decision={block.decision} answers={block.answers} notes={block.notes} questions={block.questions}><Timestamp ts={block.ts} /></ApprovalRequest>;
+      return <ApprovalRequest value={block.text} details={block.details} requestId={block.requestId} readOnly={block.readOnly} resolved={block.resolved} decision={block.decision} answers={block.answers} notes={block.notes} questions={block.questions}><Timestamp ts={block.ts} /></ApprovalRequest>;
     case "status":
       if (block.status === "running") return null;
       if (block.marker === "error" || block.status === "error") return <ErrorMarker block={block} views={views} onLayoutChange={onLayoutChange} />;

@@ -8,6 +8,9 @@ import { digest, string, title, type JsonObject } from "./mapping.ts";
 
 const hookEvents = new Set(["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "SubagentStart", "SubagentStop", "Stop", "Interrupt", "SessionEnd"]);
 
+export const CODEX_HOOK_APPROVAL_DELAY_MS = 1500;
+export const CODEX_HOOK_APPROVAL_MAX_LIFETIME_MS = 60_000;
+
 export function isAgentHubCodexHookCommand(command: unknown): command is string {
   return typeof command === "string" && /--agenthub-codex-hook|(?:^|[\\/])agenthub-hook\.mjs(?:"|\s|$)/.test(command);
 }
@@ -85,7 +88,7 @@ function hookState(record: JsonObject, previous?: CodexHookState): CodexHookStat
   if (event === "PreCompact") status = "compacting";
   if (event === "SessionEnd" || event === "Interrupt") status = "idle";
   // Stop and SubagentStop are advisory. Other hooks may ask Codex to continue.
-  // PermissionRequest is activity only because a sibling hook can auto-approve.
+  // PermissionRequest remains running here; CodexSource delays its approval status.
   if (status) {
     state.status = status;
     state.statusAt = at;
@@ -98,6 +101,7 @@ function hookState(record: JsonObject, previous?: CodexHookState): CodexHookStat
 export class CodexHookSpool {
   readonly states: Map<string, CodexHookState>;
   private readonly tails = new Map<string, SpoolTail>();
+  private readonly receivedEvents: JsonObject[] = [];
   private readonly index: CursorIndex;
   private readonly path: string;
   private readonly maxBytes: number;
@@ -112,6 +116,8 @@ export class CodexHookSpool {
   }
 
   get lastReceivedAt(): string | undefined { return this.latestUpdatedAt; }
+
+  drainEvents(): JsonObject[] { return this.receivedEvents.splice(0); }
 
   async poll(): Promise<Set<string>> {
     const changed = new Set<string>();
@@ -151,6 +157,7 @@ export class CodexHookSpool {
     const fingerprint = digest(prefix.toString("base64"));
     await next.reader.drainBatches(path, info.size, (lines, offset) => {
       const changed = new Map<string, CodexHookState>();
+      const receivedEvents: JsonObject[] = [];
       const updated = { ...next.checkpoint, offset, fingerprintBytes, fingerprint };
       this.index.transaction(() => {
         for (const { record } of lines) {
@@ -162,6 +169,7 @@ export class CodexHookSpool {
           if (!state) continue;
           this.index.saveHookState(key, state);
           changed.set(id, state);
+          receivedEvents.push(record);
           if (state !== previous) changedIds.add(id);
         }
         this.index.saveHookCheckpoint(path, updated);
@@ -171,6 +179,7 @@ export class CodexHookSpool {
         this.states.set(id, state);
         if (!this.latestUpdatedAt || state.updatedAt > this.latestUpdatedAt) this.latestUpdatedAt = state.updatedAt;
       }
+      this.receivedEvents.push(...receivedEvents);
     });
     return changedIds;
   }

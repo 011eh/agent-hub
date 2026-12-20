@@ -93,13 +93,13 @@ test("Codex hook status expiry still refreshes within one poll without a new spo
   assert.deepEqual(statuses, ["unknown"]);
 });
 
-test("Codex Stop hooks are advisory and permission hooks do not create web approvals", async t => {
+test("Codex Stop hooks without an approval stay advisory and permission requests wait before display", async t => {
   const { root, sessions, statePath, spoolPath } = await workspace();
   const at = new Date().toISOString();
   await writeFile(spoolPath, hook("stopped-session", "Stop", "stop-event", at, { turn_id: "turn-1" }) +
     hook("permission-session", "PermissionRequest", "permission-event", at, { turn_id: "turn-2", tool_name: "Bash" }));
   const events: HubEvent[] = [];
-  const source = new CodexSource("test", { sessionsDir: sessions, statePath, spoolPath, appServerUrls: [], pollMs: 10 });
+  const source = new CodexSource("test", { sessionsDir: sessions, statePath, spoolPath, appServerUrls: [], pollMs: 10, hookApprovalDelayMs: 75 });
   t.after(async () => { await source.stop(); await rm(root, { recursive: true, force: true }); });
   await source.start(event => events.push(event));
   const sessionsById = new Map((await source.listSessions()).map(meta => [meta.nativeId, meta]));
@@ -108,6 +108,147 @@ test("Codex Stop hooks are advisory and permission hooks do not create web appro
   assert.equal(sessionsById.get("permission-session")?.pendingApprovals, undefined);
   assert.equal((await source.readEvents("permission-session")).items.some(event => event.type === "approval_request"), false);
   assert.equal(events.some(event => event.type === "approval_request"), false);
+  await waitFor(() => events.find(event => event.type === "approval_request"));
+  const permission = (await source.listSessions()).find(meta => meta.nativeId === "permission-session");
+  assert.equal(permission?.status, "waiting_approval");
+  assert.equal(permission?.pendingApprovals, undefined);
+  const request = events.find(event => event.type === "approval_request");
+  assert.ok(request && request.type === "approval_request");
+  assert.equal(request.readOnly, true);
+  assert.match(request.requestId ?? "", /^hook:/);
+  assert.match(request.text, /Bash/);
+  assert.equal(request.options, undefined);
+  assert.equal((await source.readEvents("permission-session")).items.filter(event => event.type === "approval_request").length, 1);
+});
+
+test("Codex permission hooks resolved before the delay never display an approval", async t => {
+  const { root, sessions, statePath, spoolPath } = await workspace();
+  const at = new Date().toISOString();
+  const events: HubEvent[] = [];
+  const source = new CodexSource("test", { sessionsDir: sessions, statePath, spoolPath, appServerUrls: [], pollMs: 10, hookApprovalDelayMs: 80 });
+  t.after(async () => { await source.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(event => events.push(event));
+  await appendFile(spoolPath, hook("fast", "PermissionRequest", "fast-request", at, { turn_id: "turn-1", tool_name: "Bash", tool_use_id: "call-1" }) +
+    hook("fast", "PostToolUse", "fast-response", at, { turn_id: "turn-1", tool_use_id: "call-1" }));
+  await waitFor(async () => (await source.listSessions()).find(meta => meta.nativeId === "fast")?.status === "running");
+  await delay(110);
+  assert.equal(events.some(event => event.type === "approval_request" || event.type === "approval_resolved"), false);
+  assert.equal((await source.readEvents("fast")).items.some(event => event.type === "approval_request"), false);
+});
+
+for (const [completion, expectedStatus] of [["PostToolUse", "running"], ["Stop", "idle"], ["Interrupt", "idle"], ["PreToolUse", "running"], ["UserPromptSubmit", "running"]] as const) {
+  test(`Codex hook approval resolves on ${completion} and restores ${expectedStatus}`, async t => {
+    const { root, sessions, statePath, spoolPath } = await workspace();
+    const events: HubEvent[] = [];
+    const source = new CodexSource("test", { sessionsDir: sessions, statePath, spoolPath, appServerUrls: [], pollMs: 10, hookApprovalDelayMs: 20 });
+    t.after(async () => { await source.stop(); await rm(root, { recursive: true, force: true }); });
+    await source.start(event => events.push(event));
+    await appendFile(spoolPath, hook("held", "PermissionRequest", "ask", new Date().toISOString(), {
+      turn_id: "turn-one", tool_use_id: "command-1", tool_name: "Bash", tool_input: { command: `git status ${"x".repeat(750)}` },
+    }));
+    const request = await waitFor(() => events.find(event => event.type === "approval_request"));
+    assert.ok(request.type === "approval_request");
+    assert.equal(request.readOnly, true);
+    assert.match(request.text, /^Bash: git status/);
+    assert.ok(request.text.length < 700);
+    assert.equal((await source.listSessions()).find(meta => meta.nativeId === "held")?.status, "waiting_approval");
+    await appendFile(spoolPath, hook("held", completion, "completed", new Date().toISOString(), {
+      turn_id: completion === "UserPromptSubmit" ? "next-turn" : "turn-one", tool_use_id: completion === "PreToolUse" || completion === "PostToolUse" ? "command-2" : "command-1",
+    }));
+    const resolved = await waitFor(() => events.find(event => event.type === "approval_resolved"));
+    assert.ok(resolved.type === "approval_resolved");
+    assert.equal(resolved.requestId, request.requestId);
+    assert.equal(resolved.decision, undefined);
+    assert.equal((await source.listSessions()).find(meta => meta.nativeId === "held")?.status, expectedStatus);
+    assert.equal((await source.readEvents("held")).items.filter(event => event.type === "approval_resolved").length, 1);
+  });
+}
+
+test("Codex hook approval expires without a resolving hook", async t => {
+  const { root, sessions, statePath, spoolPath } = await workspace();
+  const events: HubEvent[] = [];
+  const source = new CodexSource("test", { sessionsDir: sessions, statePath, spoolPath, appServerUrls: [], pollMs: 10, hookApprovalDelayMs: 15, hookApprovalMaxLifetimeMs: 160 });
+  t.after(async () => { await source.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(event => events.push(event));
+  await appendFile(spoolPath, hook("expired", "PermissionRequest", "ask", new Date().toISOString(), { turn_id: "turn-one", tool_name: "Bash" }));
+  await waitFor(() => events.find(event => event.type === "approval_request"));
+  await waitFor(() => events.find(event => event.type === "approval_resolved"));
+  assert.notEqual((await source.listSessions()).find(meta => meta.nativeId === "expired")?.status, "waiting_approval");
+});
+
+test("Codex hook-derived approval request IDs cannot be answered through the control API", async t => {
+  const { root, sessions, statePath, spoolPath } = await workspace();
+  const server = new FakeAppServer((message, peer) => {
+    if (message.method === "initialize") peer.send({ id: message.id, result: {} });
+    if (message.method === "thread/list") peer.send({ id: message.id, result: { data: [{ id: "external", status: { type: "idle", activeFlags: [] } }], nextCursor: null } });
+  });
+  await server.start();
+  const events: HubEvent[] = [];
+  const source = new CodexSource("test", { sessionsDir: sessions, statePath, spoolPath, appServerUrls: [server.url], appServer: { autoStart: false }, pollMs: 10, hookApprovalDelayMs: 15 });
+  t.after(async () => { await source.stop(); await server.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(event => events.push(event));
+  await waitFor(() => source.control?.controllable("external"));
+  await appendFile(spoolPath, hook("external", "PermissionRequest", "ask", new Date().toISOString(), { turn_id: "turn-one", tool_name: "Bash" }));
+  const request = await waitFor(() => events.find(event => event.type === "approval_request"));
+  assert.ok(request.type === "approval_request");
+  assert.equal(request.readOnly, true);
+  await assert.rejects(source.control!.respond("external", request.requestId!, "accept"), { code: "not_found" });
+  assert.deepEqual(source.control!.pendingApprovals("external"), []);
+});
+
+test("a later matching app-server approval closes its read-only hook record", async t => {
+  const { root, sessions, statePath, spoolPath } = await workspace();
+  const server = new FakeAppServer((message, peer) => {
+    if (message.method === "initialize") peer.send({ id: message.id, result: {} });
+    if (message.method === "thread/list") peer.send({ id: message.id, result: { data: [{ id: "external-late", status: { type: "active", activeFlags: [] } }], nextCursor: null } });
+    if (message.method === "thread/resume") peer.send({ id: message.id, result: { thread: { id: "external-late", status: { type: "active", activeFlags: [] } } } });
+  });
+  await server.start();
+  const events: HubEvent[] = [];
+  const source = new CodexSource("test", { sessionsDir: sessions, statePath, spoolPath, appServerUrls: [server.url], appServer: { autoStart: false }, pollMs: 10, hookApprovalDelayMs: 15 });
+  t.after(async () => { await source.stop(); await server.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(event => events.push(event));
+  await waitFor(() => source.control?.controllable("external-late"));
+  await appendFile(spoolPath, hook("external-late", "PermissionRequest", "ask", new Date().toISOString(), { turn_id: "turn-one", tool_use_id: "command-1", tool_name: "Bash" }));
+  const hookRequest = await waitFor(() => events.find(event => event.type === "approval_request" && event.readOnly));
+  assert.ok(hookRequest.type === "approval_request");
+  server.peers[0]!.send({ id: "native-request", method: "item/commandExecution/requestApproval", params: { threadId: "external-late", turnId: "turn-one", itemId: "command-1", command: "git status" } });
+  await waitFor(() => events.find(event => event.type === "approval_resolved" && event.requestId === hookRequest.requestId));
+  const nativeRequest = await waitFor(() => events.find(event => event.type === "approval_request" && event.requestId === "native-request"));
+  assert.ok(nativeRequest.type === "approval_request");
+  assert.equal(nativeRequest.readOnly, undefined);
+  assert.deepEqual(source.control!.pendingApprovals("external-late").map(approval => approval.requestId), ["native-request"]);
+});
+
+test("Codex hook permission requests do not duplicate app-server approvals on a hub-held turn", async t => {
+  const { root, sessions, statePath, spoolPath } = await workspace();
+  const threadId = "hub-held";
+  const server = new FakeAppServer((message, peer) => {
+    if (message.method === "initialize") peer.send({ id: message.id, result: {} });
+    if (message.method === "thread/list") peer.send({ id: message.id, result: { data: [], nextCursor: null } });
+    if (message.method === "thread/start") peer.send({ id: message.id, result: { thread: { id: threadId } } });
+    if (message.method === "turn/start") peer.send({ id: message.id, result: { turn: { id: "turn-held", status: "inProgress" } } });
+    if (message.method === "hooks/list") peer.send({ id: message.id, result: { data: [] } });
+  });
+  await server.start();
+  const events: HubEvent[] = [];
+  const source = new CodexSource("test", { sessionsDir: sessions, statePath, spoolPath, appServerUrls: [server.url], appServer: { autoStart: false }, pollMs: 10, hookApprovalDelayMs: 25 });
+  t.after(async () => { await source.stop(); await server.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(event => events.push(event));
+  await source.control!.start({ cwd: root, prompt: "Check permissions" });
+  const peer = server.peers[0]!;
+  peer.send({ method: "turn/started", params: { threadId, turn: { id: "turn-held", status: "inProgress" } } });
+  await appendFile(spoolPath, hook(threadId, "PermissionRequest", "ask", new Date().toISOString(), { turn_id: "turn-held", tool_use_id: "command-1", tool_name: "Bash" }));
+  await delay(65);
+  assert.equal(events.some(event => event.type === "approval_request"), false);
+  peer.send({ id: "server-request", method: "item/commandExecution/requestApproval", params: { threadId, turnId: "turn-held", itemId: "command-1", command: "git status" } });
+  const request = await waitFor(() => events.find(event => event.type === "approval_request"));
+  assert.ok(request.type === "approval_request");
+  assert.equal(request.requestId, "server-request");
+  assert.equal(request.readOnly, undefined);
+  assert.ok(request.options?.includes("accept"));
+  assert.equal(events.filter(event => event.type === "approval_request").length, 1);
+  assert.equal((await source.listSessions()).find(meta => meta.nativeId === threadId)?.pendingApprovals?.length, 1);
 });
 
 test("Codex hook spool waits for complete UTF-8 JSON lines before discovering a session", async t => {

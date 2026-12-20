@@ -197,8 +197,8 @@ export type HubEvent = {
   | { type: "tool_call"; callId: string; name: string; server?: string; title?: string; input?: unknown; compaction?: ContextCompaction; questions?: ApprovalQuestion[] }
   | { type: "tool_call_update"; callId: string; status?: TaskStatus; outputDelta?: string; output?: string; exitCode?: number; taskId?: string; background?: boolean; compaction?: ContextCompaction; questionResponse?: QuestionResponse }
   | { type: "plan"; entries: { text: string; status: "pending" | "in_progress" | "completed" }[] }
-  | { type: "approval_request"; callId?: string; text: string; details?: string; requestId?: string; options?: ApprovalDecision[]; questions?: ApprovalQuestion[] }
-  /** A hub-answerable approval left the pending list; decision is absent when it was answered or withdrawn elsewhere. */
+  | { type: "approval_request"; callId?: string; text: string; details?: string; requestId?: string; options?: ApprovalDecision[]; questions?: ApprovalQuestion[]; readOnly?: boolean }
+  /** An approval left the pending state. Decision is absent when its outcome was handled elsewhere or is unknown. */
   | ({ type: "approval_resolved"; requestId: string } & QuestionResponse)
   | { type: "async_question_resolved"; requestId: string; decision: "cancel" }
   | { type: "status_changed"; status: SessionStatus; marker?: TurnMarker; error?: string; turnId?: string }

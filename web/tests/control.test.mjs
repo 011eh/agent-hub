@@ -363,6 +363,39 @@ test("approval identity, options and details survive timeline folding and older-
   assert.equal(settled?.details, approval.details);
 });
 
+test("hook and later app-server approval reports for the same call share one timeline card", () => {
+  const sessionId = "test:codex:external";
+  const timeline = applyEvents(emptyTimeline(), [
+    { sessionId, seq: 1, ts: "2026-11-29T01:00:00Z", type: "approval_request", requestId: "hook:request", callId: "command-1", readOnly: true, text: "Bash: git status" },
+    { sessionId, seq: 2, ts: "2026-11-29T01:00:01Z", type: "approval_resolved", requestId: "hook:request" },
+    { sessionId, seq: 3, ts: "2026-11-29T01:00:02Z", type: "approval_request", requestId: "native-request", callId: "command-1", options: ["accept", "decline"], text: "Allow command?" },
+  ]);
+  const approvals = timeline.blocks.filter(block => block.k === "approval");
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].requestId, "native-request");
+  assert.equal(approvals[0].readOnly, undefined);
+  assert.equal(approvals[0].resolved, false);
+});
+
+test("Codex hook approvals stay display-only when the session is controllable", { timeout: 60000 }, async () => {
+  const hub = await fixture();
+  const { page, state } = hub;
+  const session = state.sessions[0];
+  const requestId = "hook:read-only";
+  session.status = "waiting_approval";
+  session.pendingApprovals = [];
+  hub.event(session.sessionId, { type: "approval_request", requestId, readOnly: true, text: "Bash: git status --short" });
+  try {
+    await hub.go();
+    const record = page.locator(".timeline-block.approval");
+    await record.getByText("等待审批（在原客户端中处理）", { exact: true }).waitFor();
+    await expect(record).toContainText("Bash: git status --short");
+    assert.equal(await record.locator(".approval-actions button").count(), 0);
+    assert.equal(await page.locator(".approval-lost").count(), 0);
+    assert.equal(state.approvals.length, 0);
+  } finally { await hub.close(); }
+});
+
 test("a new Claude conversation uses a generic default when no model is configured", { timeout: 60000 }, async () => {
   const hub = await fixture();
   try {

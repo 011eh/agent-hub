@@ -354,11 +354,11 @@ function QuestionForm({ requestId, questions, options, onRespond, disabledReason
   </form>;
 }
 
-export function ApprovalRequest({ requestId, value, details, resolved, decision, answers, notes, questions, asynchronous, children }: { requestId?: string; value: string; details?: string; resolved?: boolean; decision?: ApprovalDecision; answers?: ApprovalAnswers; notes?: ApprovalAnswers; questions?: ApprovalQuestion[]; asynchronous?: boolean; children?: ReactNode }) {
+export function ApprovalRequest({ requestId, value, details, readOnly, resolved, decision, answers, notes, questions, asynchronous, children }: { requestId?: string; value: string; details?: string; readOnly?: boolean; resolved?: boolean; decision?: ApprovalDecision; answers?: ApprovalAnswers; notes?: ApprovalAnswers; questions?: ApprovalQuestion[]; asynchronous?: boolean; children?: ReactNode }) {
   const control = useContext(ControlContext);
   const pending = !!requestId && !resolved && !control?.answered.has(requestId) && (asynchronous ? control?.asyncQuestion?.key === requestId : !!control?.session.pendingApprovals?.some(approval => approval.requestId === requestId));
   // Hub-answerable requests: the docked panel above the composer holds the buttons, the timeline only records state and result.
-  if (requestId && (control?.allowed || resolved || asynchronous)) {
+  if (requestId && !readOnly && (control?.allowed || resolved || asynchronous)) {
     const state = pending ? "pending" : decision ?? "ended";
     const asking = Boolean(questions?.length || Object.keys(answers ?? {}).length);
     const title = asking ? pending ? t.questionPending : Object.values(answers ?? {}).some(Boolean) || Object.values(notes ?? {}).some(Boolean) ? t.questionAnswered
@@ -377,10 +377,10 @@ export function ApprovalRequest({ requestId, value, details, resolved, decision,
     </article>;
   }
   return <article className="timeline-block approval">
-    <div className="approval-heading"><strong><Icon name="alert" size={14} /> {control?.allowed ? labels.waiting : text.waiting}</strong>{children}</div>
+    <div className="approval-heading"><strong><Icon name="alert" size={14} /> {resolved ? t.approvalEnded : readOnly ? text.waiting : control?.allowed ? labels.waiting : text.waiting}</strong>{children}</div>
     <p>{value}</p>
     {details ? <details className="approval-details"><summary>{text.more}<Icon name="chevronRight" size={13} /></summary><pre>{details}</pre></details> : null}
-    <ApprovalActions requestId={requestId} />
+    {!readOnly ? <ApprovalActions requestId={requestId} /> : null}
   </article>;
 }
 
@@ -643,6 +643,7 @@ export function SessionControlFooter() {
     return () => { interruptRequest.current = undefined; };
   }, [session.sessionId]);
   const pending = session.pendingApprovals?.filter(approval => !control.answered.has(approval.requestId)) ?? [];
+  const readOnlyApproval = sessionData.timeline.blocks.some(block => block.k === "approval" && block.readOnly && !block.resolved);
   const asyncQuestion = control.asyncQuestion && !control.answered.has(control.asyncQuestion.key) ? control.asyncQuestion : undefined;
   const machine = machines.find(machine => machine.name === session.machine);
   const retryAccess = Boolean(retryJob && online && controlAllowed && (local || machine?.online === true && machine.controlAllowed !== false));
@@ -735,7 +736,7 @@ export function SessionControlFooter() {
       if (event.target instanceof HTMLInputElement && event.target.type === "text") return;
       if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.nativeEvent.isComposing && shortcut(event.key)) event.preventDefault();
     }}>{[...pending].sort((a, b) => a.at.localeCompare(b.at)).map(approval => <DockedApproval key={approval.requestId} requestId={approval.requestId} value={approval.text} details={approval.details} asks={Boolean(approval.questions)} />)}</section> : null}
-    {!control.board && allowed && !retryJob && session.status === "waiting_approval" && !pending.length && !session.pendingAsyncQuestion && !control.asyncQuestion ? <div className="control-approval approval-lost" role="status"><Icon name="alert" /><span>{c.approvalLost}</span>
+    {!control.board && allowed && !retryJob && session.status === "waiting_approval" && !pending.length && !session.pendingAsyncQuestion && !control.asyncQuestion && !readOnlyApproval ? <div className="control-approval approval-lost" role="status"><Icon name="alert" /><span>{c.approvalLost}</span>
       {canInterrupt ? <button type="button" className="text-button" disabled={interruptDisabled} onClick={() => void interrupt()}>{t.interrupt}</button> : null}</div> : null}
     {local || session.terminal?.state === "open" ? <TerminalHint session={session} /> : null}
     {currentFork ? <StartingConversation prompt={currentFork.prompt} job={forkJob} tokens={currentFork.tokens} /> : null}

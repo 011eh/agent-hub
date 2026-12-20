@@ -10,7 +10,7 @@ import type { SourceContext } from "../index.ts";
 import { CursorIndex, type EventRow } from "./cursors.ts";
 import { appliesTo } from "./tasks.ts";
 import { appendedStamp, ByteTail, inheritedRecord, MAX_LINE_BYTES, NO_PROGRESS_RUN_LIMIT, readRange, readRolloutSummary, rolloutPaths, updateSummary, type Summary, type SummaryStamp } from "./rollout.ts";
-import { digest, mapRecord, object, storedEvent, string, text, threadSpawn, title, type JsonObject, type MappedEvent, type EventBody } from "./mapping.ts";
+import { clip, digest, mapRecord, object, storedEvent, string, text, threadSpawn, title, type JsonObject, type MappedEvent, type EventBody } from "./mapping.ts";
 import { CodexObserver, type ObserverSink } from "./observer.ts";
 import { log } from "../../core/observability.ts";
 import { hasSessionContent } from "../../model/session.ts";
@@ -22,7 +22,7 @@ import { codexLockProcesses, codexTerminals, lockStates, type CodexLockProcess }
 import { updateTask } from "../../model/tasks.ts";
 import { CodexAppServerManager } from "./appServer.ts";
 import { contextOverflowFailure } from "../../model/failures.ts";
-import { CodexHookSpool, codexHookHealth } from "./hooks.ts";
+import { CODEX_HOOK_APPROVAL_DELAY_MS, CODEX_HOOK_APPROVAL_MAX_LIFETIME_MS, CodexHookSpool, codexHookHealth } from "./hooks.ts";
 import { readEnv } from "../../env.ts";
 
 export interface CodexSourceOptions {
@@ -55,6 +55,10 @@ export interface CodexSourceOptions {
   spinAction?: "flag" | "interrupt";
   /** Hours an unanswered question keeps a session waiting once no turn is active. */
   recentWindowHours?: number;
+  /** Delay before exposing a Codex hook approval so sibling auto-approvers can finish first. */
+  hookApprovalDelayMs?: number;
+  /** Maximum time a hook-derived approval may stay pending. */
+  hookApprovalMaxLifetimeMs?: number;
   debug?: (message: string) => void;
 }
 interface Rollout {
@@ -63,6 +67,22 @@ interface Rollout {
   tail: ByteTail;
   initialEnd: number;
   stamp?: SummaryStamp;
+}
+interface HookApproval {
+  nativeId: string;
+  requestId: string;
+  at: string;
+  turnId?: string;
+  callId?: string;
+  text: string;
+  delayTimer?: ReturnType<typeof setTimeout>;
+  expiryTimer?: ReturnType<typeof setTimeout>;
+  visible: boolean;
+}
+interface HookStatusOverride {
+  status: SessionStatus;
+  at: string;
+  turnId?: string;
 }
 
 function positive(value: number | undefined, fallback: number, key: string): number {
@@ -101,7 +121,11 @@ export class CodexSource implements AgentSource {
   private readonly debug: (message: string) => void;
   private readonly spoolPath: string;
   private readonly maxSpoolBytes: number;
+  private readonly hookApprovalDelayMs: number;
+  private readonly hookApprovalMaxLifetimeMs: number;
   private hookSpool?: CodexHookSpool;
+  private readonly hookApprovals = new Map<string, HookApproval>();
+  private readonly hookStatusOverrides = new Map<string, HookStatusOverride>();
   private readonly observers: CodexObserver[];
   private readonly metas = new Map<string, SessionMeta>();
   private readonly files = new Map<string, Rollout>();
@@ -172,6 +196,8 @@ export class CodexSource implements AgentSource {
     this.debug = options.debug ?? (message => log.info("codex", message));
     this.spoolPath = resolve(options.spoolPath ?? readEnv("AGENTHUB_CODEX_SPOOL").value ?? join(agenthubHome(), "spool", "codex-hooks.jsonl"));
     this.maxSpoolBytes = positive(options.maxSpoolBytes, 8 * 1024 * 1024, "maxSpoolBytes");
+    this.hookApprovalDelayMs = positive(options.hookApprovalDelayMs, CODEX_HOOK_APPROVAL_DELAY_MS, "hookApprovalDelayMs");
+    this.hookApprovalMaxLifetimeMs = positive(options.hookApprovalMaxLifetimeMs, CODEX_HOOK_APPROVAL_MAX_LIFETIME_MS, "hookApprovalMaxLifetimeMs");
     const urls = options.appServerUrls ?? ["ws://127.0.0.1:4500"];
     if (!Array.isArray(urls) || urls.some(url => typeof url !== "string" || !["ws:", "wss:"].includes(new URL(url).protocol))) throw new Error("codex.appServerUrls must contain WebSocket URLs");
     this.capabilities = { liveDelta: urls.length > 0, status: true, control: urls.length > 0 };
@@ -190,6 +216,9 @@ export class CodexSource implements AgentSource {
         if (!this.active) return;
         await this.ingestSession(id);
         at = this.index?.terminalAt(id, body.turnId, body.marker) ?? at;
+        if (body.status === "idle" || body.status === "error") {
+          this.resolveHookApprovals(id, at, body.status, approval => !approval.turnId || !body.turnId || approval.turnId === body.turnId, true, false);
+        }
         this.liveTurns.set(id, { body, at });
         this.statuses.get(id)?.set(url, body.status);
         this.refreshMeta(id, true);
@@ -273,6 +302,10 @@ export class CodexSource implements AgentSource {
       }); },
       event: (url, id, event) => { void this.serial(async () => {
         if (!this.active) return;
+        const appServerCallId = event.body.type === "approval_request" && !event.body.readOnly ? event.body.callId : undefined;
+        if (appServerCallId) {
+          this.resolveHookApprovals(id, new Date().toISOString(), "running", approval => approval.callId === appServerCallId);
+        }
         if (event.body.type !== "status_changed" && event.body.type !== "approval_request" && event.body.type !== "approval_resolved") {
           if (!this.streamOwners.has(id)) this.streamOwners.set(id, url);
           if (this.streamOwners.get(id) !== url) return;
@@ -351,6 +384,7 @@ export class CodexSource implements AgentSource {
   }
 
   async stop(): Promise<void> {
+    this.finishAllHookApprovals("idle");
     this.active = false;
     this.pendingTerminalPoll = Promise.resolve();
     this.terminalPollAt = 0;
@@ -362,6 +396,7 @@ export class CodexSource implements AgentSource {
     this.index?.close(); this.index = undefined; this.emit = undefined; this.upsert = undefined;
     this.files.clear(); this.sessionFiles.clear(); this.metas.clear(); this.statuses.clear(); this.liveTurns.clear(); this.activeAt.clear(); this.attachments.clear(); this.streamOwners.clear();
     this.spinInterrupts.clear(); this.asyncQuestions.clear();
+    this.hookStatusOverrides.clear();
     this.hookFreshnessRefreshedAt.clear();
   }
 
@@ -369,6 +404,109 @@ export class CodexSource implements AgentSource {
     if (!this.active || this.refreshQueued) return;
     this.refreshQueued = true;
     void this.serial(async () => { try { if (this.active) await this.discover(false); } finally { this.refreshQueued = false; } });
+  }
+
+  private processHookEvent(record: JsonObject): void {
+    const nativeId = string(record.session_id);
+    const event = string(record.hook_event_name);
+    const at = string(record.agenthub_received_at ?? record.wheelhouse_received_at ?? record.agent_hub_received_at);
+    if (!nativeId || !at) return;
+    const turnId = string(record.turn_id) || undefined;
+    const callId = string(record.tool_use_id ?? record.tool_call_id ?? record.call_id ?? record.callId ?? record.item_id) || undefined;
+    const override = this.hookStatusOverrides.get(nativeId);
+    if (override && Date.parse(at) >= Date.parse(override.at) && ["UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest"].includes(event)) {
+      this.hookStatusOverrides.delete(nativeId);
+    }
+    if (event === "PermissionRequest") {
+      this.queueHookApproval(record, nativeId, at, turnId, callId);
+      return;
+    }
+    const terminal = event === "Stop" || event === "Interrupt" || event === "SessionEnd";
+    const matches = (approval: HookApproval) => {
+      if (event === "UserPromptSubmit") return true;
+      if (approval.turnId && turnId && approval.turnId !== turnId) return false;
+      return ["PostToolUse", "PreToolUse", "Stop", "Interrupt", "SessionEnd"].includes(event);
+    };
+    this.resolveHookApprovals(nativeId, at, terminal ? "idle" : "running", matches, terminal);
+  }
+
+  private queueHookApproval(record: JsonObject, nativeId: string, at: string, turnId?: string, callId?: string): void {
+    // Hub-owned turns use the app-server request/response path. A hook request on
+    // those turns must not introduce a second, read-only approval card.
+    if (this.control?.owns(nativeId) || this.control?.loaded(nativeId)) return;
+    const age = Date.now() - Date.parse(at);
+    if (age < 0 || age >= this.hookApprovalMaxLifetimeMs) return;
+    const tool = string(record.tool_name) || "Tool";
+    const input = object(record.tool_input);
+    const command = input.command ?? input.description ?? record.command ?? record.description ?? input.path;
+    const description = typeof command === "string" ? command : Array.isArray(command) ? command.map(value => String(value)).join(" ") : JSON.stringify(input);
+    const details = record.tool_input === undefined ? undefined : JSON.stringify(record.tool_input, null, 2);
+    const approval: HookApproval = {
+      nativeId, requestId: `hook:${randomUUID()}`, at, turnId, callId,
+      text: clip(`${tool}: ${description || "Permission requested"}`, 600),
+      visible: false,
+      delayTimer: setTimeout(() => {
+        void this.serial(async () => { if (this.active) this.showHookApproval(approval, details); });
+      }, Math.min(this.hookApprovalDelayMs, this.hookApprovalMaxLifetimeMs - age)),
+    };
+    approval.delayTimer?.unref?.();
+    this.hookApprovals.set(approval.requestId, approval);
+  }
+
+  private showHookApproval(approval: HookApproval, details?: string): void {
+    if (!this.hookApprovals.has(approval.requestId)) return;
+    const age = Date.now() - Date.parse(approval.at);
+    if (age < 0 || age >= this.hookApprovalMaxLifetimeMs || this.control?.owns(approval.nativeId) ||
+        this.control?.loaded(approval.nativeId) || this.control?.pendingApprovals(approval.nativeId).length) {
+      this.removeHookApproval(approval);
+      return;
+    }
+    const terminalAt = this.metas.get(approval.nativeId)?.lastTurnMarkerAt;
+    if (terminalAt && terminalAt >= approval.at) { this.removeHookApproval(approval); return; }
+    approval.visible = true;
+    approval.expiryTimer = setTimeout(() => {
+      void this.serial(async () => {
+        if (!this.hookApprovals.has(approval.requestId)) return;
+        this.resolveHookApprovals(approval.nativeId, new Date().toISOString(), "running", candidate => candidate.requestId === approval.requestId);
+      });
+    }, this.hookApprovalMaxLifetimeMs - age);
+    approval.expiryTimer.unref?.();
+    const at = new Date().toISOString();
+    this.publish(approval.nativeId, { body: { type: "approval_request", requestId: approval.requestId, callId: approval.callId,
+      text: approval.text, details: details ? clip(details, 4_000) : undefined, readOnly: true }, aliases: [] }, at);
+    this.hookStatusOverrides.set(approval.nativeId, { status: "waiting_approval", at, turnId: approval.turnId });
+    this.refreshMeta(approval.nativeId, true);
+    this.publish(approval.nativeId, { body: { type: "status_changed", status: "waiting_approval", turnId: approval.turnId }, aliases: [] }, at);
+  }
+
+  private resolveHookApprovals(nativeId: string, at: string, status: SessionStatus, matches: (approval: HookApproval) => boolean, updateWhenHidden = false, publishStatus = true): void {
+    const resolved = [...this.hookApprovals.values()].filter(approval => approval.nativeId === nativeId && matches(approval));
+    if (!resolved.length) return;
+    const wasVisible = resolved.some(approval => approval.visible);
+    for (const approval of resolved) {
+      this.removeHookApproval(approval);
+    }
+    const anotherVisible = [...this.hookApprovals.values()].some(approval => approval.nativeId === nativeId && approval.visible);
+    const turnId = resolved.find(approval => approval.turnId)?.turnId;
+    if (anotherVisible) this.hookStatusOverrides.set(nativeId, { status: "waiting_approval", at, turnId });
+    else if (status === "idle") this.hookStatusOverrides.set(nativeId, { status, at, turnId });
+    else this.hookStatusOverrides.delete(nativeId);
+    if (publishStatus && (wasVisible || updateWhenHidden)) {
+      this.refreshMeta(nativeId, true);
+      this.publish(nativeId, { body: { type: "status_changed", status: this.metas.get(nativeId)?.status ?? status, turnId }, aliases: [] }, at);
+    }
+    for (const approval of resolved) if (approval.visible) this.publish(nativeId, { body: { type: "approval_resolved", requestId: approval.requestId }, aliases: [] }, at);
+  }
+
+  private removeHookApproval(approval: HookApproval): void {
+    clearTimeout(approval.delayTimer);
+    clearTimeout(approval.expiryTimer);
+    this.hookApprovals.delete(approval.requestId);
+  }
+
+  private finishAllHookApprovals(status: SessionStatus): void {
+    const nativeIds = new Set([...this.hookApprovals.values()].map(approval => approval.nativeId));
+    for (const nativeId of nativeIds) this.resolveHookApprovals(nativeId, new Date().toISOString(), status, () => true, true);
   }
 
   async listSessions(): Promise<SessionMeta[]> {
@@ -670,12 +808,23 @@ export class CodexSource implements AgentSource {
     const rolloutTerminal = (summary?.marker === "task_complete" || summary?.marker === "turn_aborted") && !(hookStatus && !definite.length);
     const sameTurn = Boolean(liveTurn?.body.turnId && liveTurn.body.turnId === summary?.markerTurnId);
     const latestTurn = liveTurn && (sameTurn ? !!liveTurn.body.marker || !rolloutTerminal : !summary?.markerAt || liveTurn.at >= summary.markerAt) ? liveTurn : undefined;
+    let hookOverride = this.hookStatusOverrides.get(id);
+    if (hookOverride && (hook?.statusAt && hookOverride.at < hook.statusAt || latestTurn?.at && hookOverride.at < latestTurn.at)) {
+      this.hookStatusOverrides.delete(id);
+      hookOverride = undefined;
+    }
     const activeAt = this.activeAt.get(id);
     // A live "active" report newer than the rollout's terminal marker belongs to a later turn.
     const activeAfterMarker = definite.some(value => value === "running" || value === "compacting" || value === "waiting_approval") && !!activeAt && (!summary?.markerAt || activeAt >= summary.markerAt);
     const useRolloutTerminal = rolloutTerminal && !latestTurn && (!activeAfterMarker || sameTurn) && !definite.includes("waiting_approval");
     const terminal = latestTurn?.body.marker ?? (useRolloutTerminal ? status === "error" ? "error" : summary.marker === "turn_aborted" ? "interrupted" : "completed" : undefined);
-    const reportedStatus = terminal ? latestTurn?.body.status ?? status : definite.includes("compacting") ? "compacting" : definite.includes("waiting_approval") ? "waiting_approval" : latestTurn?.body.status === "running" || definite.includes("running") ? "running" : definite.at(-1) ?? hookStatus ?? status;
+    const reportedStatus = terminal ? latestTurn?.body.status ?? status
+      : definite.includes("waiting_approval") ? "waiting_approval"
+      : hookOverride?.status === "waiting_approval" ? "waiting_approval"
+      : hookOverride?.status === "idle" ? "idle"
+      : definite.includes("compacting") ? "compacting"
+      : latestTurn?.body.status === "running" || definite.includes("running") ? "running"
+      : definite.at(-1) ?? hookStatus ?? status;
     const terminalAt = terminal ? this.index?.terminalAt(id, latestTurn?.body.turnId ?? summary?.markerTurnId, terminal) ?? latestTurn?.at ?? summary?.markerAt : undefined;
     changed ||= meta.lastTurnMarker !== terminal || meta.lastTurnMarkerAt !== terminalAt;
     meta.lastTurnMarker = terminal;
@@ -787,6 +936,7 @@ export class CodexSource implements AgentSource {
 
   private async readHooks(initial: boolean): Promise<void> {
     const updatedHooks = await this.hookSpool?.poll() ?? new Set<string>();
+    for (const record of this.hookSpool?.drainEvents() ?? []) this.processHookEvent(record);
     void this.refreshHookHealth();
     for (const state of this.hookSpool?.states.values() ?? []) {
       const existing = this.metas.has(state.nativeId);
