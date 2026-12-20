@@ -556,6 +556,25 @@ export function TimelineView({
       cancelAnimationFrame(scrollFrame.current);
     };
   }, [cache, onConnection]);
+
+  useLayoutEffect(() => {
+    const footer = scrollRef.current?.closest(".session-view")?.querySelector<HTMLElement>(".session-control-footer");
+    if (!footer) return;
+    let height = footer.getBoundingClientRect().height;
+    const observer = new ResizeObserver(() => {
+      const nextHeight = footer.getBoundingClientRect().height;
+      if (Math.abs(nextHeight - height) < 1) return;
+      height = nextHeight;
+      const element = scrollRef.current;
+      if (element && follow.current && !paging.current) {
+        element.scrollTop = element.scrollHeight;
+        expectedTop.current = element.scrollTop;
+      }
+    });
+    observer.observe(footer);
+    return () => observer.disconnect();
+  }, []);
+
   useEffect(
     () => onConnection(data.connection),
     [data.connection, onConnection],

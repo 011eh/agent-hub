@@ -2738,6 +2738,9 @@ details > summary::-webkit-details-marker {
 .composer-retry-controls .muted { font-variant-numeric: tabular-nums; }
 .composer-retry-error { color: var(--text-2); overflow-wrap: anywhere; max-height: 3em; overflow-y: auto; }
 .queued-messages { display: grid; gap: var(--space-1); max-height: 24dvh; margin-block: 0 var(--space-2); padding: 0; list-style: none; overflow-y: auto; }
+.queued-messages[aria-hidden="true"]:not(.queued-messages-exiting) { display: none; }
+.queued-messages-exiting { display: block; overflow: hidden; opacity: 0; margin-bottom: 0; transition: height 140ms ease, opacity 140ms ease, margin-bottom 140ms ease; }
+.queued-message-exit { display: block; height: 100%; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 .queued-message { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: var(--space-1) var(--space-2); padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); font-size: var(--text-sm); }
 .queued-message-status { align-self: start; padding-block: 3px; color: var(--muted); white-space: nowrap; }
 .queued-message-prompt { padding-block: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -494,38 +494,54 @@ function DockedApproval({ requestId, value, details, asks }: { requestId: string
   </article>;
 }
 
-// An agent often takes a queued input within a few hundred milliseconds. Showing the row for that
-// long only makes it flash, so a row appears once it has stayed queued for this long.
-const queuedRowDelayMs = 400;
-
-function useSettledKeys(keys: string[]): ReadonlySet<string> {
-  const [settled, setSettled] = useState<ReadonlySet<string>>(new Set());
-  const signature = keys.join("\n");
-  useEffect(() => {
-    const current = new Set(signature ? signature.split("\n") : []);
-    setSettled(previous => [...previous].every(key => current.has(key)) ? previous : new Set([...previous].filter(key => current.has(key))));
-    const timer = setTimeout(() => setSettled(new Set(current)), queuedRowDelayMs);
-    return () => clearTimeout(timer);
-  }, [signature]);
-  return settled;
-}
-
 export function QueuedMessages({ onSendNow, sendNowDisabled }: { onSendNow?: () => void; sendNowDisabled?: boolean }) {
   const control = useContext(ControlContext);
   const { jobs, machines, controlAllowed, controlError } = useCatalog();
-  const settled = useSettledKeys(control?.delivery.queued.map(entry => entry.key) ?? []);
-  const rows = control?.delivery.queued.filter(entry => settled.has(entry.key)) ?? [];
-  if (!control || !rows.length || controlError) return null;
+  const rows = control?.delivery.queued ?? [];
+  const list = useRef<HTMLUListElement>(null);
+  const previousVisible = useRef(false);
+  const lastHeight = useRef(0);
+  const exitFrame = useRef<number | undefined>(undefined);
+  const exitTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [exitHeight, setExitHeight] = useState<number>();
+  const visible = Boolean(control && rows.length && !controlError);
+  useLayoutEffect(() => {
+    if (visible) {
+      if (exitFrame.current) cancelAnimationFrame(exitFrame.current);
+      if (exitTimer.current) clearTimeout(exitTimer.current);
+      previousVisible.current = true;
+      lastHeight.current = list.current?.getBoundingClientRect().height ?? lastHeight.current;
+      setExitHeight(undefined);
+    } else if (previousVisible.current) {
+      previousVisible.current = false;
+      setExitHeight(lastHeight.current);
+      exitFrame.current = requestAnimationFrame(() => setExitHeight(0));
+      exitTimer.current = setTimeout(() => setExitHeight(undefined), 160);
+    }
+  }, [rows, visible]);
+  useEffect(() => () => {
+      if (exitFrame.current) cancelAnimationFrame(exitFrame.current);
+      if (exitTimer.current) clearTimeout(exitTimer.current);
+  }, []);
+  if (!control) return null;
   const { session, allowed, local, online } = control;
   const machine = machines.find(machine => machine.name === session.machine);
   const retryAccess = controlAllowed && (local || machine?.online && machine.controlAllowed !== false) &&
     jobs.some(job => job.sessionId === session.sessionId && job.state === "running" && job.retry);
   const writable = online && (retryAccess || allowed && !session.stale);
-  return <ul className="queued-messages" aria-label={t.queuedMessages}>
-    {rows.map(({ key, job, optimistic }, index) =>
+  return <ul ref={list} className={`queued-messages${!visible && exitHeight !== undefined ? " queued-messages-exiting" : ""}`}
+    aria-label={visible ? t.queuedMessages : undefined} aria-hidden={!visible}
+    onTransitionEnd={event => {
+      if (event.target !== event.currentTarget || event.propertyName !== "height" || exitHeight !== 0) return;
+      if (exitTimer.current) clearTimeout(exitTimer.current);
+      setExitHeight(undefined);
+    }}
+    style={!visible && exitHeight !== undefined ? { height: exitHeight } : undefined}>
+    {visible ? rows.map(({ key, job, optimistic }, index) =>
       <QueuedMessage key={key} job={job} writable={!optimistic && writable}
         // The send-queued endpoint promotes the head of the queue, so only the first message offers it.
-        onSendNow={index === 0 && !optimistic ? onSendNow : undefined} sendNowDisabled={sendNowDisabled} />)}
+        onSendNow={index === 0 && !optimistic ? onSendNow : undefined} sendNowDisabled={sendNowDisabled} />)
+      : exitHeight !== undefined ? <li className="queued-message-exit" aria-hidden="true" /> : null}
   </ul>;
 }
 
