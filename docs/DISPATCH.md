@@ -56,7 +56,7 @@ A job is one unit of work: a new session (`kind`, `cwd`, `prompt`) or a follow-u
 
 New Codex jobs accept optional `approvalPolicy`. Values are `"never"`, `"on-request"`, `"untrusted"`, or an object with exactly one `granular` property containing exactly five boolean keys, `sandbox_approval`, `rules`, `skill_approval`, `request_permissions`, and `mcp_elicitations`. Policies on Claude or agy jobs return HTTP 400 (`invalid`). Follow-ups on Codex sessions may override the policy (see "Web composer support"); without an override they retain the thread's policy.
 
-New Codex jobs also accept optional `sandbox`, with exactly the values `"read-only"`, `"workspace-write"`, or `"danger-full-access"`. Sandbox values on Claude, agy, or follow-up jobs return HTTP 400 (`invalid`). The effective mode is the job value or current `dispatch.codex.sandbox` default, saved when dispatched and returned by GET. Omitting both values leaves the `sandbox` and `sandboxPolicy` protocol fields absent. Approval and sandbox defaults resolve independently.
+Codex jobs and follow-ups accept an optional `sandbox` of `"read-only"`, `"workspace-write"`, or `"danger-full-access"`. Claude and agy reject sandbox values with HTTP 400 (`invalid`). For a new job the effective mode is the job value or current `dispatch.codex.sandbox` default, saved when dispatched and returned by GET. Omitting both values leaves the `sandbox` and `sandboxPolicy` protocol fields absent. Approval and sandbox defaults resolve independently.
 
 When a new Codex job is dispatched, its explicit policy takes precedence over the current `dispatch.codex.approvalPolicy` default. The effective value is saved on the job immediately and returned by GET, including while queued. Later default changes apply to newly submitted jobs. If both are absent, the protocol omits `approvalPolicy` and the app-server configuration decides. The global Codex `approval_policy` can stay `"never"` while individual dispatched threads use a policy supplied by the hub.
 
@@ -108,7 +108,35 @@ To start a new session in a remote directory, use the directory's plus button or
 
 The peer must expose its LAN listener, and the local peer entry's token must match the peer's LAN token. Older peers with a separate `control.lan` setting still require it to be enabled for dispatch.
 
-MCP tools include `dispatch` (create job, including optional `approvalPolicy` and `sandbox` for new Codex jobs), `get_job`, and `cancel_job`. Approval responses use HTTP. The server sends instructions at initialize (`mcpInstructions` in `src/mcp/server.ts`) that describe dispatch, follow-ups, approvals and waiting, and point clients at the CLI for long waits.
+### MCP dispatch
+
+Use `dispatch` with `{kind, cwd, prompt, tag}` to start a local session or `{sessionId, prompt}` to follow up. A tag is a sidebar title of up to 40 characters. Read the job with `get_job` or cancel it with `cancel_job`. Approval responses use HTTP.
+
+- Codex accepts `approvalPolicy` and `sandbox` on new jobs and follow-ups. The Jobs section lists the supported modes and granular policy keys. Omit both unless the user requests an override. Follow-ups retain overrides across restarts. Pass `null` to clear one.
+- Claude accepts `profile: "deepseek"` to use the DeepSeek settings file. Omit it to keep the current profile or pass `null` to clear it.
+- Follow-ups wait for the next delivery opportunity by default. For native input, `get_job` shows `forwardedInput.consumed` as false while queued and true once read. Use `interrupt: true` with `sessionId` only when the user requests immediate delivery or the message must change work in progress. This can interrupt the current turn and sends queued messages in order.
+
+### Compact MCP session output
+
+Call `get_resume_context` first when given a session id. It reads up to 500 recent durable events. The summary includes the session and its working directory, the latest user request and assistant reply when available, and direct children. Check delegated work with `get_session_tree` before judging completion.
+
+`recentEvents` excludes the two latest messages and message deltas. It merges calls and updates by call id, omits empty successful calls and limits tool output to 200 characters. Messages retain their sequence numbers. Responses are bounded by `MAX_TEXT` (24,000 characters).
+
+| Resume parameter | Default | Effect |
+|---|---|---|
+| `limit` | 12 | Up to 20 recent entries. Use 0 for only the session, latest messages and children, skipping event grouping and formatting. |
+| `sinceSeq` | unset | Pass the previous `nextCursor` to receive only newer events and messages. Check `olderEventsOmitted` for gaps. |
+| `includeTimestamps` | false | Include event and message timestamps. |
+| `includeToolDetails` | false | Include call ids, titles, inputs and otherwise hidden calls. Raise the output limit to 500 characters. |
+| `includeReasoning` | false | Include reasoning records. |
+| `includeStatusEvents` | false | Include status changes, collapsing consecutive duplicates. |
+| `includeNote` | false | Include guidance for reading older events and checking children. |
+
+`get_session` defaults to 15 digest records. Message fields allow 1,500 characters and tool fields allow 400. Set `includeIds` or `includeTimestamps` to restore item and call ids or event timestamps independently. Both default to false. `includeDetails` enables both by default and adds tasks, usage, model information and account limits. Raw view keeps its 30-record default and individual events. For older pages use `before=olderBefore` while `hasOlder` is true. For forward pages use `since=nextCursor` while `hasMore` is true.
+
+`list_sessions` defaults to `compact: true`, with 120-character titles and both `includeCwd` and `includeMachines` off. Directories are still searchable. Offline machines or errors automatically bring back the machine list. Set either flag to true independently, or set `compact: false` for both and 200-character titles. Use `total`, `nextOffset` and `hasMore` to page through results.
+
+### Blocking CLI
 
 CLI `scripts/hub-dispatch.mjs`, deployed to `~/.agenthub/bin/` by `npm run setup:hook`:
 

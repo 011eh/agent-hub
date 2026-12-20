@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { HubEvent, SessionMeta, SessionStatus } from "../model/index.ts";
+import type { HubEvent, SessionMeta, SessionStatus, TaskStatus } from "../model/index.ts";
 import type { HubAggregator } from "../core/aggregator.ts";
 
 export const MAX_TEXT = 24000;
@@ -11,7 +11,8 @@ const RESUME_DEFAULT_EVENTS = 12;
 const RESUME_MAX_EVENTS = 20;
 const RESUME_SCAN_LIMIT = 500;
 const RESUME_MESSAGE_FIELD = 1800;
-const RESUME_TOOL_FIELD = 500;
+const RESUME_TOOL_FIELD = 200;
+const RESUME_DETAIL_FIELD = 500;
 const DIGEST_RAW_CAP = 1000;
 const DIGEST_LOOKAHEAD = 200;
 
@@ -84,62 +85,123 @@ function eventSummary(event: HubEvent, fieldLimit?: number): Record<string, unkn
   return summary;
 }
 
-function resumeEventSummary(event: HubEvent): Record<string, unknown> {
-  const summary: Record<string, unknown> = { seq: event.seq, ts: event.ts, type: event.type };
+type ResumeOptions = {
+  limit?: number;
+  sinceSeq?: number;
+  includeTimestamps?: boolean;
+  includeToolDetails?: boolean;
+  includeReasoning?: boolean;
+  includeStatusEvents?: boolean;
+  includeNote?: boolean;
+};
+
+type MessageEvent = Extract<HubEvent, { type: "message" }>;
+type ToolEvent = Extract<HubEvent, { type: "tool_call" | "tool_call_update" }>;
+
+function groupToolEvents(events: HubEvent[], sinceSeq?: number) {
+  const groups = new Map<string, ToolEvent[]>();
+  for (const event of events) {
+    if (event.type !== "tool_call" && event.type !== "tool_call_update") continue;
+    // A new update can refer to a call made before the refresh cursor.
+    if (event.type === "tool_call_update" && sinceSeq !== undefined && event.seq <= sinceSeq) continue;
+    const group = groups.get(event.callId) ?? [];
+    group.push(event);
+    groups.set(event.callId, group);
+  }
+  return groups;
+}
+
+function toolResult(events: ToolEvent[], outputLimit: number) {
+  let status: TaskStatus | undefined;
+  let exitCode: number | undefined;
+  let output: string | undefined;
+  let outputDelta = "";
+  for (const event of events) {
+    if (event.type !== "tool_call_update") continue;
+    if (event.status !== undefined) status = event.status;
+    if (event.exitCode !== undefined) exitCode = event.exitCode;
+    if (event.output !== undefined) output = event.output;
+    else if (output === undefined && event.outputDelta && outputDelta.length <= outputLimit) {
+      outputDelta += event.outputDelta.slice(0, outputLimit + 1 - outputDelta.length);
+    }
+  }
+  const text = output ?? (outputDelta || undefined);
+  return { status, exitCode, output: text === undefined ? undefined : truncate(text, outputLimit) };
+}
+
+function resumeMessage(event: MessageEvent, options: ResumeOptions) {
+  return {
+    seq: event.seq, ts: options.includeTimestamps ? event.ts : undefined,
+    role: event.role, text: truncate(event.text, RESUME_MESSAGE_FIELD),
+  };
+}
+
+function resumeEventSummary(event: HubEvent, options: ResumeOptions, tools: Map<string, ToolEvent[]>): Record<string, unknown> | undefined {
+  const summary: Record<string, unknown> = { type: event.type };
+  if (options.includeTimestamps) summary.ts = event.ts;
   switch (event.type) {
     case "message":
-      summary.role = event.role;
-      summary.text = truncate(event.text, RESUME_MESSAGE_FIELD);
-      break;
+      return event.text.trim() ? { type: event.type, ...resumeMessage(event, options) } : undefined;
     case "subagent_message":
-      summary.sender = truncate(event.sender, 100);
-      summary.recipient = truncate(event.recipient, 100);
+      if (!event.text.trim()) return;
+      if (event.sender) summary.sender = truncate(event.sender, 100);
+      if (event.recipient) summary.recipient = truncate(event.recipient, 100);
       summary.text = truncate(event.text, RESUME_MESSAGE_FIELD);
       break;
     case "reasoning":
-      summary.text = truncate(event.text, RESUME_TOOL_FIELD);
+      if (!options.includeReasoning || !event.text.trim()) return;
+      summary.text = truncate(event.text, RESUME_DETAIL_FIELD);
       break;
     case "tool_call":
-      summary.callId = truncate(event.callId, 200);
-      summary.name = truncate(event.name, 200);
-      summary.title = event.title && truncate(event.title, RESUME_TOOL_FIELD);
-      break;
-    case "tool_call_update":
-      summary.callId = truncate(event.callId, 200);
-      summary.status = event.status;
-      summary.output = truncate(event.output ?? event.outputDelta ?? "", RESUME_TOOL_FIELD);
-      summary.exitCode = event.exitCode;
-      break;
+    case "tool_call_update": {
+      const group = tools.get(event.callId)!;
+      if (group.at(-1) !== event) return;
+      const call = group.find(item => item.type === "tool_call");
+      const details = options.includeToolDetails;
+      const result = toolResult(group, details ? RESUME_DETAIL_FIELD : RESUME_TOOL_FIELD);
+      if (!result.output?.trim()) {
+        result.output = undefined;
+        const failed = result.status === "failed" || result.status === "killed" || !!result.exitCode;
+        if (!details && !failed && (call?.name.toLowerCase() === "wait" || result.status !== "running")) return;
+      }
+      if (call) {
+        summary.type = "tool_call";
+        if (call.name) summary.name = truncate(call.name, 200);
+      }
+      if (details) {
+        if (event.callId) summary.callId = truncate(event.callId, 200);
+        if (call?.title) summary.title = truncate(call.title, RESUME_DETAIL_FIELD);
+        if (call?.input !== undefined) summary.input = truncate(JSON.stringify(call.input), RESUME_DETAIL_FIELD);
+      }
+      return { ...summary, ...result };
+    }
     case "status_changed":
+      if (!options.includeStatusEvents) return;
       summary.status = event.status;
       summary.marker = event.marker;
-      summary.error = event.error && truncate(event.error, RESUME_MESSAGE_FIELD);
+      if (event.error) summary.error = truncate(event.error, RESUME_MESSAGE_FIELD);
       break;
     case "approval_request":
-      summary.requestId = event.requestId;
-      summary.text = truncate(event.text, RESUME_MESSAGE_FIELD);
+      if (event.requestId) summary.requestId = truncate(event.requestId, 200);
+      if (event.text) summary.text = truncate(event.text, RESUME_MESSAGE_FIELD);
       break;
     case "approval_resolved":
-      summary.requestId = event.requestId;
+    case "async_question_resolved":
+      if (event.requestId) summary.requestId = truncate(event.requestId, 200);
       summary.decision = event.decision;
       break;
     case "plan":
+      if (!event.entries.length) return;
       summary.entries = event.entries.slice(0, 8).map(entry => ({ text: truncate(entry.text, 200), status: entry.status }));
       break;
     case "other":
+      if (!event.label.trim()) return;
       summary.label = truncate(event.label, 200);
       break;
     case "message_delta":
-      // Aggregated message events are preferred. Deltas are omitted from the compact view.
-      summary.itemId = truncate(event.itemId, 200);
-      break;
+      return;
   }
   return summary;
-}
-
-function resumeMessage(event: HubEvent | undefined): Record<string, unknown> | undefined {
-  if (event?.type !== "message" || !event.text.trim()) return undefined;
-  return { seq: event.seq, ts: event.ts, role: event.role, text: truncate(event.text, RESUME_MESSAGE_FIELD) };
 }
 
 /** `running` keeps unfinished tasks only; finished shell commands otherwise dominate every response. */
@@ -227,36 +289,12 @@ function digestMessage(group: DeltaGroup, complete: Extract<HubEvent, { type: "m
   return { summary, firstSeq: first.seq, seq: last.seq };
 }
 
-function digestToolCall(events: HubEvent[], fieldLimit: number | undefined): DigestCandidate | undefined {
-  const call = events.find((event): event is Extract<HubEvent, { type: "tool_call" }> => event.type === "tool_call");
+function digestToolCall(events: ToolEvent[], fieldLimit: number | undefined): DigestCandidate | undefined {
+  const call = events.find(event => event.type === "tool_call");
   if (!call) return undefined;
-  const ordered = [...events].sort((a, b) => a.seq - b.seq);
-  const first = ordered[0]!;
-  const last = ordered.at(-1)!;
-  const summary = eventSummary(call, fieldLimit);
-  let status: unknown;
-  let exitCode: unknown;
-  let output: string | undefined;
-  let sawOutput = false;
-  let outputDelta = "";
-  for (const event of ordered) {
-    if (event.type !== "tool_call_update") continue;
-    if (event.status !== undefined) status = event.status;
-    if (event.exitCode !== undefined) exitCode = event.exitCode;
-    if (event.output !== undefined) {
-      output = event.output;
-      sawOutput = true;
-    } else if (!sawOutput && event.outputDelta !== undefined) {
-      outputDelta += event.outputDelta;
-    }
-  }
-  if (status !== undefined) summary.status = status;
-  if (exitCode !== undefined) summary.exitCode = exitCode;
-  if (output !== undefined || outputDelta) summary.output = truncate(output ?? outputDelta, fieldLimit ?? MAX_TOOL_FIELD);
-  summary.seq = last.seq;
-  summary.ts = truncate(last.ts, 100);
-  if (first.seq !== last.seq) summary.firstSeq = first.seq;
-  return { summary, firstSeq: first.seq, seq: last.seq };
+  const record = digestRecord(call, fieldLimit, events[0]!.seq, events.at(-1)!);
+  Object.assign(record.summary, toolResult(events, fieldLimit ?? MAX_TOOL_FIELD));
+  return record;
 }
 
 function digestCandidates(events: HubEvent[], fieldLimit: number | undefined, resolved: Map<string, Extract<HubEvent, { type: "message" }>>, tail: boolean, blockedEdgeItems = new Set<string>(), priorStatusEvents: HubEvent[] = []): { records: DigestCandidate[]; omittedFirstSeq?: number } {
@@ -281,13 +319,7 @@ function digestCandidates(events: HubEvent[], fieldLimit: number | undefined, re
     records.push(digestMessage(group, complete, fieldLimit, !complete));
     groupedItems.add(group.itemId);
   }
-  const toolGroups = new Map<string, HubEvent[]>();
-  for (const event of ordered) {
-    if (event.type !== "tool_call" && event.type !== "tool_call_update") continue;
-    const group = toolGroups.get(event.callId) ?? [];
-    group.push(event);
-    toolGroups.set(event.callId, group);
-  }
+  const toolGroups = groupToolEvents(ordered);
   const groupedToolSeqs = new Set<number>();
   for (const group of toolGroups.values()) {
     const candidate = digestToolCall(group, fieldLimit);
@@ -357,7 +389,8 @@ export class HubTools {
     return boundedText(await this.hub.jobs.cancel(id));
   }
 
-  async listSessions(filters: { kind?: string; status?: string; machine?: string; query?: string; offset?: number; limit?: number; includeEmpty?: boolean } = {}): Promise<string> {
+  async listSessions(filters: { kind?: string; status?: string; machine?: string; query?: string; offset?: number; limit?: number;
+    includeEmpty?: boolean; compact?: boolean; includeCwd?: boolean; includeMachines?: boolean } = {}): Promise<string> {
     const params = new URLSearchParams();
     for (const key of ["kind", "status", "machine"] as const) if (filters[key]) params.set(key, filters[key]);
     const query = filters.query?.trim().toLowerCase();
@@ -366,15 +399,18 @@ export class HubTools {
       .filter(session => filters.includeEmpty || session.empty !== true)
       .filter(session => !query || [session.title, session.cwd, session.sessionId].some(value => value?.toLowerCase().includes(query)))
       .sort((a, b) => activity(b) - activity(a));
+    const compact = filters.compact ?? true;
+    const available = await this.hub.machines();
+    const showMachines = (filters.includeMachines ?? !compact) || available.some(machine => !machine.online || machine.error);
     const machines: Record<string, unknown>[] = [];
     let machinesTruncated = false;
-    for (const machine of await this.hub.machines()) {
+    for (const machine of showMachines ? available : []) {
       machines.push({
         name: truncate(machine.name, 100),
         label: truncate(machine.label?.trim() || machine.name, 100),
         ...(machine.hostname ? { hostname: truncate(machine.hostname, 100) } : {}),
         online: machine.online,
-        lastError: machine.online ? undefined : truncate(machine.error ?? "Peer unavailable", 300),
+        lastError: machine.online && !machine.error ? undefined : truncate(machine.error || "Peer unavailable", 300),
       });
       if (JSON.stringify(machines).length > MAX_TEXT / 2) {
         machines.pop();
@@ -385,9 +421,12 @@ export class HubTools {
     const offset = Math.max(0, filters.offset ?? 0);
     const limit = Math.min(100, filters.limit ?? 20);
     const shown: Record<string, unknown>[] = [];
-    const result = { sessions: shown, machines, machinesTruncated, total: sessions.length, nextOffset: offset, hasMore: offset < sessions.length };
+    const result = { sessions: shown, ...(showMachines ? { machines, machinesTruncated } : {}),
+      total: sessions.length, nextOffset: offset, hasMore: offset < sessions.length };
     for (const meta of sessions.slice(offset, offset + limit)) {
       const summary = sessionSummary(meta, "count");
+      if (!(filters.includeCwd ?? !compact)) delete summary.cwd;
+      if (compact) summary.title = meta.title ? truncate(meta.title, 120) : undefined;
       shown.push(summary);
       if (JSON.stringify(result).length > MAX_TEXT - 100) { shown.pop(); break; }
     }
@@ -523,13 +562,14 @@ export class HubTools {
   }
 
   /** Without `since`, returns the newest events (or those before `before`); with it, pages forward. */
-  async getSession(requestedId: string, options: { since?: number; before?: number; limit?: number; maxFieldChars?: number; includeDetails?: boolean; view?: "digest" | "raw" } = {}): Promise<string> {
+  async getSession(requestedId: string, options: { since?: number; before?: number; limit?: number; maxFieldChars?: number;
+    includeDetails?: boolean; includeIds?: boolean; includeTimestamps?: boolean; view?: "digest" | "raw" } = {}): Promise<string> {
     const { since, before, includeDetails } = options;
     if (since !== undefined && before !== undefined) throw new Error("Use either since or before");
     const id = await this.hub.resolveSessionId(requestedId);
     const meta = await this.hub.session(id);
     const forward = since !== undefined;
-    const requestedLimit = Math.max(1, Math.min(options.limit ?? 30, 100));
+    const requestedLimit = Math.max(1, Math.min(options.limit ?? (options.view === "raw" ? 30 : 15), 100));
     const limit = String(requestedLimit);
     const fieldLimit = options.maxFieldChars === undefined ? undefined : Math.min(options.maxFieldChars, MAX_REQUESTED_FIELD);
     const events: Record<string, unknown>[] = [];
@@ -537,7 +577,7 @@ export class HubTools {
       session: { ...sessionSummary(meta, includeDetails ? "all" : "running"), context: includeDetails ? meta.context : undefined, details: includeDetails ? meta.details : undefined },
       limits: includeDetails ? (await this.hub.limits()).filter(value => value.machine === meta.machine && value.kind === meta.kind) : undefined,
       events,
-      note: forward || before !== undefined
+      note: !includeDetails && options.view !== "raw" ? undefined : forward || before !== undefined
         ? "Long fields are marked [truncated]; raise maxFieldChars to read them."
         : "Long fields are marked [truncated]; raise maxFieldChars to read them. To continue or review this session, get_resume_context gives a compact handoff with the latest user request and assistant reply.",
     };
@@ -639,6 +679,11 @@ export class HubTools {
       for (const candidate of ordered) {
         if (consumed.length >= requestedLimit) break;
         let summary = candidate.summary;
+        if (!(options.includeTimestamps ?? includeDetails)) delete summary.ts;
+        if (!(options.includeIds ?? includeDetails)) {
+          delete summary.itemId;
+          delete summary.callId;
+        }
         if (JSON.stringify(result).length + JSON.stringify(summary).length > MAX_TEXT - 200) {
           if (events.length) break;
           summary = {
@@ -686,50 +731,79 @@ export class HubTools {
     return JSON.stringify(result);
   }
 
-  async getResumeContext(requestedId: string, limit = RESUME_DEFAULT_EVENTS): Promise<string> {
+  async getResumeContext(requestedId: string, requested: ResumeOptions | number = {}): Promise<string> {
+    const options = typeof requested === "number" ? { limit: requested } : requested;
+    const limit = Math.max(0, Math.min(options.limit ?? RESUME_DEFAULT_EVENTS, RESUME_MAX_EVENTS));
     const id = await this.hub.resolveSessionId(requestedId);
     const meta = await this.hub.session(id);
     const page = await this.hub.events(id, new URLSearchParams({ tail: "1", limit: String(RESUME_SCAN_LIMIT) }));
-    const messages = page.items.filter(event => event.type === "message" && event.text.trim());
-    const lastUser = [...messages].reverse().find(event => event.type === "message" && event.role === "user" && !event.injected);
-    const lastAssistant = [...messages].reverse().find(event => event.type === "message" && event.role === "assistant");
-    const meaningful = page.items.filter(event => event.type !== "message_delta");
-    const recent = meaningful.slice(-Math.max(1, Math.min(limit, RESUME_MAX_EVENTS)));
+    let lastUser: MessageEvent | undefined;
+    let lastAssistant: MessageEvent | undefined;
+    // Brief mode scans only for the two message records and skips event summaries and grouping.
+    for (let index = page.items.length - 1; index >= 0 && (!lastUser || !lastAssistant); index--) {
+      const event = page.items[index]!;
+      if (event.type !== "message" || !event.text.trim()) continue;
+      if (!lastAssistant && event.role === "assistant") lastAssistant = event;
+      if (!lastUser && event.role === "user" && !event.injected) lastUser = event;
+    }
     const session = sessionSummary(meta, "count");
+    if (!meta.title?.trim() || lastUser?.text.trimStart().startsWith(meta.title.trim())) delete session.title;
+    if (!meta.cwd) delete session.cwd;
     if (meta.pendingAsyncQuestion) session.pendingAsyncQuestion = {
       turnActive: meta.pendingAsyncQuestion.turnActive,
       questionCount: meta.pendingAsyncQuestion.questions.length,
     };
-    // Direct children (dispatched sessions and subagents): a cue that the work was delegated, so a status check should not stop at this session.
-    const everySession = await this.hub.sessions(new URLSearchParams());
-    const childIds = new Set<string>(meta.tasks?.flatMap(task => task.childSessionId ? [task.childSessionId] : []) ?? []);
-    for (const other of everySession) if (other.parentSessionId === id) childIds.add(other.sessionId);
-    childIds.delete(id);
-    const known = new Map(everySession.map(other => [other.sessionId, other]));
-    const childMetas = [...childIds].map(childId => ({ childId, found: known.get(childId) }));
-    const childSessions = childMetas.slice(0, 10).map(({ childId, found }) => `${found ? `${found.kind}:${found.nativeId}` : childId} ${found?.status ?? "unknown"}`);
-    // Reserve room for recent events even when message escaping expands the handoff.
-    const result: Record<string, unknown> = JSON.parse(boundedText({
+
+    // The aggregator has no parent filter. Keep only direct children and explicit task links.
+    const children = new Map<string, SessionMeta | undefined>();
+    for (const task of meta.tasks ?? []) if (task.childSessionId) children.set(task.childSessionId, undefined);
+    for (const other of await this.hub.sessions(new URLSearchParams())) {
+      if (other.parentSessionId === id || children.has(other.sessionId)) children.set(other.sessionId, other);
+    }
+    children.delete(id);
+    const childSessions = [...children].slice(0, 10).map(([childId, child]) =>
+      child ? `${child.kind}:${child.nativeId} ${child.status}` : `${childId} unknown`);
+    if (children.size > childSessions.length) childSessions.push(`+${children.size - childSessions.length} more`);
+
+    const since = options.sinceSeq ?? -1;
+    // Reserve half the budget for recent events when the message text needs heavy JSON escaping.
+    const header = boundedText({
       session,
-      lastUserMessage: resumeMessage(lastUser),
-      lastAssistantMessage: resumeMessage(lastAssistant),
-      ...(childSessions.length ? {
-        childSessions: childMetas.length > childSessions.length ? [...childSessions, `+${childMetas.length - childSessions.length} more`] : childSessions,
-        childNote: "This session delegated work. Call get_session_tree with this id (maxDepth 99 for the whole tree) to see each child's latest reply before judging whether the task is finished.",
-      } : {}),
-      recentEvents: [],
+      lastUserMessage: lastUser && lastUser.seq > since ? resumeMessage(lastUser, options) : undefined,
+      lastAssistantMessage: lastAssistant && lastAssistant.seq > since ? resumeMessage(lastAssistant, options) : undefined,
+      childSessions: childSessions.length ? childSessions : undefined,
+    }, limit ? MAX_TEXT / 2 : MAX_TEXT - 100);
+    if (!limit) return header;
+
+    const recentEvents: Record<string, unknown>[] = [];
+    const result = {
+      ...JSON.parse(header),
+      recentEvents,
       nextCursor: page.nextCursor,
-      olderEventsOmitted: page.hasMore || recent.length < meaningful.length,
-      note: "Compact continuation context from the latest 500 durable events. Messages may be absent from this window. Use get_session for specific details missing from this context. Use dispatch with this session id to send the next prompt.",
-    }, MAX_TEXT / 2));
-    const events = result.recentEvents as Record<string, unknown>[];
-    for (const event of [...recent].reverse()) {
-      const summary = resumeEventSummary(event);
-      if (JSON.stringify(result).length + JSON.stringify(summary).length > MAX_TEXT - 200) {
+      olderEventsOmitted: page.hasMore && (page.items[0]?.seq ?? 0) > since + 1,
+      note: options.includeNote ? "Latest 500 durable events. Use get_session for missing details and dispatch for follow-ups." : undefined,
+      childNote: options.includeNote && children.size ? "Use get_session_tree to check child replies before judging completion." : undefined,
+    };
+    if (page.nextCursor <= since) return JSON.stringify(result);
+    const groups = groupToolEvents(page.items, options.sinceSeq);
+    let size = JSON.stringify(result).length;
+    for (let index = page.items.length - 1; index >= 0; index--) {
+      const event = page.items[index]!;
+      if (event.seq <= since) break;
+      if (event.seq === lastUser?.seq || event.seq === lastAssistant?.seq) continue;
+      if (event.type === "status_changed" && options.includeStatusEvents) {
+        const next = page.items[index + 1];
+        if (next?.type === "status_changed" && next.status === event.status && next.marker === event.marker &&
+          next.error === event.error && next.turnId === event.turnId) continue;
+      }
+      const summary = resumeEventSummary(event, options, groups);
+      if (!summary) continue;
+      size += JSON.stringify(summary).length + 1;
+      if (recentEvents.length === limit || size > MAX_TEXT - 200) {
         result.olderEventsOmitted = true;
         break;
       }
-      events.unshift(summary);
+      recentEvents.unshift(summary);
     }
     return JSON.stringify(result);
   }

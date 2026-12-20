@@ -32,6 +32,7 @@ function makeEvents(events: HubEvent[]) {
   const hub = {
     resolveSessionId: async (id: string) => id,
     session: async () => meta,
+    sessions: async () => [meta],
     events: async (_id: string, params: URLSearchParams) => read(params),
     limits: async () => [],
   } as unknown as HubAggregator;
@@ -46,6 +47,78 @@ async function get(tools: HubTools, options: Record<string, unknown> = {}) {
   const getSession = tools.getSession.bind(tools) as unknown as (id: string, options?: Record<string, unknown>) => Promise<string>;
   return JSON.parse(await getSession(sessionId, options)) as { events: Record<string, unknown>[]; [key: string]: unknown };
 }
+
+test("get_session returns 15 digest records by default and keeps raw pages at 30", async () => {
+  const tools = makeEvents(Array.from({ length: 32 }, (_, index) =>
+    event(index + 1, { type: "message", role: "assistant", text: "ok", itemId: `reply-${index + 1}` })));
+  const digest = await get(tools);
+  assert.equal(digest.events.length, 15);
+  assert.deepEqual([digest.nextCursor, digest.olderBefore, digest.hasOlder], [32, 18, true]);
+  assert.deepEqual(digest.events[0], { seq: 18, type: "message", role: "assistant", text: "ok" });
+  assert.equal(digest.note, undefined);
+  const forward = await get(tools, { since: 0 });
+  assert.deepEqual([forward.events.length, forward.nextCursor, forward.hasMore], [15, 15, true]);
+  const raw = await get(tools, { view: "raw" });
+  assert.equal(raw.events.length, 30);
+  assert.deepEqual([raw.nextCursor, raw.olderBefore, raw.hasOlder], [32, 3, true]);
+  assert.equal(raw.events[0]!.ts, ts(3));
+  assert.equal(raw.events[0]!.itemId, "reply-3");
+  assert.match(String(raw.note), /get_resume_context/);
+});
+
+test("get_session digest handles ids and timestamps independently and preserves field cuts", async () => {
+  const tools = makeEvents([
+    event(1, { type: "message", role: "user", itemId: "prompt", text: "p".repeat(1600) }),
+    event(2, { type: "tool_call", name: "shell", callId: "cmd", input: { command: "x".repeat(500) } }),
+    event(3, { type: "tool_call_update", callId: "cmd", status: "completed", output: "y".repeat(500), exitCode: 0 }),
+    event(4, { type: "message_delta", itemId: "stream", text: "pending" }),
+  ]);
+  const compact = await get(tools);
+  assert.equal((compact.events[0]!.text as string).length, 1500);
+  assert.equal((compact.events[1]!.input as string).length, 400);
+  assert.equal((compact.events[1]!.output as string).length, 400);
+  assert.equal(compact.events[2]!.streaming, true);
+  for (const entry of compact.events) {
+    for (const field of ["ts", "itemId", "callId"]) assert.ok(!(field in entry));
+  }
+  for (const options of [{ includeIds: true }, { includeTimestamps: true }, { includeDetails: true }]) {
+    const result = await get(tools, options);
+    const ids = result.events.map(entry => entry.itemId ?? entry.callId);
+    const times = result.events.map(entry => entry.ts);
+    assert.deepEqual(ids, options.includeIds || options.includeDetails ? ["prompt", "cmd", "stream"] : [undefined, undefined, undefined]);
+    assert.deepEqual(times, options.includeTimestamps || options.includeDetails ? [ts(1), ts(3), ts(4)] : [undefined, undefined, undefined]);
+    if (options.includeDetails) assert.match(String(result.note), /get_resume_context/);
+    else assert.equal(result.note, undefined);
+  }
+});
+
+test("get_resume_context omits the last assistant and message deltas from recent events", async () => {
+  const tools = makeEvents([
+    event(1, { type: "message", role: "user", text: "question" }),
+    event(2, { type: "message_delta", itemId: "reply", text: "old" }),
+    event(3, { type: "message", role: "assistant", itemId: "reply", text: "old reply" }),
+    event(4, { type: "message", role: "assistant", text: "latest reply" }),
+    event(5, { type: "message_delta", itemId: "next", text: "streaming" }),
+  ]);
+  const context = JSON.parse(await tools.getResumeContext(sessionId, { includeReasoning: true, includeStatusEvents: true }));
+  assert.deepEqual(context.recentEvents, [{ type: "message", role: "assistant", seq: 3, text: "old reply" }]);
+  assert.equal(context.lastAssistantMessage.seq, 4);
+  assert.equal(context.nextCursor, 5);
+});
+
+test("get_resume_context skips tool details in brief mode and reports gaps only after the refresh cursor", async () => {
+  const tools = makeEvents([
+    ...Array.from({ length: 500 }, (_, index) => event(index + 1, { type: "message", role: "user", text: "old" })),
+    event(501, { type: "tool_call", callId: "cmd", name: "shell", input: { toJSON() { throw new Error("unexpected tool formatting"); } } }),
+    event(502, { type: "message", role: "assistant", text: "done" }),
+  ]);
+  const brief = JSON.parse(await tools.getResumeContext(sessionId, { limit: 0, includeToolDetails: true, includeNote: true }));
+  assert.deepEqual(Object.keys(brief).sort(), ["lastAssistantMessage", "lastUserMessage", "session"]);
+  const unchanged = JSON.parse(await tools.getResumeContext(sessionId, { sinceSeq: 502 }));
+  assert.equal(unchanged.olderEventsOmitted, false);
+  assert.deepEqual(unchanged.recentEvents, []);
+  assert.equal(unchanged.nextCursor, 502);
+});
 
 test("get_session digest drops deltas after the complete message and preserves message-less records", async () => {
   const tools = makeEvents([
@@ -97,7 +170,7 @@ test("get_session digest merges a tool call with its updates and removes duplica
   ]);
   const result = await get(tools);
   const call = result.events.find(entry => entry.type === "tool_call")!;
-  assert.equal(call.callId, "call-1");
+  assert.equal(call.callId, undefined);
   assert.equal(call.name, "shell");
   assert.equal(call.status, "completed");
   assert.equal(call.output, "hi");
@@ -143,6 +216,9 @@ test("get_session view raw preserves message deltas, tool updates, and duplicate
     "message_delta", "message", "tool_call", "tool_call_update", "status_changed", "status_changed",
   ]);
   assert.equal(result.events[0]!.text, "x");
+  assert.equal(result.events[0]!.itemId, "reply-5");
+  assert.equal(result.events[2]!.callId, "call-2");
+  assert.equal(result.events[3]!.ts, ts(4));
   assert.equal(result.events[3]!.output, "");
 });
 

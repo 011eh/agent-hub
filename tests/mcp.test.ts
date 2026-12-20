@@ -56,16 +56,29 @@ test("MCP HTTP initializes, lists and executes all tools with paging and bounded
   const client = await connect(t, hub.url);
   const tools = (await client.listTools()).tools;
   assert.deepEqual(tools.map(tool => tool.name).sort(), ["cancel_job", "close_session", "dispatch", "get_job", "get_resume_context", "get_session", "get_session_tree", "list_sessions", "tail_output", "wait_for"]);
-  assert.match(tools.find(tool => tool.name === "wait_for")!.description!, /Call again to keep waiting/);
   const instructions = client.getInstructions() ?? "";
-  for (const usage of ["hub-dispatch.mjs run", "wait <jobId>", "wait-session <sessionId>", "get_job", "approvalPolicy", "close_session", "interrupt:true"]) assert.ok(instructions.includes(usage), `instructions mention ${usage}`);
-  assert.ok(tools.find(tool => tool.name === "list_sessions")!.inputSchema.properties?.includeEmpty);
+  assert.ok(Buffer.byteLength(instructions) <= 2560);
+  for (const usage of ["get_resume_context", "get_session_tree", "dispatch", "get_job", "wait_for", "hub-dispatch.mjs"]) assert.ok(instructions.includes(usage), `instructions mention ${usage}`);
+  for (const [name, options] of Object.entries({
+    list_sessions: ["includeEmpty", "compact", "includeCwd", "includeMachines"],
+    get_session: ["includeDetails", "includeIds", "includeTimestamps"],
+    get_resume_context: ["sinceSeq", "includeTimestamps", "includeToolDetails", "includeReasoning", "includeStatusEvents", "includeNote"],
+  })) {
+    const properties = tools.find(tool => tool.name === name)!.inputSchema.properties;
+    for (const option of options) assert.ok(properties?.[option], `${name} accepts ${option}`);
+  }
   for (let seq = 1; seq <= 600; seq++) hub.store.append(message(hub.id, seq, `line ${seq}`));
   const listed = await call(client, "list_sessions", { kind: "fake", machine: "local", status: "unknown", limit: 1 });
   assert.equal(listed.nextOffset, 1);
   assert.equal(listed.hasMore, false);
-  assert.equal(listed.machines.length, 1);
-  assert.deepEqual({ name: listed.machines[0].name, label: listed.machines[0].label, hostname: listed.machines[0].hostname, online: listed.machines[0].online }, {
+  assert.equal(listed.total, 1);
+  assert.equal(listed.sessions[0].cwd, undefined);
+  assert.equal(listed.machines, undefined);
+  const expanded = await call(client, "list_sessions", { includeMachines: true, includeCwd: true });
+  assert.equal(expanded.sessions[0].cwd, hub.source.meta.cwd);
+  assert.equal(expanded.machines.length, 1);
+  const [machine] = expanded.machines;
+  assert.deepEqual({ name: machine.name, label: machine.label, hostname: machine.hostname, online: machine.online }, {
     name: "local", label: "Local workstation", hostname: hostname(), online: true,
   });
   hub.store.upsertSession(meta("local", "second"));
@@ -132,23 +145,129 @@ test("MCP get_resume_context returns a compact continuation handoff", async t =>
   const hub = await fixture();
   t.after(() => hub.close());
   const client = await connect(t, hub.url);
-  hub.store.upsertSession({ ...hub.store.sessions.get(hub.id)!, status: "idle", title: "Continue this task" });
-  hub.store.append({ sessionId: hub.id, seq: 1, ts: "2026-12-09T10:00:00.000Z", type: "message", role: "user", text: "Inspect the failing test" });
-  hub.store.append({ sessionId: hub.id, seq: 2, ts: "2026-12-09T10:00:01.000Z", type: "tool_call", callId: "call-1", name: "command", input: { command: "npm test", cwd: "D:/repo" } });
-  hub.store.append({ sessionId: hub.id, seq: 3, ts: "2026-12-09T10:00:02.000Z", type: "tool_call_update", callId: "call-1", status: "completed", output: "1 failed" });
+  hub.store.upsertSession({ ...hub.store.sessions.get(hub.id)!, status: "idle", title: "Inspect the failing" });
+  hub.store.append({ sessionId: hub.id, seq: 1, ts: "2026-12-09T10:00:00.000Z", type: "message", role: "user", text: "Inspect the failing test", itemId: "prompt" });
+  hub.store.append({ sessionId: hub.id, seq: 2, ts: "2026-12-09T10:00:01.000Z", type: "tool_call", callId: "call-1", name: "command", title: "Run tests", input: { command: "npm test", cwd: "D:/repo" } });
+  hub.store.append({ sessionId: hub.id, seq: 3, ts: "2026-12-09T10:00:02.000Z", type: "tool_call_update", callId: "call-1", status: "failed", output: "1 failed", exitCode: 1 });
   hub.store.append({ sessionId: hub.id, seq: 4, ts: "2026-12-09T10:00:03.000Z", type: "message", role: "assistant", text: "The test fails in the parser." });
   hub.store.append({ sessionId: hub.id, seq: 5, ts: "2026-12-09T10:00:04.000Z", type: "message", role: "user",
     text: "A delegated hub job finished. Job id: child-1. State: completed. finalText: result\nCall get_job with id child-1 for the full result. This agy job has no child session context.",
     injected: { kind: "delegated_report", label: "任务回报" } });
   const context = await call(client, "get_resume_context", { id: hub.id });
   assert.equal(context.session.id, hub.id);
-  assert.equal(context.lastUserMessage.text, "Inspect the failing test");
-  assert.equal(context.lastAssistantMessage.text, "The test fails in the parser.");
-  assert.deepEqual(context.recentEvents.map((event: { type: string }) => event.type), ["message", "tool_call", "tool_call_update", "message", "message"]);
-  assert.equal(context.recentEvents[1].input, undefined);
-  assert.match(context.note, /dispatch/);
-  assert.match((await call(client, "get_session", { id: hub.id })).note, /get_resume_context/);
-  assert.doesNotMatch((await call(client, "get_session", { id: hub.id, since: 0 })).note, /get_resume_context/);
+  assert.equal(context.session.title, undefined);
+  assert.equal(context.session.cwd, hub.source.meta.cwd);
+  assert.deepEqual(context.lastUserMessage, { seq: 1, role: "user", text: "Inspect the failing test" });
+  assert.deepEqual(context.lastAssistantMessage, { seq: 4, role: "assistant", text: "The test fails in the parser." });
+  assert.deepEqual(context.recentEvents.map((event: { type: string }) => event.type), ["tool_call", "message"]);
+  assert.deepEqual(context.recentEvents[0], { type: "tool_call", name: "command", status: "failed", output: "1 failed", exitCode: 1 });
+  assert.equal(context.recentEvents[1].seq, 5);
+  assert.equal(context.recentEvents[1].ts, undefined);
+  assert.equal(context.note, undefined);
+  assert.equal(context.nextCursor, 5);
+  assert.equal(context.olderEventsOmitted, false);
+  const digest = await call(client, "get_session", { id: hub.id });
+  assert.equal(digest.note, undefined);
+  assert.equal(digest.events[0].itemId, undefined);
+  assert.equal(digest.events[1].callId, undefined);
+  const ids = await call(client, "get_session", { id: hub.id, includeIds: true });
+  assert.equal(ids.events[0].itemId, "prompt");
+  assert.equal(ids.events[1].callId, "call-1");
+  assert.equal(ids.events[1].ts, undefined);
+  const timed = await call(client, "get_session", { id: hub.id, includeTimestamps: true });
+  assert.equal(Date.parse(timed.events[1].ts), Date.parse("2026-12-09T10:00:02.000Z"));
+  assert.equal(timed.events[1].callId, undefined);
+});
+
+test("MCP get_resume_context restores tool details, times, reasoning, status and notes independently", async t => {
+  const hub = await fixture();
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  const base = { sessionId: hub.id, ts: "2026-12-09T10:00:00.000Z" };
+  hub.store.append({ ...base, seq: 1, type: "message", role: "user", text: "Check the build." });
+  hub.store.append({ ...base, seq: 2, type: "reasoning", text: "Read the script." });
+  hub.store.append({ ...base, seq: 3, type: "status_changed", status: "running" });
+  hub.store.append({ ...base, seq: 4, type: "status_changed", status: "running" });
+  hub.store.append({ ...base, seq: 5, type: "tool_call", callId: "check", name: "shell", title: "Check", input: { command: "npm run build" } });
+  hub.store.append({ ...base, seq: 6, type: "tool_call_update", callId: "check", status: "running", outputDelta: "starting" });
+  hub.store.append({ ...base, seq: 7, type: "tool_call_update", callId: "check", status: "completed", output: "ok".repeat(300), exitCode: 0 });
+  hub.store.append({ ...base, seq: 8, type: "tool_call", callId: "poll", name: "wait" });
+  hub.store.append({ ...base, seq: 9, type: "tool_call_update", callId: "poll", status: "completed", output: "" });
+  hub.store.append({ ...base, seq: 10, type: "message", role: "assistant", text: "Built." });
+  hub.store.append({ ...base, seq: 11, type: "status_changed", status: "idle" });
+  const read = (options = {}) => call(client, "get_resume_context", { id: hub.id, ...options });
+  const compact = await read();
+  assert.equal(compact.session.title, hub.source.meta.title);
+  assert.deepEqual(compact.recentEvents, [
+    { type: "tool_call", name: "shell", status: "completed", output: truncate("ok".repeat(300), 200), exitCode: 0 },
+  ]);
+  const detailed = await read({ includeToolDetails: true });
+  const tool = detailed.recentEvents[0];
+  assert.equal(tool.callId, "check");
+  assert.equal(tool.title, "Check");
+  assert.match(JSON.stringify(tool.input), /npm run build/);
+  assert.equal(tool.output, truncate("ok".repeat(300), 500));
+  assert.equal(tool.ts, undefined);
+  const timed = await read({ includeTimestamps: true });
+  for (const entry of [timed.lastUserMessage, timed.lastAssistantMessage, ...timed.recentEvents]) {
+    assert.equal(Date.parse(entry.ts), Date.parse(base.ts));
+  }
+  assert.equal(timed.recentEvents[0].callId, undefined);
+  const reasoning = await read({ includeReasoning: true });
+  assert.deepEqual(reasoning.recentEvents.map((entry: { type: string }) => entry.type), ["reasoning", "tool_call"]);
+  assert.equal(reasoning.recentEvents[0].text, "Read the script.");
+  const statuses = await read({ includeStatusEvents: true });
+  assert.deepEqual(statuses.recentEvents.map((entry: { status: string }) => entry.status), ["running", "completed", "idle"]);
+  assert.match((await read({ includeNote: true })).note, /get_session/);
+});
+
+test("MCP get_resume_context brief mode preserves child sessions and sinceSeq skips already seen messages", async t => {
+  const hub = await fixture();
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  hub.store.upsertSession({ ...meta("local", "child"), parentSessionId: hub.id, status: "running" });
+  hub.store.upsertSession({ ...meta("local", "grandchild"), parentSessionId: "local:fake:child" });
+  const base = { sessionId: hub.id, ts: "2026-12-09T10:00:00.000Z" };
+  hub.store.append({ ...base, seq: 1, type: "message", role: "user", text: "Run the build." });
+  hub.store.append(message(hub.id, 2, "Checking."));
+  hub.store.append({ ...base, seq: 3, type: "tool_call", name: "shell", callId: "cmd" });
+  hub.store.append({ ...base, seq: 4, type: "tool_call_update", callId: "cmd", output: "done", exitCode: 0, status: "completed" });
+  hub.store.append(message(hub.id, 5, "Build complete."));
+  const brief = await call(client, "get_resume_context", { id: hub.id, limit: 0 });
+  assert.deepEqual(Object.keys(brief).sort(), ["childSessions", "lastAssistantMessage", "lastUserMessage", "session"]);
+  assert.equal(brief.session.id, hub.id);
+  assert.deepEqual(brief.childSessions, ["fake:child running"]);
+  assert.equal(brief.lastUserMessage.seq, 1);
+  assert.equal(brief.lastAssistantMessage.seq, 5);
+  const refresh = await call(client, "get_resume_context", { id: hub.id, sinceSeq: 2 });
+  assert.equal(refresh.lastUserMessage, undefined);
+  assert.equal(refresh.lastAssistantMessage.seq, 5);
+  assert.deepEqual(refresh.recentEvents, [{ type: "tool_call", name: "shell", status: "completed", output: "done", exitCode: 0 }]);
+  assert.equal(refresh.nextCursor, 5);
+  assert.equal(refresh.childNote, undefined);
+  const unchanged = await call(client, "get_resume_context", { id: hub.id, sinceSeq: refresh.nextCursor });
+  assert.equal(unchanged.lastUserMessage, undefined);
+  assert.equal(unchanged.lastAssistantMessage, undefined);
+  assert.deepEqual(unchanged.recentEvents, []);
+  assert.equal(unchanged.nextCursor, refresh.nextCursor);
+  assert.equal(unchanged.olderEventsOmitted, false);
+  const notes = await call(client, "get_resume_context", { id: hub.id, includeNote: true });
+  assert.match(notes.childNote, /get_session_tree/);
+});
+
+test("MCP get_resume_context refresh merges a new tool update without replaying prior output", async t => {
+  const hub = await fixture();
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  const base = { sessionId: hub.id, ts: "2026-12-09T10:00:00.000Z" };
+  hub.store.append({ ...base, seq: 1, type: "tool_call", callId: "call-1", name: "shell" });
+  hub.store.append({ ...base, seq: 2, type: "tool_call_update", callId: "call-1", status: "running", outputDelta: "old output" });
+  hub.store.append({ ...base, seq: 3, type: "tool_call_update", callId: "call-1", status: "completed", exitCode: 0, output: "new output" });
+  const refresh = await call(client, "get_resume_context", { id: hub.id, sinceSeq: 2 });
+  assert.deepEqual(refresh.recentEvents, [{
+    type: "tool_call", name: "shell", status: "completed", exitCode: 0, output: "new output",
+  }]);
+  assert.equal(refresh.nextCursor, 3);
 });
 
 test("MCP compact context keeps newest events within the escaped text budget", async t => {
@@ -158,16 +277,16 @@ test("MCP compact context keeps newest events within the escaped text budget", a
   hub.store.append({ sessionId: hub.id, seq: 1, ts: "2026-12-09T10:00:00.000Z", type: "message", role: "user", text: "\u0001".repeat(50000) });
   for (let seq = 2; seq <= 22; seq++) hub.store.append(message(hub.id, seq, "\u0002".repeat(50000)));
   hub.store.append({ sessionId: hub.id, seq: 23, ts: "2026-12-09T10:00:00.000Z", type: "status_changed", status: "idle" });
-  const context = await call(client, "get_resume_context", { id: hub.id, limit: 20 });
+  const context = await call(client, "get_resume_context", { id: hub.id, limit: 20, includeStatusEvents: true });
   assert.equal(context.lastUserMessage.seq, 1);
   assert.equal(context.lastAssistantMessage.seq, 22);
-  assert.equal(context.recentEvents.at(-1).seq, 23);
+  assert.equal(context.recentEvents.at(-1).seq, undefined);
   assert.equal(context.recentEvents.at(-1).status, "idle");
   assert.equal(context.nextCursor, 23);
   assert.equal(context.olderEventsOmitted, true);
   assert.ok(context.recentEvents.length > 0 && context.recentEvents.length < 20);
   const limited = await call(client, "get_resume_context", { id: hub.id, limit: 1 });
-  assert.deepEqual(limited.recentEvents.map((event: { seq: number }) => event.seq), [23]);
+  assert.deepEqual(limited.recentEvents.map((event: { seq: number }) => event.seq), [21]);
   assert.equal(limited.olderEventsOmitted, true);
 });
 

@@ -22,6 +22,28 @@ async function summaries(tools: HubTools, id: string) {
   return [JSON.parse(list).sessions[0], JSON.parse(detail).session];
 }
 
+test("MCP list_sessions searches omitted directories and offers compact and expanded summaries", async t => {
+  const title = "A".repeat(180);
+  const cwd = "D:/work/compact-session";
+  const { tools } = fixture(t, { title, cwd });
+  const compact = JSON.parse(await tools.listSessions({ query: "COMPACT-SESSION" }));
+  assert.equal(compact.total, 1);
+  assert.equal(compact.sessions[0].title.length, 120);
+  assert.match(compact.sessions[0].title, /\[truncated\]$/);
+  assert.equal(compact.sessions[0].cwd, undefined);
+  assert.equal(compact.machines, undefined);
+  const directories = JSON.parse(await tools.listSessions({ includeCwd: true }));
+  assert.equal(directories.sessions[0].cwd, cwd);
+  assert.equal(directories.machines, undefined);
+  const machines = JSON.parse(await tools.listSessions({ includeMachines: true }));
+  assert.equal(machines.sessions[0].cwd, undefined);
+  assert.equal(machines.machines[0].name, "local");
+  const expanded = JSON.parse(await tools.listSessions({ compact: false }));
+  assert.equal(expanded.sessions[0].title, title);
+  assert.equal(expanded.sessions[0].cwd, cwd);
+  assert.equal(expanded.machines[0].name, "local");
+});
+
 test("MCP list_sessions and get_session expose context overflow and recovery guidance", async t => {
   const lastError = { message: "context_length_exceeded", at: "2026-12-06T00:00:00.000Z", kind: "context_overflow" as const };
   const { tools, store, meta } = fixture(t, { status: "error", lastError });
