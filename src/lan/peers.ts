@@ -79,6 +79,7 @@ export class PeerManager {
   private refreshing?: Promise<void>;
   private machineListeners = new Set<(machine: MachineMeta) => void>();
   private sessionListeners = new Set<(meta: SessionMeta) => void>();
+  private sessionRemovalListeners = new Set<(sessionId: string) => void>();
   private jobListeners = new Set<(job: Job) => void>();
   /** Notified when the peer set or a peer's connection settings change, so stream followers can be started or restarted. */
   private changeListeners = new Set<() => void>();
@@ -202,11 +203,21 @@ export class PeerManager {
     return undefined;
   }
 
-  subscribe(onSession: (meta: SessionMeta) => void, onMachine: (machine: MachineMeta) => void, onJob?: (job: Job) => void): () => void {
+  subscribe(onSession: (meta: SessionMeta) => void, onMachine: (machine: MachineMeta) => void, onJob?: (job: Job) => void, onSessionRemoved?: (sessionId: string) => void): () => void {
     this.sessionListeners.add(onSession);
     this.machineListeners.add(onMachine);
     if (onJob) this.jobListeners.add(onJob);
-    return () => { this.sessionListeners.delete(onSession); this.machineListeners.delete(onMachine); if (onJob) this.jobListeners.delete(onJob); };
+    if (onSessionRemoved) this.sessionRemovalListeners.add(onSessionRemoved);
+    return () => { this.sessionListeners.delete(onSession); this.machineListeners.delete(onMachine); if (onJob) this.jobListeners.delete(onJob); if (onSessionRemoved) this.sessionRemovalListeners.delete(onSessionRemoved); };
+  }
+
+  private removeSession(state: PeerState, remoteId: string): void {
+    const sessionId = this.publicSessionId(state, remoteId);
+    if (!sessionId) return;
+    const index = state.sessions.findIndex(meta => meta.sessionId === sessionId);
+    if (index < 0) return;
+    state.sessions.splice(index, 1);
+    for (const listener of this.sessionRemovalListeners) listener(sessionId);
   }
 
   private async requestJson<T>(state: PeerState, path: string, signal?: AbortSignal): Promise<T> {
@@ -713,6 +724,7 @@ export class PeerManager {
         await readSseFrames(response.body, (type, data) => {
           if (metadata) {
             if (type === "session") this.upsert(state, data as SessionMeta);
+            if (type === "session_removed" && data && typeof data === "object" && typeof (data as { sessionId?: unknown }).sessionId === "string") this.removeSession(state, (data as { sessionId: string }).sessionId);
             if (type === "job") this.exposeJob(state, data as Job);
             return;
           }

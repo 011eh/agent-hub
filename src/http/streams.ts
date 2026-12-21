@@ -88,7 +88,7 @@ export class EventStreams {
     const unsubscribeRemovals = this.store.subscribeSessionRemovals(sessionId => write("session_removed", { sessionId }));
     const unsubscribeJobs = this.store.subscribeJobs(job => write("job", job));
     const unsubscribePeers = localOnly ? () => {} : this.peers.subscribe(
-      meta => write("session", meta), machine => write("machine", machine), job => write("job", job),
+      meta => write("session", meta), machine => write("machine", machine), job => write("job", job), sessionId => write("session_removed", { sessionId }),
     );
     this.metadataWriters.set(write, localOnly);
     const heartbeat = setInterval(() => res.write(": heartbeat\n\n"), 15000);

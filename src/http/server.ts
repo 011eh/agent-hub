@@ -258,6 +258,7 @@ export class HubHttpServer {
       }
       if (await this.peerConversationRoute(req, res, url)) return;
       if (await this.jobsRoute(req, res, url)) return;
+      if (await this.favoriteRoute(req, res, url)) return;
       if (await this.fileImageRoute(req, res, url)) return;
       if (await this.composerRoute(req, res, url)) return;
       if (req.method !== "GET" && req.method !== "HEAD") {
@@ -490,6 +491,32 @@ export class HubHttpServer {
   private writePeerResponse(res: ServerResponse, response: { status: number; body?: unknown }): void {
     if (response.status === 204) { res.writeHead(204); res.end(); return; }
     json(res, response.body ?? {}, response.status);
+  }
+
+  private async favoriteRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+    const match = /^\/api\/sessions\/([^/]+)\/favorite$/.exec(url.pathname);
+    if (!match) return false;
+    if (req.method !== "PUT" && req.method !== "DELETE") {
+      res.setHeader("Allow", "PUT, DELETE");
+      throw new RequestError(405, "PUT or DELETE required");
+    }
+    const id = decodeURIComponent(match[1]!);
+    const favorite = req.method === "PUT";
+    if (this.hub.isPeerSession(id)) {
+      this.writePeerResponse(res, await this.hub.forwardSession(id, "/api/sessions/{sessionId}/favorite", req.method!));
+      return true;
+    }
+    if (!this.store.sessions.has(id) && !this.store.isFavorite(id)) {
+      json(res, { error: "Session not found" }, 404);
+      return true;
+    }
+    const session = this.store.setFavorite(id, favorite);
+    if (!session && favorite) {
+      json(res, { error: "Session not found" }, 404);
+      return true;
+    }
+    json(res, { sessionId: id, favorite });
+    return true;
   }
 
   private async peerConversationRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
