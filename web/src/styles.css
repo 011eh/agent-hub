@@ -1367,7 +1367,7 @@ h2 {
   box-shadow: var(--shadow-lg);
 }
 .favorites-dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-3) var(--space-3) var(--space-2) var(--space-4); }
-.favorites-dialog-heading h2 { margin: 0; font-size: var(--text-heading); font-weight: 600; }
+.favorites-dialog-heading h2 { margin: 0; font-size: var(--text-sm); font-weight: 600; }
 .favorites-dialog-heading h2:focus { outline: 0; }
 .favorites-dialog-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 var(--space-2) var(--space-2); }
 .favorites-dialog-row { display: grid; grid-template-columns: minmax(0, 1fr) var(--control-sm); align-items: center; gap: var(--space-1); border-top: 1px solid var(--border); }

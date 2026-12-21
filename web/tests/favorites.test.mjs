@@ -89,13 +89,18 @@ test("dialog dismissal restores trigger focus and row selection closes it", { ti
   await page.waitForFunction(id => decodeURIComponent(location.hash.slice("#/s/".length)) === id, ids.first);
 });
 
-test("the session header is the favorite-add control and dialog rows only remove", { timeout: 60000 }, async t => {
+test("the session header and sidebar menu add favorites while dialog rows only remove", { timeout: 60000 }, async t => {
   const { page, store, ids } = await fixture(t);
-  const headerStar = page.getByRole("button", { name: "Favorite session" });
+  const headerStar = page.locator(".session-favorite-toggle");
   await expect(headerStar).toBeVisible();
   await expect(page.getByRole("button", { name: "Favorites", exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 1200, height: 844 });
+  await page.getByRole("button", { name: "More actions · Selectable favorite" }).click();
+  await page.getByRole("menuitem", { name: "Favorite session" }).click();
+  assert.equal(store.isFavorite(ids.selectable), true);
   await headerStar.click();
-  await expect(page.getByRole("button", { name: "Remove from favorites" }).first()).toBeVisible();
+  assert.equal(store.isFavorite(ids.selectable), false);
+  await headerStar.click();
   assert.equal(store.isFavorite(ids.selectable), true);
   await page.getByRole("button", { name: "Favorites", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Favorites" });

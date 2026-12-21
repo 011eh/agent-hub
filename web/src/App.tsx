@@ -737,7 +737,7 @@ function useSessionClose(session: SessionMeta, machine: MachineMeta | undefined,
  * Sidebar row actions replace the time on hover, focus or selection. Touch screens show the menu next to the time.
  * Busy sessions confirm closure inline below the row.
  */
-function SessionRowActions({ session, machine, state }: { session: SessionMeta; machine?: MachineMeta; state: Pick<CatalogState, "controlAllowed" | "jobs"> }) {
+function SessionRowActions({ session, machine, state, onToggleFavorite }: { session: SessionMeta; machine?: MachineMeta; state: Pick<CatalogState, "controlAllowed" | "jobs">; onToggleFavorite?: (id: string) => void }) {
   const close = useSessionClose(session, machine, state);
   const sessionExport = useSessionExport(session);
   const canExport = session.kind === "codex" || session.kind === "claude";
@@ -779,6 +779,9 @@ function SessionRowActions({ session, machine, state }: { session: SessionMeta; 
         <button type="button" role="menuitem" tabIndex={-1} autoFocus onClick={async () => { setCopied(await copyText(session.nativeId) ? text.copied : text.copyFailed); closeMenu(); }}>
           <Icon name="copy" size={13} />{text.copySessionId}
         </button>
+        {onToggleFavorite ? <button type="button" role="menuitem" tabIndex={-1} onClick={() => { closeMenu(); onToggleFavorite(session.sessionId); }}>
+          <Icon name="star" size={13} fill={session.favorite ? "currentColor" : "none"} />{session.favorite ? text.unfavorite : text.favorite}
+        </button> : null}
         {canExport ? <SessionExportActions sessionExport={sessionExport} onSelect={closeMenu} /> : null}
         {close.canClose ? <button type="button" role="menuitem" tabIndex={-1} disabled={close.closing} onClick={() => { closeMenu(); close.requestClose(); }}>
           <Icon name="power" size={13} />{controlText.closeSession}
@@ -800,7 +803,7 @@ function SessionList({
   sessions, completionSessions, sessionChildren, machines, selected, query, filter, kindFilter, now, groups, onSelect, onGroup,
   highlighted, sources, loading, hidden, onHide, pinned, onPin, directoryFilters, recentWindowHours,
   olderAfterDays, directorySessionLimit = DIRECTORY_SESSION_LIMIT, collapseInactiveDirectories,
-  onSwitchToActive, statuses, statusLabel, onNew, machineFilter, revealRequest, onRevealGroups, onResetRevealFilters, retained,
+  onSwitchToActive, statuses, statusLabel, onNew, machineFilter, revealRequest, onRevealGroups, onResetRevealFilters, retained, onToggleFavorite,
 }: {
   sessions: SessionMeta[];
   completionSessions: SessionMeta[];
@@ -836,6 +839,7 @@ function SessionList({
   revealRequest?: { sessionId: string };
   onRevealGroups: (groups: Record<string, boolean>) => void;
   onResetRevealFilters: (target: SessionMeta) => boolean;
+  onToggleFavorite?: (id: string) => void;
 }) {
   const [hovered, setHovered] = useState(false);
   const { controlAllowed, jobs, sourcesReady } = useCatalog();
@@ -1099,7 +1103,7 @@ function SessionList({
                 <span>{children.length}</span>
               </button>
             ) : null}
-            <SessionRowActions session={session} machine={sessionMachine} state={closeState} />
+            <SessionRowActions session={session} machine={sessionMachine} state={closeState} onToggleFavorite={onToggleFavorite} />
           </div>
           {expanded ? children.map(child => renderSession(child, depth + 1)) : null}
         </div>
@@ -2082,6 +2086,7 @@ export default function App() {
             </div>
           ) : null}
           <SessionList
+            onToggleFavorite={id => void toggleFavorite(id)}
             sessions={filteredSessions}
             completionSessions={state.sessions}
             sessionChildren={sessionChildren}
