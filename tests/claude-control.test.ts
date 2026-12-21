@@ -392,6 +392,25 @@ test("Claude steering guards commands, approvals, stale turns and compaction", a
   await assert.rejects(f.control.steer("external", "input"), { code: "not_controllable" });
 });
 
+test("Claude approval card names the command when the request has no description", async t => {
+  const f = await setup(t);
+  const turn = await f.control.start({ cwd: f.root, prompt: "hold" });
+  const send = (id: string, request: Record<string, unknown>) => emitProtocol(f.children[0]!, [{ type: "control_request", request_id: id, request: { subtype: "can_use_tool", ...request } }]);
+  send("shell", { tool_name: "PowerShell", display_name: "PowerShell", input: { command: "\n  git reset --hard\nsecond line" } });
+  send("long", { tool_name: "Bash", input: { command: "x".repeat(200) } });
+  send("bare", { tool_name: "Write", input: {} });
+  send("reason", { tool_name: "PowerShell", input: { command: "git reset --hard" }, decision_reason: "Guard：危险命令 · Git 破坏性操作（command:git）" });
+  send("reason-description", { tool_name: "Write", description: "probe.txt", input: {}, decision_reason: "outside the working directory" });
+  const text = (id: string) => f.control.pendingApprovals(turn.nativeId).find(value => value.requestId === id)!.text;
+  assert.equal(text("shell"), "PowerShell: git reset --hard");
+  assert.equal(text("long"), `Bash: ${"x".repeat(119)}…`);
+  assert.equal(text("bare"), "Write");
+  assert.equal(text("reason"), "Guard：危险命令 · Git 破坏性操作（command:git） | PowerShell: git reset --hard");
+  assert.equal(text("reason-description"), "outside the working directory | probe.txt");
+  await f.control.interrupt(turn.nativeId);
+  await turn.done;
+});
+
 test("Claude steering rechecks the turn after loading an attachment", async t => {
   const f = await setup(t);
   const image = join(f.root, "image.png");

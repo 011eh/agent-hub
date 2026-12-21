@@ -14,6 +14,16 @@ import { forkTranscript, rewindTranscript } from "./rewind.ts";
 import { compactionMetadata, object, promptHookReply, string, taskLaunch, taskNotifications, textContent } from "./mapping.ts";
 
 interface Approval { meta: PendingApproval; input: unknown }
+
+/** Card title when Claude sends no description: "<tool>: <first line of the command or target>". */
+function approvalSummary(request: Record<string, unknown>): string {
+  const name = string(request.display_name) || string(request.tool_name) || "Claude tool permission";
+  const input = object(request.input);
+  const target = string(input.command) || string(input.file_path) || string(input.path) || string(input.url) || string(input.pattern);
+  const line = target.split(/\r?\n/).find(value => value.trim())?.trim() ?? "";
+  if (!line) return name;
+  return `${name}: ${line.length > 120 ? `${line.slice(0, 119)}…` : line}`;
+}
 type InputContent = Awaited<ReturnType<typeof claudeInput>>;
 type PendingInput = { priority: "next" | "now" | "later"; content: InputContent };
 interface Session {
@@ -722,7 +732,10 @@ export class ClaudeControl implements SourceControl {
       const request = object(message.request), requestId = string(message.request_id);
       if (request.subtype !== "can_use_tool" || !requestId) return;
       const questions = request.tool_name === "AskUserQuestion" ? askQuestions(request.input) : undefined;
-      const text = questions ? questions.map(value => value.question).join("\n") : string(request.description) || string(request.display_name) || string(request.tool_name) || "Claude tool permission";
+      // A hook that asks (e.g. the guard) supplies decision_reason; show it first so the card says why approval is needed.
+      const reason = string(request.decision_reason).trim();
+      const subject = string(request.description) || approvalSummary(request);
+      const text = questions ? questions.map(value => value.question).join("\n") : reason ? `${reason} | ${subject}` : subject;
       const meta: PendingApproval = { requestId, text, details: JSON.stringify(request, null, 2), callId: string(request.tool_use_id) || undefined, options: ["accept", "decline", "cancel"], ...(questions ? { questions } : {}), at: new Date().toISOString() };
       session.approvals.set(requestId, { meta, input: request.input });
       this.options.approval?.(session.id, meta); this.changed(session, "waiting_approval");
