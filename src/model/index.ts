@@ -219,6 +219,10 @@ export interface UncollectedCodexResult {
 
 export interface SessionMeta {
   sessionId: string;
+  /** Hub-level favorite flag. Persisted separately from source-owned session metadata. */
+  favorite?: boolean;
+  /** This favorite has no corresponding source session on its owning hub. */
+  sourceMissing?: boolean;
   /** Previous local identity when a persisted adapter cache moves to a renamed machine. */
   previousSessionId?: string;
   machine: string;

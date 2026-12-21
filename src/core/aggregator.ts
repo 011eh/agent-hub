@@ -42,7 +42,15 @@ export class HubAggregator {
 
   sessionSnapshot(params: URLSearchParams, localOnly: boolean): SessionMeta[] {
     const all = new Map([...this.store.sessions.values(), ...(localOnly ? [] : this.peers.sessions())].map(meta => [meta.sessionId, meta]));
-    return [...all.values()].filter(meta =>
+    for (const favorite of this.store.favorites()) {
+      if (!all.has(favorite.sessionId)) {
+        const missing = this.store.favoriteSession(favorite.sessionId);
+        if (missing) all.set(favorite.sessionId, missing);
+      }
+    }
+    return [...all.values()].map(meta => ({ ...meta,
+      favorite: this.store.sessions.has(meta.sessionId) || this.store.isFavorite(meta.sessionId) ? this.store.isFavorite(meta.sessionId) : Boolean(meta.favorite),
+    })).filter(meta =>
       (!params.get("kind") || meta.kind === params.get("kind")) &&
       (!params.get("status") || meta.status === params.get("status")) &&
       (!params.get("machine") || meta.machine === params.get("machine"))).map(publicSession);
@@ -67,12 +75,8 @@ export class HubAggregator {
    */
   async dispatchParent(prompt: string, target?: string): Promise<string | undefined> {
     if (target && this.store.sessions.get(target)?.parentSessionId) return;
-    for (let attempt = 0; attempt < 10; attempt++) {
-      const found = this.store.mcpUsage.findDispatchers(prompt).filter(id => id !== target && this.store.sessions.has(id));
-      if (found.length === 1) return found[0];
-      if (found.length > 1) return;
-      await new Promise(resolve => setTimeout(resolve, 150));
-    }
+    const found = (await this.store.mcpUsage.waitForDispatchers(prompt)).filter(id => id !== target && this.store.sessions.has(id));
+    if (found.length === 1) return found[0];
   }
 
   async resolveSessionId(id: string): Promise<string> {
@@ -116,6 +120,10 @@ export class HubAggregator {
 
   async session(id: string, localOnly = false, signal?: AbortSignal): Promise<SessionMeta> {
     signal?.throwIfAborted();
+    const local = this.store.sessions.get(id);
+    if (local) return publicSession({ ...local, favorite: this.store.isFavorite(id) });
+    const favorite = this.store.favoriteSession(id);
+    if (favorite?.sourceMissing) return publicSession(favorite);
     return publicSession(this.isLocal(id, localOnly) ? this.store.sessions.get(id)! : await this.peers.session(id, signal));
   }
 

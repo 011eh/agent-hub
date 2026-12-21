@@ -64,6 +64,12 @@ interface SessionState {
   ringFloor: number;
 }
 
+export interface SessionFavorite {
+  sessionId: string;
+  createdAt: string;
+  title: string | null;
+}
+
 type SessionListener = (meta: SessionMeta, previousStatus: SessionStatus | undefined) => void;
 
 function readJob(row: Record<string, unknown>): Job {
@@ -158,6 +164,7 @@ export class HubStore {
   private parentCancels = new Map<string, { parentSessionId: string; at: string }>();
   private parentCancelCalls = new Map<string, { jobId: string; parentSessionId: string; at: string }>();
   private metadataJson = new Map<string, string>();
+  private sessionFavorites = new Map<string, SessionFavorite>();
   private legacyHistory = new Set<string>();
   private pending = new Map<string, HubEvent>();
   private db: DatabaseSync;
@@ -176,6 +183,7 @@ export class HubStore {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, meta TEXT NOT NULL, seq INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS session_favorites (session_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, title TEXT);
       CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS codex_result_actions (job TEXT PRIMARY KEY, dispatch_id TEXT, accepted INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS codex_result_dispatch ON codex_result_actions(dispatch_id);
@@ -192,11 +200,17 @@ export class HubStore {
       CREATE UNIQUE INDEX IF NOT EXISTS event_snapshots ON events(session_id, snapshot_item)
         WHERE snapshot_item IS NOT NULL;
     `);
+    for (const row of this.prepare("SELECT session_id, created_at, title FROM session_favorites").all()) {
+      const favorite = { sessionId: row.session_id as string, createdAt: row.created_at as string, title: row.title as string | null };
+      this.sessionFavorites.set(favorite.sessionId, favorite);
+    }
     for (const job of this.listJobs(undefined, Number.MAX_SAFE_INTEGER).reverse()) {
       if (job.sessionId) this.sessionSettings.set(job.sessionId, { ...this.sessionSettings.get(job.sessionId), ...controlSettings(job) });
     }
     for (const row of this.prepare("SELECT meta, seq FROM sessions").all()) {
       const meta = JSON.parse(row.meta as string) as SessionMeta;
+      delete meta.favorite;
+      delete meta.sourceMissing;
       delete meta.mcpUsage;
       delete meta.uncollectedCodexResults;
       if (meta.lastTurnStartedAt) this.persistedTurnStarts.set(meta.sessionId, meta.lastTurnStartedAt);
@@ -216,6 +230,7 @@ export class HubStore {
         this.legacyHistory.add(meta.sessionId);
       }
       if (this.sources.size && !this.sources.has(meta.kind)) continue;
+      meta.favorite = this.isFavorite(meta.sessionId);
       this.sessions.set(meta.sessionId, meta);
       this.metadataJson.set(meta.sessionId, meta.staleReason === "cached" ? JSON.stringify(meta) : row.meta as string);
       const seq = Number(row.seq);
@@ -248,8 +263,71 @@ export class HubStore {
       this.persistedTurnMarkers.delete(id);
       this.persistedTurnStarts.delete(id);
       this.codexResults.delete(id);
-      for (const listener of this.sessionRemovalListeners) listener(id);
+      const favorite = this.sessionFavorites.get(id);
+      if (favorite) this.notifySession(this.favoriteSession(id)!, meta.status);
+      else for (const listener of this.sessionRemovalListeners) listener(id);
     }
+  }
+
+  isFavorite(sessionId: string): boolean { return this.sessionFavorites.has(sessionId); }
+
+  favorites(): SessionFavorite[] {
+    return [...this.sessionFavorites.values()].map(favorite => ({ ...favorite }));
+  }
+
+  favoriteSession(sessionId: string): SessionMeta | undefined {
+    const favorite = this.sessionFavorites.get(sessionId);
+    if (!favorite) return;
+    const session = this.sessions.get(sessionId);
+    if (session) return { ...session, favorite: true };
+    const first = sessionId.indexOf(":");
+    const second = first < 0 ? -1 : sessionId.indexOf(":", first + 1);
+    const machine = first < 0 ? "unknown" : sessionId.slice(0, first);
+    const kind = first < 0 || second < 0 ? "unknown" : sessionId.slice(first + 1, second);
+    const nativeId = second < 0 ? sessionId : sessionId.slice(second + 1);
+    return {
+      sessionId, machine, kind, nativeId, title: favorite.title ?? nativeId,
+      status: "unknown", startedAt: favorite.createdAt, updatedAt: favorite.createdAt,
+      capabilities: { liveDelta: false, status: false, control: false },
+      favorite: true, sourceMissing: true,
+    };
+  }
+
+  setFavorite(sessionId: string, favorite: boolean): SessionMeta | undefined {
+    const existing = this.sessions.get(sessionId);
+    const previousFavorite = this.sessionFavorites.get(sessionId);
+    if (favorite) {
+      if (!existing && !previousFavorite) return;
+      const title = existing?.title?.trim() || previousFavorite?.title || existing?.nativeId || sessionId;
+      const row = previousFavorite ?? { sessionId, createdAt: new Date().toISOString(), title };
+      if (row.title !== title) row.title = title;
+      this.prepare("INSERT INTO session_favorites (session_id, created_at, title) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title")
+        .run(row.sessionId, row.createdAt, row.title);
+      this.sessionFavorites.set(sessionId, row);
+      const next = existing ? { ...existing, favorite: true } : this.favoriteSession(sessionId)!;
+      if (existing) this.sessions.set(sessionId, next);
+      this.notifySession(next, existing?.status);
+      return next;
+    }
+    if (!previousFavorite) return existing ? { ...existing, favorite: false } : undefined;
+    this.prepare("DELETE FROM session_favorites WHERE session_id=?").run(sessionId);
+    this.sessionFavorites.delete(sessionId);
+    if (existing) {
+      const next = { ...existing, favorite: false };
+      this.sessions.set(sessionId, next);
+      this.notifySession(next, existing.status);
+      return next;
+    }
+    for (const listener of this.sessionRemovalListeners) listener(sessionId);
+    return;
+  }
+
+  private updateFavoriteTitle(sessionId: string, title: string | undefined): void {
+    const favorite = this.sessionFavorites.get(sessionId);
+    const next = title?.trim();
+    if (!favorite || !next || favorite.title === next) return;
+    favorite.title = next;
+    this.prepare("UPDATE session_favorites SET title=? WHERE session_id=?").run(next, sessionId);
   }
 
   saveJob(job: Job, codexResults?: string[]): void {
@@ -405,6 +483,8 @@ export class HubStore {
   }
 
   upsertSession(meta: SessionMeta): void {
+    const { favorite: _favorite, sourceMissing: _sourceMissing, ...sourceMeta } = meta;
+    meta = sourceMeta;
     const previousStart = this.persistedTurnStarts.get(meta.sessionId);
     const start = meta.lastTurnStartedAt ? Date.parse(meta.lastTurnStartedAt) : NaN;
     if (Number.isFinite(start) && (!previousStart || start > Date.parse(previousStart))) {
@@ -437,7 +517,8 @@ export class HubStore {
     if (meta.sessionId !== `${meta.machine}:${meta.kind}:${meta.nativeId}`) throw new Error("Invalid session identity");
     const encoded = JSON.stringify(meta);
     if (this.metadataJson.get(meta.sessionId) === encoded) return;
-    const current = { ...previous, ...structuredClone(meta), updatedAt: meta.updatedAt ?? previous?.updatedAt };
+    const current = { ...previous, ...structuredClone(meta), updatedAt: meta.updatedAt ?? previous?.updatedAt, favorite: this.isFavorite(meta.sessionId) };
+    this.updateFavoriteTitle(meta.sessionId, current.title ?? current.nativeId);
     if (meta.status !== "error") current.lastError = undefined;
     if (meta.status === "running" || meta.status === "compacting" || meta.status === "waiting_approval") {
       current.lastTurnMarker = undefined;
@@ -451,19 +532,19 @@ export class HubStore {
     const state = this.states.get(meta.sessionId) ?? { seq: 0, ring: [], ringFloor: 0 };
     this.saveMeta(current, state.seq);
     this.sessions.set(meta.sessionId, current);
-    this.metadataJson.set(meta.sessionId, JSON.stringify(current));
+    this.metadataJson.set(meta.sessionId, encoded);
     this.states.set(meta.sessionId, state);
     if (!previous || JSON.stringify(previous) !== JSON.stringify(current)) this.notifySession(current, previous?.status);
   }
 
   private notifySession(meta: SessionMeta, previousStatus: SessionStatus | undefined): void {
-    const copy = structuredClone(publicSession(meta));
+    const copy = structuredClone(publicSession({ ...meta, favorite: this.isFavorite(meta.sessionId) }));
     for (const listener of this.sessionListeners) listener(copy, previousStatus);
   }
 
   private saveMeta(meta: SessionMeta, seq: number): void {
     if (meta.staleReason === "cached") return;
-    const { mcpUsage: _transientUsage, parentSessionId: _recordedParent, uncollectedCodexResults: _externalResults, ...persistentMeta } = meta;
+    const { mcpUsage: _transientUsage, parentSessionId: _recordedParent, uncollectedCodexResults: _externalResults, favorite: _favorite, sourceMissing: _sourceMissing, ...persistentMeta } = meta;
     if (meta.subagentOf) Object.assign(persistentMeta, { parentSessionId: meta.parentSessionId });
     this.prepare("INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET meta=excluded.meta, seq=excluded.seq")
       .run(meta.sessionId, JSON.stringify(persistentMeta), seq);

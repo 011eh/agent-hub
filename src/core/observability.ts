@@ -94,6 +94,7 @@ export class McpSessionUsage {
   private readonly sessions = new Map<string, McpSessionEntry>();
   private readonly max: number;
   private readonly dispatches: { sessionId: string; text: string; truncated: boolean; at: number }[] = [];
+  private readonly dispatchListeners = new Set<() => void>();
   constructor(max = 20000) { this.max = max; }
 
   /** Sessions whose recent hub `dispatch` tool call carried this prompt; an MCP request does not say who sent it. */
@@ -104,6 +105,30 @@ export class McpSessionUsage {
       if (call.truncated ? prompt.startsWith(call.text) : prompt === call.text) found.add(call.sessionId);
     }
     return [...found];
+  }
+
+  /** Wait for delayed source ingestion of a dispatch event, then allow nearby matches to settle. */
+  waitForDispatchers(prompt: string, timeoutMs = 5_000, settleMs = 150): Promise<string[]> {
+    const existing = this.findDispatchers(prompt);
+    if (existing.length > 1) return Promise.resolve(existing);
+    return new Promise(resolve => {
+      let timeout: ReturnType<typeof setTimeout>;
+      let settle: ReturnType<typeof setTimeout> | undefined;
+      const finish = () => {
+        clearTimeout(timeout);
+        clearTimeout(settle);
+        this.dispatchListeners.delete(onDispatch);
+        resolve(this.findDispatchers(prompt));
+      };
+      const onDispatch = () => {
+        const matches = this.findDispatchers(prompt);
+        if (matches.length > 1) { finish(); return; }
+        if (matches.length === 1 && !settle) settle = setTimeout(finish, settleMs);
+      };
+      timeout = setTimeout(() => { if (!settle) finish(); }, timeoutMs);
+      this.dispatchListeners.add(onDispatch);
+      if (existing.length === 1) settle = setTimeout(finish, settleMs);
+    });
   }
 
   private recordDispatch(event: HubEvent & { type: "tool_call" }): void {
@@ -126,6 +151,7 @@ export class McpSessionUsage {
     if (!text) return;
     this.dispatches.push({ sessionId: event.sessionId, text, truncated, at });
     if (this.dispatches.length > 200) this.dispatches.shift();
+    for (const listener of this.dispatchListeners) listener();
   }
 
   observe(event: HubEvent): string[] {
