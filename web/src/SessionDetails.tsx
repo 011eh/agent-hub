@@ -132,7 +132,7 @@ export function SessionDetailsPanel({ session, focusContext, onClose, panelRef, 
   const provider = details?.provider;
   const providerLabel = provider?.host ? [provider.id, provider.host].filter(Boolean).join(" · ") : provider?.id === "anthropic" ? s.anthropic : provider?.id;
   return <div className="session-details-panel" id="session-details" ref={panelRef} role="dialog" aria-labelledby="session-details-heading">
-    <div className="details-heading"><div><h2 id="session-details-heading" tabIndex={-1} ref={heading}>{s.heading}</h2><span className="detail-kind"><KindIcon kind={session.kind} />{session.kind} · {machineName}</span></div><button className="header-icon-button" onClick={onClose} aria-label={s.close} title={s.close}><Icon name="x" size={15} /></button></div>
+    <div className="details-heading"><div><h2 id="session-details-heading" tabIndex={-1} ref={heading}>{s.heading}</h2><span className="detail-kind"><KindIcon kind={session.kind} />{session.kind} · {machineName}{session.sourceMissing ? ` · ${s.sourceMissing}` : ""}</span></div><button className="header-icon-button" onClick={onClose} aria-label={s.close} title={s.close}><Icon name="x" size={15} /></button></div>
     <div className="details-scroll">
       <dl className="detail-rows">
         <Row label={s.model}>{model}</Row>

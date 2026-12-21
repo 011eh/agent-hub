@@ -29,6 +29,12 @@ const zhText = {
   comma: "，",
   sessions: "会话",
   active: "近期",
+  favorites: "收藏",
+  favorite: "收藏会话",
+  unfavorite: "取消收藏",
+  closeFavorites: "关闭收藏会话",
+  sourceMissing: "源会话文件已丢失",
+  noFavorites: "暂无收藏会话",
   untitled: "无标题会话",
   inProgress: "进行中",
   all: "全部",
@@ -200,6 +206,7 @@ const zhContextText = {
 };
 const zhDetailText = {
   heading: "会话详情", close: "关闭会话详情", model: "模型", provider: "提供方", version: "客户端版本",
+  favorite: "收藏会话", unfavorite: "取消收藏", sourceMissing: "源会话文件已丢失",
   effort: "推理强度", style: "输出风格", approval: "审批策略", sandbox: "沙箱", originator: "发起客户端", source: "来源",
   duration: "会话耗时", turnDuration: "最近回合耗时", apiDuration: "API 耗时", cost: "费用", estimatedCost: "估算费用",
   costHint: "Claude Code 按公开标价估算，可能与此提供方的实际账单不同。", lines: "代码行变更",
@@ -285,7 +292,7 @@ const zhStatusText = {
 const enText: typeof zhText = {
   app: "AgentHub", language: "Language", languageZh: "中文", languageEn: "English", clearError: "Mark handled", clearAllErrors: "Mark all errors handled", cleared: "Handled",
   justNow: "Just now", sessionMinutesAgo: "{n}m ago", sessionHoursAgo: "{n}h ago", sessionDaysAgo: "{n}d ago", tokenTenThousand: "k", listJoiner: ", ", separator: ": ", comma: ", ",
-  sessions: "Sessions", active: "Recent", untitled: "Untitled session", inProgress: "In progress", all: "All",
+  sessions: "Sessions", active: "Recent", favorites: "Favorites", favorite: "Favorite session", unfavorite: "Remove from favorites", closeFavorites: "Close favorites", sourceMissing: "Source session file is missing", noFavorites: "No favorite sessions", untitled: "Untitled session", inProgress: "In progress", all: "All",
   search: "Search sessions", searchHint: "Title, path, source or ID", clearSearch: "Clear search", local: "Local", offline: "Offline", stale: "Cached",
   connected: "Connected", reconnecting: "Reconnecting…", retry: "Retry", loading: "Loading…", older: "Load earlier", machineLocal: "Local", machineRemote: "Remote", compactFailedPrefix: "Context compaction failed", compactManual: "Manual", compactAuto: "Automatic", compactBefore: "{n} tokens before", compactAfter: "{n} tokens after", subagentMessage: "Sub-agent message", machines: "Machines", allMachines: "All machines", machineActive: "{n} in progress",
   allKinds: "All agents", filterKind: "Filter by agent type", kindCodex: "Codex", kindClaude: "Claude", kindAgy: "agy",
@@ -343,6 +350,7 @@ const enContextText: typeof zhContextText = {
 };
 const enDetailText: typeof zhDetailText = {
   heading: "Session details", close: "Close session details", model: "Model", provider: "Provider", version: "Client version",
+  favorite: "Favorite session", unfavorite: "Remove from favorites", sourceMissing: "Source session file is missing",
   effort: "Reasoning effort", style: "Output style", approval: "Approval policy", sandbox: "Sandbox", originator: "Originating client", source: "Source",
   duration: "Session duration", turnDuration: "Latest turn duration", apiDuration: "API duration", cost: "Cost", estimatedCost: "Estimated cost",
   costHint: "Claude Code estimates costs using public prices. Your provider's bill may differ.", lines: "Line changes",

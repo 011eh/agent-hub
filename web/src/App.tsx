@@ -1251,6 +1251,7 @@ function SessionHeader({
   onSelectParent,
   parent,
   machine,
+  onToggleFavorite,
 }: {
   session: SessionMeta;
   actionsSlot: HTMLDivElement | null;
@@ -1261,6 +1262,7 @@ function SessionHeader({
   onSelectParent: (id: string) => void;
   parent?: SessionMeta;
   machine?: MachineMeta;
+  onToggleFavorite: (id: string) => void;
 }) {
   const command = resumeCommand(session);
   const activityDetail = useActivityDetail();
@@ -1352,6 +1354,9 @@ function SessionHeader({
     {session.status === "error" ? <button type="button" className="text-button clear-error" aria-label={text.clearError} title={text.clearError} onClick={() => dismissErrors([{ sessionId: session.sessionId, ts: session.lastError?.at ?? errorTimestamp(session) }])}><Icon name="check" size={15} /><span>{text.clearError}</span></button> : null}
     {parent ? <button type="button" className="parent-link" aria-label={parentLabel} title={parentLabel} onClick={() => onSelectParent(parent.sessionId)}><Icon name="arrowUp" size={15} /><span>{parentLabel}</span></button> : null}
     {canClose ? <button type="button" className="header-icon-button header-close-button" aria-label={controlText.closeSession} title={controlText.closeSessionTitle} disabled={closing} onClick={requestClose}><Icon name="power" size={15} /></button> : null}
+    <button type="button" className="header-icon-button session-favorite-toggle" aria-pressed={Boolean(session.favorite)}
+      aria-label={session.favorite ? text.unfavorite : text.favorite} title={session.favorite ? text.unfavorite : text.favorite}
+      onClick={() => onToggleFavorite(session.sessionId)}><Icon name="star" size={15} fill={session.favorite ? "currentColor" : "none"} /></button>
     <button type="button" className="header-icon-button" aria-expanded={details === "details"} aria-controls="session-details" aria-haspopup="dialog" aria-label={text.details} title={text.details} onClick={() => toggleDetails("details")}><Icon name="more" size={15} /></button>
     {canExport ? <SessionHeaderExport sessionExport={sessionExport} /> : null}
     <span className="header-copy-action"><CopyButton {...idCopy} label={undefined} accessibleLabel={idCopy.label} /></span>
@@ -1379,6 +1384,106 @@ function SessionHeader({
     </div> : null}
     {closeError ? <p className="inline-error session-close-status" role="status">{closeError}</p> : closeMessage ? <p className="muted session-close-status" role="status">{closeMessage}</p> : null}
   </>;
+}
+
+function FavoritesDialog({ sessions, machines, favoriteTimes, now, onSelect, onUnfavorite }: {
+  sessions: SessionMeta[];
+  machines: MachineMeta[];
+  favoriteTimes: Record<string, number>;
+  now: number;
+  onSelect: (id: string) => void;
+  onUnfavorite: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const dialog = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const favorites = useMemo(() => sessions.filter(session => session.favorite).slice().sort((a, b) => {
+    const aTime = favoriteTimes[a.sessionId] ?? (Date.parse(a.updatedAt || a.startedAt || "") || 0);
+    const bTime = favoriteTimes[b.sessionId] ?? (Date.parse(b.updatedAt || b.startedAt || "") || 0);
+    return bTime - aTime || a.sessionId.localeCompare(b.sessionId);
+  }), [favoriteTimes, sessions]);
+  const close = useCallback((restoreFocus = true) => {
+    setOpen(false);
+    if (restoreFocus) requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
+  }, []);
+  useLayoutEffect(() => {
+    if (!open) return;
+    heading.current?.focus({ preventScroll: true });
+    const place = () => {
+      const anchor = trigger.current?.getBoundingClientRect();
+      const popover = dialog.current;
+      if (!anchor || !popover) return;
+      const width = Math.min(390, window.innerWidth - 16);
+      const left = Math.max(8, Math.min(anchor.right - width, window.innerWidth - width - 8));
+      const top = Math.max(8, Math.min(anchor.bottom + 6, window.innerHeight - popover.offsetHeight - 8));
+      popover.style.left = `${left}px`;
+      popover.style.top = `${top}px`;
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      close();
+    };
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !root.current?.contains(event.target)) close();
+    };
+    document.addEventListener("keydown", escape);
+    document.addEventListener("pointerdown", outside);
+    return () => {
+      document.removeEventListener("keydown", escape);
+      document.removeEventListener("pointerdown", outside);
+    };
+  }, [close, open]);
+  return <div className="favorites-anchor" ref={root}>
+    <button ref={trigger} type="button" className="header-icon-button favorites-trigger" aria-label={text.favorites} title={text.favorites}
+      aria-expanded={open} aria-haspopup="dialog" aria-controls="favorites-dialog" onClick={() => open ? close() : setOpen(true)}>
+      <Icon name="star" size={15} fill="none" />
+    </button>
+    {open ? <section ref={dialog} className="favorites-dialog" id="favorites-dialog" role="dialog" aria-labelledby="favorites-heading">
+      <header className="favorites-dialog-heading">
+        <h2 id="favorites-heading" ref={heading} tabIndex={-1}>{text.favorites}</h2>
+        <button type="button" className="header-icon-button" aria-label={text.closeFavorites} title={text.closeFavorites} onClick={() => close()}><Icon name="x" size={15} /></button>
+      </header>
+      {favorites.length ? <div className="favorites-dialog-list">
+        {favorites.map(session => {
+          const machine = machines.find(item => item.name === session.machine);
+          const favoriteAt = favoriteTimes[session.sessionId] ?? (Date.parse(session.updatedAt || session.startedAt || "") || 0);
+          const relative = favoriteAt ? sessionRelativeTime(new Date(favoriteAt).toISOString(), now) : "—";
+          const missing = Boolean(session.sourceMissing);
+          const content = <><KindIcon kind={session.kind} /><span className="favorites-dialog-copy">
+            <strong title={session.title || text.untitled}>{session.title || text.untitled}</strong>
+            <span className="favorites-dialog-meta">
+              <span className="favorites-dialog-machine" title={machineDisplayName(machine, session.machine)}>
+                {machine ? <MachineIcon machine={machine} size={12} /> : null}{machineDisplayName(machine, session.machine)}
+              </span>
+              <span className="favorites-dialog-directory" title={session.cwd || text.noDirectory}>{session.cwd || text.noDirectory}</span>
+              <time>{relative}</time>
+            </span>
+            {missing ? <span className="favorites-dialog-missing">{text.sourceMissing}</span> : null}
+          </span></>;
+          return <div className={`favorites-dialog-row${missing ? " is-missing" : ""}`} key={session.sessionId}>
+            {missing ? <div className="favorites-dialog-open" aria-disabled="true">{content}</div> : <button type="button" className="favorites-dialog-open"
+              aria-label={[session.title || text.untitled, machineDisplayName(machine, session.machine), session.cwd].filter(Boolean).join(" · ")}
+              onClick={() => { close(false); onSelect(session.sessionId); }}>{content}</button>}
+            <button type="button" className="header-icon-button favorites-remove" aria-label={text.unfavorite} title={text.unfavorite}
+              onClick={() => onUnfavorite(session.sessionId)}><Icon name="star" size={14} fill="currentColor" /></button>
+          </div>;
+        })}
+      </div> : <p className="favorites-dialog-empty">{text.noFavorites}</p>}
+    </section> : null}
+  </div>;
 }
 
 export default function App() {
@@ -1425,6 +1530,33 @@ export default function App() {
   }, [systemTab, selected, newConversation, board]);
   useEffect(() => savePreference("settingsTab", systemTabOpen), [systemTabOpen]);
   const [filter, setFilter] = useState<"active" | "all">(() => readPreference<string>("sessionFilter", "active") === "all" ? "all" : "active");
+  const [favoriteError, setFavoriteError] = useState("");
+  const favoriteRequests = useRef(new Set<string>());
+  const [favoriteTimes, setFavoriteTimes] = useState<Record<string, number>>(() => readPreference("favoriteTimes", {}));
+  const favoriteTimesRef = useRef(favoriteTimes);
+  const knownFavoriteIds = useRef(false);
+  useEffect(() => { favoriteTimesRef.current = favoriteTimes; savePreference("favoriteTimes", favoriteTimes); }, [favoriteTimes]);
+  useEffect(() => {
+    if (state.loading) return;
+    const currentIds = new Set(state.sessions.filter(session => session.favorite).map(session => session.sessionId));
+    const initialized = knownFavoriteIds.current;
+    setFavoriteTimes(current => {
+      const next = { ...current };
+      let changed = false;
+      for (const id of Object.keys(next)) {
+        if (currentIds.has(id)) continue;
+        delete next[id];
+        changed = true;
+      }
+      for (const session of state.sessions) {
+        if (!session.favorite || Number.isFinite(current[session.sessionId])) continue;
+        next[session.sessionId] = initialized ? Date.now() : Date.parse(session.updatedAt || session.startedAt || "") || Date.now();
+        changed = true;
+      }
+      return changed ? next : current;
+    });
+    knownFavoriteIds.current = true;
+  }, [state.loading, state.sessions]);
   const [kindFilter, setKindFilter] = useState<SessionKindFilter>(() => {
     const saved = readPreference<string>("sessionKindFilter", "all");
     return SESSION_KINDS.includes(saved as JobKind) ? saved as JobKind : "all";
@@ -1438,7 +1570,30 @@ export default function App() {
   const statuses = useMemo(() => statusFilters.length ? statusFilters : undefined, [statusFilters]);
   const toggleStatus = (status: CounterStatus) => setStatusFilters(value =>
     COUNTER_STATUSES.filter(item => item === status ? !value.includes(item) : value.includes(item)));
-  const chooseFilter = (value: "active" | "all") => { setStatusFilters([]); setFilter(value); };
+  const chooseFilter = (value: "active" | "all") => { setStatusFilters([]); setFilter(value); savePreference("sessionFilter", value); };
+  const recordFavoriteTime = (id: string, favorite: boolean) => {
+    const next = { ...favoriteTimesRef.current };
+    if (favorite) next[id] = Date.now();
+    else delete next[id];
+    favoriteTimesRef.current = next;
+    setFavoriteTimes(next);
+  };
+  const toggleFavorite = async (id: string) => {
+    const session = catalog.value.sessions.find(item => item.sessionId === id);
+    if (!session || favoriteRequests.current.has(id)) return;
+    favoriteRequests.current.add(id);
+    setFavoriteError("");
+    const favorite = !session.favorite;
+    try {
+      await controlApi<void>(`/api/sessions/${encodeURIComponent(id)}/favorite`, { method: favorite ? "PUT" : "DELETE" });
+      recordFavoriteTime(id, favorite);
+      catalog.update({ ...catalog.value, sessions: catalog.value.sessions.map(item => item.sessionId === id ? { ...item, favorite } : item) });
+    } catch (failure) {
+      setFavoriteError(failure instanceof Error ? failure.message : labels.requestFailed);
+    } finally {
+      favoriteRequests.current.delete(id);
+    }
+  };
   const [query, setQuery] = useState("");
   // "" stores the "All" tab.
   const [machineFilter, setMachineFilter] = useState(() => readPreference<string>("machineFilter", ""));
@@ -1777,7 +1932,7 @@ export default function App() {
   const tabBar = tabs.length ? <SessionTabs tabs={tabs} selected={activeTab} sessionChildren={sessionChildren} machines={state.machines}
     loading={state.loading} onSelect={selectTab} onClose={closeTab} onReveal={revealSession} onReorder={reorderTabs} /> : null;
   const filteredSessions = useMemo(() => {
-    const sessions = kindFilter === "all" ? state.sessions : state.sessions.filter(item => item.kind === kindFilter);
+    const sessions = state.sessions.filter(item => !item.sourceMissing && (kindFilter === "all" || item.kind === kindFilter));
     return runningOnly ? runningSessions(sessions, stats.runningIds) : sessions;
   }, [kindFilter, state.sessions, runningOnly, stats.runningIds]);
   const machine =
@@ -1822,6 +1977,8 @@ export default function App() {
           })}
         </div>
         <ViewSwitch board={board} onChange={changeView} />
+        <FavoritesDialog sessions={state.sessions} machines={state.machines} favoriteTimes={favoriteTimes} now={now}
+          onSelect={open} onUnfavorite={id => void toggleFavorite(id)} />
         <div className="top-spacer" ref={setActionsSlot} />
         <button className="system-button" aria-pressed={systemOpen} onClick={() => openSystem("status")} aria-label={text.systemPage} title={text.systemPage}><Icon name="wrench" size={14} /> <span>{text.systemPage}</span></button>
         <div className="theme-switch" role="radiogroup" aria-label={text.theme}>
@@ -1863,6 +2020,7 @@ export default function App() {
         />
       </header>
       {state.controlError ? <div className="inline-error control-access-error" role="status">{state.controlError}</div> : null}
+      {favoriteError ? <div className="inline-error control-access-error" role="status">{favoriteError}</div> : null}
       <div className={`workspace${board ? " board-view" : ""}${board && boardSidebar ? " with-sidebar" : ""}`}>
         <aside
           className={`session-sidebar ${selected || systemOpen || newConversation ? "has-selection" : ""}`}
@@ -2010,8 +2168,8 @@ export default function App() {
         <main className={`main-pane ${systemOpen ? "show-system" : ""}`}>
           {board ? <SessionBoard status={boardStatus} onStatus={setBoardStatus} onOpen={open} now={now}
             sidebar={boardSidebar} toggleSidebar={() => setBoardSidebar(value => !value)} onNew={() => openNew(undefined, undefined, sidebarMachine?.name)}
-            scope={statuses?.length === 2 && !statuses.includes("error") ? "in_progress" : filter === "active" ? "recent" : "all"}
-            onScope={scope => scope === "in_progress" ? setStatusFilters(["running", "waiting_approval"]) : chooseFilter(scope === "recent" ? "active" : "all")} /> : <>
+            scope={statuses?.length === 2 && !statuses.includes("error") ? "in_progress" : filter === "active" ? "recent" : filter}
+            onScope={scope => scope === "in_progress" ? setStatusFilters(["running", "waiting_approval"]) : chooseFilter(scope === "recent" ? "active" : scope)} /> : <>
           {tabBar || visibleSession ? <header className="session-header">
             <div className="title-row">
               {visibleSession ? <button className="mobile-back" onClick={back} aria-label={text.back} title={text.back}>
@@ -2022,6 +2180,7 @@ export default function App() {
             {visibleSession ? <SessionHeader
               key={visibleSession.sessionId}
               session={visibleSession}
+              onToggleFavorite={id => void toggleFavorite(id)}
               actionsSlot={actionsSlot}
               showReasoning={showReasoning}
               showInjected={showInjected}
@@ -2045,7 +2204,7 @@ export default function App() {
             target={newConversation.machine} machine={targetMachine} sessionChildren={sessionChildren} sessions={state.sessions.filter(session => conversationMachines.includes(session.machine))}
             onLocation={(cwd, kind, profile) => openNew(cwd, kind, newConversation.machine, profile)} onSelect={open} onBack={back}
             onCreated={(job: Job, prompt, tokens) => setOpeningJob({ id: job.id, prompt, tokens })} /> : session ? (
-            <>
+            session.sourceMissing ? <div className="empty-state session-pending" role="status">{text.sourceMissing}</div> : <>
               {machine?.online === false ? (
                 <div
                   className="offline-banner"
