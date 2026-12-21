@@ -9,20 +9,20 @@ export const mcpToolDescriptions = {
   get_session: "Page through a 15-record digest. IDs and timestamps are opt-in. Use before=olderBefore or since=nextCursor. Raw view is unchanged.",
   get_resume_context: "Read status, latest messages, children and recent events. Use limit=0 for a brief summary or sinceSeq=nextCursor for updates. Optional includeTimestamps, includeToolDetails, includeReasoning, includeStatusEvents and includeNote.",
   tail_output: "Read the last lines of output from up to 500 recent events.",
-  wait_for: "Wait up to 50 seconds for a session status. Timeout returns matched:false and current status.",
-  dispatch: "Queue local work and return a job immediately. New jobs get a sessionId when started.",
-  get_job: "Read job state, finalText, error, exitCode and forwardedInput.consumed.",
-  cancel_job: "Cancel a queued or running job.",
+  wait_for: "Wait up to 50 seconds for a status. Returns id, status, lastError and pending flags when present.",
+  dispatch: "Start local work or queue a follow-up. Returns a compact job summary.",
+  get_job: "Read a compact job summary and finalText, capped at 4,000 characters by default.",
+  cancel_job: "Cancel a queued or running job and return its compact state.",
   close_session: "Stop work, cancel queued messages and release local resources. History remains available for resume.",
 };
 
 /** Sent at initialize so clients know how dispatch and waiting fit together. */
 export const mcpInstructions = [
   "AgentHub observes Codex, Claude and agy sessions here and on peers. Given a session id, call get_resume_context first. If work was delegated, check child replies with get_session_tree before judging completion. For missing details, use get_session. To expand a truncated event, pass since=seq-1, limit=1 and maxFieldChars.",
-  "Use dispatch to delegate locally. Start with {kind, cwd, prompt, tag} or follow up with {sessionId, prompt}. Give each new session a short task name as its tag. Busy sessions take follow-ups at the next opportunity. Use interrupt:true only if the user requests immediate delivery or work must change mid-turn. Terminal-held sessions require confirmTerminal:true. A person handles waiting_approval in the web UI.",
+  "Use dispatch to delegate locally. Start with {kind, cwd, prompt, tag} or follow up with {sessionId, prompt}. Give each new session a short task name as its tag. Follow-ups to busy sessions are queued for the next delivery opportunity by default. Use your judgment whether to set interrupt:true for immediate delivery, considering urgency and whether the current work should be interrupted or redirected. This may stop the current turn. Terminal-held sessions require confirmTerminal:true. A person handles waiting_approval in the web UI.",
   "Omit Codex approvalPolicy and sandbox unless the user requests an override. Follow-ups retain prior settings. Pass null to clear an override.",
   "After dispatch, continue other work without polling. Jobs finishing within dispatch.directReportMinutes (default 30) automatically report to a local parent unless its terminal is open. Reading a finished job with get_job suppresses that report. Late results appear as web reminders.",
-  "For a blocking wait, run node ~/.agenthub/bin/hub-dispatch.mjs run --kind <codex|claude> --cwd <dir> --tag <name> --prompt-file <file> (Codex parents add --parent <sessionId>). It prints finalText and exits with exitCode. Use send --session <id> --prompt <text> for follow-ups, wait <jobId> for existing jobs or wait-session <sessionId> for session status. Without a shell, use get_job or wait_for after the report window.",
+  "To block in a shell, run node ~/.agenthub/bin/hub-dispatch.mjs run --kind <codex|claude> --cwd <dir> --tag <name> --prompt-file <file> (Codex parents add --parent <sessionId>); its send, wait and wait-session commands handle follow-ups and status. Without a shell, use get_job or wait_for after the report window.",
 ].join("\n\n");
 
 export function createMcpServer(hub: HubAggregator, requestSignal: AbortSignal): McpServer {
@@ -43,7 +43,7 @@ export function createMcpServer(hub: HubAggregator, requestSignal: AbortSignal):
       permissionMode: z.enum(["default", "acceptEdits", "plan", "bypassPermissions"]).optional(),
       profile: z.enum(["deepseek"]).nullable().optional().describe("Claude connection profile. Null clears it."),
       confirmTerminal: z.boolean().optional(),
-      interrupt: z.boolean().optional().describe("Interrupt the current turn for a follow-up. Default false."),
+      interrupt: z.boolean().optional().describe("Default false. See dispatch guidance before enabling."),
       items: z.array(z.discriminatedUnion("type", [
         z.object({ type: z.literal("image"), path: z.string() }),
         z.object({ type: z.literal("file"), path: z.string(), name: z.string() }),
@@ -52,7 +52,10 @@ export function createMcpServer(hub: HubAggregator, requestSignal: AbortSignal):
       ])).optional(),
     },
   }, args => respond(() => tools.dispatch(args)));
-  server.registerTool("get_job", { description: mcpToolDescriptions.get_job, inputSchema: { id: z.string() } }, args => respond(() => tools.getJob(args.id)));
+  server.registerTool("get_job", {
+    description: mcpToolDescriptions.get_job,
+    inputSchema: { id: z.string(), maxChars: z.number().int().min(100).max(MAX_TEXT - 1000).optional().describe("Maximum returned finalText length, up to 23,000.") },
+  }, args => respond(() => tools.getJob(args.id, args.maxChars)));
   server.registerTool("cancel_job", { description: mcpToolDescriptions.cancel_job, inputSchema: { id: z.string() } }, args => respond(() => tools.cancelJob(args.id)));
   server.registerTool("close_session", { description: mcpToolDescriptions.close_session, inputSchema: { sessionId: z.string() } }, args => respond(() => tools.closeSession(args.sessionId)));
   server.registerTool("list_sessions", {

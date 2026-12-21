@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { HubEvent, SessionMeta, SessionStatus, TaskStatus } from "../model/index.ts";
+import type { HubEvent, Job, SessionMeta, SessionStatus, TaskStatus } from "../model/index.ts";
 import type { HubAggregator } from "../core/aggregator.ts";
 
 export const MAX_TEXT = 24000;
@@ -15,6 +15,9 @@ const RESUME_TOOL_FIELD = 200;
 const RESUME_DETAIL_FIELD = 500;
 const DIGEST_RAW_CAP = 1000;
 const DIGEST_LOOKAHEAD = 200;
+const DEFAULT_JOB_FINAL_TEXT = 4000;
+const MAX_JOB_FINAL_TEXT = MAX_TEXT - 1000;
+const JOB_ERROR_FIELD = 1000;
 
 export function truncate(text: string, limit = MAX_FIELD): string {
   if (text.length <= limit) return text;
@@ -205,10 +208,10 @@ function resumeEventSummary(event: HubEvent, options: ResumeOptions, tools: Map<
 }
 
 /** `running` keeps unfinished tasks only; finished shell commands otherwise dominate every response. */
-function sessionSummary(meta: SessionMeta, tasks: "count" | "running" | "all" = "running"): Record<string, unknown> {
+function sessionSummary(meta: SessionMeta, tasks: "count" | "running" | "all" = "running", compactDefaults = false, omitMachine = false): Record<string, unknown> {
   const running = meta.tasks?.filter(task => task.status === "running") ?? [];
   const shown = tasks === "all" ? meta.tasks : tasks === "running" && running.length ? running : undefined;
-  return {
+  const summary: Record<string, unknown> = {
     id: truncate(meta.sessionId, 1024), machine: truncate(meta.machine, 100), kind: truncate(meta.kind, 100), status: meta.status,
     parentSessionId: meta.parentSessionId && truncate(meta.parentSessionId, 1024),
     subagentOf: meta.subagentOf,
@@ -228,6 +231,48 @@ function sessionSummary(meta: SessionMeta, tasks: "count" | "running" | "all" = 
       ...(meta.lastError.kind === "context_overflow" ? { hint: "This session cannot be resumed. Start a new session with a summary of the progress." } : {}),
     },
     title: truncate(meta.title ?? "", 200), cwd: truncate(meta.cwd ?? "", 300), updatedAt: meta.updatedAt && truncate(meta.updatedAt, 100), lastPromptAt: meta.lastPromptAt && truncate(meta.lastPromptAt, 100),
+  };
+  if (compactDefaults) {
+    if (!meta.stale) delete summary.stale;
+    if (!meta.title?.trim()) delete summary.title;
+    if (!meta.cwd?.trim()) delete summary.cwd;
+    if (omitMachine) delete summary.machine;
+    for (const field of ["parentSessionId", "subagentOf", "updatedAt", "lastPromptAt"] as const) {
+      if (summary[field] === "") delete summary[field];
+    }
+    if (Array.isArray(summary.tasks) && summary.tasks.length === 0) delete summary.tasks;
+    if (meta.pendingAsyncQuestion && meta.pendingAsyncQuestion.questions.length === 0) delete summary.pendingAsyncQuestion;
+  }
+  return summary;
+}
+
+function jobSummary(job: Job, options: { includeFinalText?: boolean; maxChars?: number } = {}): Record<string, unknown> {
+  const result: Record<string, unknown> = {
+    id: job.id,
+    state: job.state,
+    ...(job.sessionId ? { sessionId: job.sessionId } : {}),
+    ...(job.exitCode !== undefined && job.exitCode !== null ? { exitCode: job.exitCode } : {}),
+    ...(job.error ? { error: truncate(job.error, JOB_ERROR_FIELD) } : {}),
+    ...(job.forwardedInput?.consumed === undefined ? {} : { forwardedInput: { consumed: job.forwardedInput.consumed } }),
+    ...(job.retry ? { retry: { ...job.retry, lastError: truncate(job.retry.lastError, JOB_ERROR_FIELD) } } : {}),
+  };
+  if (options.includeFinalText && job.finalText !== undefined && job.finalText !== null) {
+    const maxChars = Math.max(100, Math.min(MAX_JOB_FINAL_TEXT, Math.floor(options.maxChars ?? DEFAULT_JOB_FINAL_TEXT)));
+    result.finalText = truncate(job.finalText, maxChars);
+  }
+  return result;
+}
+
+function waitSessionSummary(meta: SessionMeta): Record<string, unknown> {
+  return {
+    id: truncate(meta.sessionId, 1024),
+    status: meta.status,
+    ...(meta.lastError ? { lastError: {
+      message: truncate(meta.lastError.message, JOB_ERROR_FIELD),
+      ...(meta.lastError.kind ? { kind: meta.lastError.kind } : {}),
+    } } : {}),
+    ...(meta.pendingApprovals?.length ? { pendingApproval: true } : {}),
+    ...(meta.pendingAsyncQuestion ? { pendingQuestion: true } : {}),
   };
 }
 
@@ -376,17 +421,17 @@ export class HubTools {
       const parentSessionId = await this.hub.dispatchParent(input.prompt, target);
       if (parentSessionId) input = { ...input, parentSessionId };
     }
-    return boundedText(await this.hub.jobs.dispatchChecked(input));
+    return boundedText(jobSummary(await this.hub.jobs.dispatchChecked(input)));
   }
 
-  async getJob(id: string): Promise<string> {
+  async getJob(id: string, maxChars?: number): Promise<string> {
     if (!this.hub.jobs) throw new Error("Dispatch is unavailable");
-    return boundedText(this.hub.jobs.get(id));
+    return boundedText(jobSummary(this.hub.jobs.get(id), { includeFinalText: true, maxChars }));
   }
 
   async cancelJob(id: string): Promise<string> {
     if (!this.hub.jobs) throw new Error("Dispatch is unavailable");
-    return boundedText(await this.hub.jobs.cancel(id));
+    return boundedText(jobSummary(await this.hub.jobs.cancel(id)));
   }
 
   async listSessions(filters: { kind?: string; status?: string; machine?: string; query?: string; offset?: number; limit?: number;
@@ -424,9 +469,9 @@ export class HubTools {
     const result = { sessions: shown, ...(showMachines ? { machines, machinesTruncated } : {}),
       total: sessions.length, nextOffset: offset, hasMore: offset < sessions.length };
     for (const meta of sessions.slice(offset, offset + limit)) {
-      const summary = sessionSummary(meta, "count");
+      const summary = sessionSummary(meta, "count", true, compact && available.length === 1 && available[0]?.name === meta.machine);
       if (!(filters.includeCwd ?? !compact)) delete summary.cwd;
-      if (compact) summary.title = meta.title ? truncate(meta.title, 120) : undefined;
+      if (compact) summary.title = meta.title?.trim() ? truncate(meta.title, 120) : undefined;
       shown.push(summary);
       if (JSON.stringify(result).length > MAX_TEXT - 100) { shown.pop(); break; }
     }
@@ -447,6 +492,7 @@ export class HubTools {
     const maxDepth = options.maxDepth ?? 1;
     const statuses = options.status === undefined || options.status === "all" ? undefined : new Set<string>(options.status);
     const all = await this.hub.sessions(new URLSearchParams());
+    const singleMachine = new Set(all.map(meta => meta.machine)).size === 1;
     const children = new Map<string, string[]>();
     const link = (parent: string | undefined, child: string | undefined) => {
       if (!parent || !child || parent === child) return;
@@ -551,7 +597,7 @@ export class HubTools {
     }
     const sessions = shown.map(meta => {
       const preview = previews.get(meta.sessionId);
-      if (tasks !== "none") return { ...sessionSummary(meta, tasks), depth: depth.get(meta.sessionId), ...preview };
+      if (tasks !== "none") return { ...sessionSummary(meta, tasks, true, singleMachine), depth: depth.get(meta.sessionId), ...preview };
       const running = meta.tasks?.filter(task => task.status === "running");
       return { id: truncate(meta.sessionId, 1024), parentSessionId: meta.parentSessionId && truncate(meta.parentSessionId, 1024), kind: meta.kind, status: meta.status,
         depth: depth.get(meta.sessionId), subagentOf: meta.subagentOf,
@@ -746,7 +792,9 @@ export class HubTools {
       if (!lastAssistant && event.role === "assistant") lastAssistant = event;
       if (!lastUser && event.role === "user" && !event.injected) lastUser = event;
     }
-    const session = sessionSummary(meta, "count");
+    const allSessions = await this.hub.sessions(new URLSearchParams());
+    const singleMachine = new Set(allSessions.map(session => session.machine)).size === 1;
+    const session = sessionSummary(meta, "count", true, singleMachine);
     if (!meta.title?.trim() || lastUser?.text.trimStart().startsWith(meta.title.trim())) delete session.title;
     if (!meta.cwd) delete session.cwd;
     if (meta.pendingAsyncQuestion) session.pendingAsyncQuestion = {
@@ -757,7 +805,7 @@ export class HubTools {
     // The aggregator has no parent filter. Keep only direct children and explicit task links.
     const children = new Map<string, SessionMeta | undefined>();
     for (const task of meta.tasks ?? []) if (task.childSessionId) children.set(task.childSessionId, undefined);
-    for (const other of await this.hub.sessions(new URLSearchParams())) {
+    for (const other of allSessions) {
       if (other.parentSessionId === id || children.has(other.sessionId)) children.set(other.sessionId, other);
     }
     children.delete(id);
@@ -840,8 +888,8 @@ export class HubTools {
     const deadline = Date.now() + Math.min(50, Math.max(0, timeoutSec)) * 1000;
     while (true) {
       const meta = await this.hub.session(id, false, signal);
-      if (meta.status === status) return JSON.stringify({ matched: true, session: sessionSummary(meta) });
-      if (Date.now() >= deadline) return JSON.stringify({ matched: false, timedOut: true, session: sessionSummary(meta) });
+      if (meta.status === status) return JSON.stringify({ matched: true, session: waitSessionSummary(meta) });
+      if (Date.now() >= deadline) return JSON.stringify({ matched: false, timedOut: true, session: waitSessionSummary(meta) });
       await delay(Math.min(500, deadline - Date.now()), undefined, { signal });
     }
   }

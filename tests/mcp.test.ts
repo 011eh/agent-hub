@@ -6,13 +6,13 @@ import { hostname } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { fixture, meta, message } from "./helpers.ts";
-import { HubTools, truncate, localizeTimestamps, MAX_TEXT } from "../src/mcp/tools.ts";
+import { HubTools, truncate, MAX_TEXT } from "../src/mcp/tools.ts";
 import { HubAggregator } from "../src/core/aggregator.ts";
 import { HubStore } from "../src/core/store.ts";
 import { HubHttpServer } from "../src/http/server.ts";
 import { FakeSource } from "../src/sources/fake/index.ts";
 import { config } from "./helpers.ts";
-import { McpCallLog, RingLogger } from "../src/core/observability.ts";
+import { McpCallLog, McpSessionUsage, RingLogger } from "../src/core/observability.ts";
 
 async function connect(t: TestContext, url: string, headers?: Record<string, string>) {
   const client = new Client({ name: "hub-http-test", version: "1.0.0" });
@@ -23,12 +23,16 @@ async function connect(t: TestContext, url: string, headers?: Record<string, str
   return client;
 }
 
-async function call(client: Client, name: string, args: Record<string, unknown>) {
+async function callText(client: Client, name: string, args: Record<string, unknown>) {
   const result = await client.callTool({ name, arguments: args });
   assert.ok(!result.isError, JSON.stringify(result));
   const text = (result.content as { type: string; text: string }[]).filter(item => item.type === "text").map(item => item.text).join("");
   assert.ok(text.length <= MAX_TEXT, `${name} exceeded the serialized text budget`);
-  return JSON.parse(text);
+  return text;
+}
+
+async function call(client: Client, name: string, args: Record<string, unknown>) {
+  return JSON.parse(await callText(client, name, args));
 }
 
 async function until(condition: () => boolean) {
@@ -58,10 +62,11 @@ test("MCP HTTP initializes, lists and executes all tools with paging and bounded
   assert.deepEqual(tools.map(tool => tool.name).sort(), ["cancel_job", "close_session", "dispatch", "get_job", "get_resume_context", "get_session", "get_session_tree", "list_sessions", "tail_output", "wait_for"]);
   const instructions = client.getInstructions() ?? "";
   assert.ok(Buffer.byteLength(instructions) <= 2560);
-  for (const usage of ["get_resume_context", "get_session_tree", "dispatch", "get_job", "wait_for", "hub-dispatch.mjs"]) assert.ok(instructions.includes(usage), `instructions mention ${usage}`);
+  for (const usage of ["get_resume_context", "get_session_tree", "dispatch", "get_job", "wait_for", "hub-dispatch.mjs", "Use your judgment whether to set interrupt:true"]) assert.ok(instructions.includes(usage), `instructions mention ${usage}`);
   for (const [name, options] of Object.entries({
     list_sessions: ["includeEmpty", "compact", "includeCwd", "includeMachines"],
     get_session: ["includeDetails", "includeIds", "includeTimestamps"],
+    get_job: ["maxChars"],
     get_resume_context: ["sinceSeq", "includeTimestamps", "includeToolDetails", "includeReasoning", "includeStatusEvents", "includeNote"],
   })) {
     const properties = tools.find(tool => tool.name === name)!.inputSchema.properties;
@@ -73,9 +78,12 @@ test("MCP HTTP initializes, lists and executes all tools with paging and bounded
   assert.equal(listed.hasMore, false);
   assert.equal(listed.total, 1);
   assert.equal(listed.sessions[0].cwd, undefined);
+  assert.equal(listed.sessions[0].machine, undefined);
+  assert.equal(listed.sessions[0].stale, undefined);
   assert.equal(listed.machines, undefined);
-  const expanded = await call(client, "list_sessions", { includeMachines: true, includeCwd: true });
+  const expanded = await call(client, "list_sessions", { compact: false, includeMachines: true, includeCwd: true });
   assert.equal(expanded.sessions[0].cwd, hub.source.meta.cwd);
+  assert.equal(expanded.sessions[0].machine, "local");
   assert.equal(expanded.machines.length, 1);
   const [machine] = expanded.machines;
   assert.deepEqual({ name: machine.name, label: machine.label, hostname: machine.hostname, online: machine.online }, {
@@ -90,6 +98,13 @@ test("MCP HTTP initializes, lists and executes all tools with paging and bounded
   const second = await call(client, "get_session", { id: hub.id, since: first.nextCursor, limit: 1 });
   assert.equal(second.events[0].seq, 600);
   assert.equal(second.hasMore, false);
+  const tree = await call(client, "get_session_tree", { rootId: hub.id, tasks: "all", format: "json", preview: 0 });
+  assert.equal(tree.sessions[0].machine, undefined);
+  assert.equal(tree.sessions[0].stale, undefined);
+  assert.equal(tree.sessions[0].tasks, undefined);
+  const resume = await call(client, "get_resume_context", { id: hub.id, limit: 0 });
+  assert.equal(resume.session.machine, undefined);
+  assert.equal(resume.session.stale, undefined);
   const tail = await call(client, "tail_output", { id: hub.id, lines: 3 });
   assert.equal(tail.output, "line 598\nline 599\nline 600");
   assert.equal(tail.nextCursor, 600);
@@ -100,6 +115,7 @@ test("MCP HTTP initializes, lists and executes all tools with paging and bounded
   assert.equal(timeout.matched, false);
   assert.equal(timeout.timedOut, true);
   assert.equal(timeout.session.status, "unknown");
+  assert.deepEqual(Object.keys(timeout.session).sort(), ["id", "status"]);
   const read = t.mock.method(HubAggregator.prototype, "session");
   const waiting = call(client, "wait_for", { id: hub.id, status: "idle", timeoutSec: 2 });
   await until(() => read.mock.callCount() > 0);
@@ -122,6 +138,42 @@ test("MCP large pages remain bounded and advance cursors", async t => {
   assert.ok(detail.hasMore && detail.nextCursor > 0 && detail.nextCursor < 100);
   const more = await call(client, "get_session", { id: hub.id, since: detail.nextCursor, limit: 100 });
   assert.equal(more.events[0].seq, detail.nextCursor + 1);
+});
+
+test("MCP wait_for returns a compact status for matches and timeouts", async t => {
+  const hub = await fixture();
+  t.after(() => hub.close());
+  const client = await connect(t, hub.url);
+  const current = hub.store.sessions.get(hub.id)!;
+  hub.store.upsertSession({
+    ...current,
+    status: "error",
+    title: "large title ".repeat(500),
+    cwd: "D:/large/path/".repeat(300),
+    tasks: Array.from({ length: 20 }, (_, index) => ({
+      id: `task-${index}`, kind: "shell" as const, status: "completed" as const,
+      label: "large task label ".repeat(100), background: true, startedAt: new Date().toISOString(),
+    })),
+    lastError: { message: "error detail ".repeat(500), at: new Date().toISOString(), kind: "context_overflow" },
+    pendingApprovals: [{ requestId: "approval-1", text: "Approve this action?", options: ["accept"], at: new Date().toISOString() }],
+    pendingAsyncQuestion: { turnActive: false, questions: [{ id: "question-1", question: "Which option? ".repeat(100), options: [] }] },
+  });
+
+  for (const args of [
+    { id: hub.id, status: "error", timeoutSec: 0 },
+    { id: hub.id, status: "idle", timeoutSec: 0 },
+  ]) {
+    const text = await callText(client, "wait_for", args);
+    const output = JSON.parse(text);
+    assert.ok(Buffer.byteLength(text) < 1600, `wait_for output was ${Buffer.byteLength(text)} bytes`);
+    assert.deepEqual(Object.keys(output.session).sort(), ["id", "lastError", "pendingApproval", "pendingQuestion", "status"]);
+    assert.equal(output.session.pendingApproval, true);
+    assert.equal(output.session.pendingQuestion, true);
+    assert.equal(output.session.lastError.kind, "context_overflow");
+    assert.match(output.session.lastError.message, /\[truncated\]$/);
+    assert.equal(output.session.title, undefined);
+    assert.equal(output.session.tasks, undefined);
+  }
 });
 
 test("MCP resolves a bare native id and kind:nativeId to the full session id", async t => {
@@ -413,10 +465,11 @@ test("MCP dispatch, get_job and cancel_job use the shared job runner", async t =
   const client = await connect(t, url);
   const approvalPolicy = { granular: { sandbox_approval: false, rules: true, mcp_elicitations: true, request_permissions: false, skill_approval: false } };
   const job = await call(client, "dispatch", { kind: "codex", cwd: process.cwd(), prompt: "[approval] task", tag: "mcp", approvalPolicy, sandbox: "workspace-write" });
-  assert.equal(job.kind, "codex");
-  assert.equal(job.tag, "mcp");
-  assert.deepEqual(job.approvalPolicy, approvalPolicy);
-  assert.equal(job.sandbox, "workspace-write");
+  assert.deepEqual(Object.keys(job).sort(), ["id", "state"]);
+  assert.equal(server.jobs.get(job.id)?.kind, "codex");
+  assert.equal(server.jobs.get(job.id)?.tag, "mcp");
+  assert.deepEqual(server.jobs.get(job.id)?.approvalPolicy, approvalPolicy);
+  assert.equal(server.jobs.get(job.id)?.sandbox, "workspace-write");
   for (const input of [
     { kind: "claude", cwd: process.cwd(), prompt: "invalid", approvalPolicy: "never" },
     { kind: "codex", cwd: process.cwd(), prompt: "invalid", approvalPolicy: { granular: { rules: true } } },
@@ -427,10 +480,10 @@ test("MCP dispatch, get_job and cancel_job use the shared job runner", async t =
   assert.ok(found.sessionId);
   assert.equal(found.state, "running");
   const override = await call(client, "dispatch", { sessionId: found.sessionId, prompt: "override", sandbox: "read-only", model: "example", effort: "high", approvalPolicy: "never" });
-  assert.equal(override.sandbox, "read-only");
-  assert.equal(override.model, "example");
-  assert.equal(override.effort, "high");
-  assert.equal(override.approvalPolicy, "never");
+  assert.equal(server.jobs.get(override.id)?.sandbox, "read-only");
+  assert.equal(server.jobs.get(override.id)?.model, "example");
+  assert.equal(server.jobs.get(override.id)?.effort, "high");
+  assert.equal(server.jobs.get(override.id)?.approvalPolicy, "never");
   const followup = await call(client, "dispatch", { sessionId: found.sessionId, prompt: "next" });
   assert.equal(followup.sessionId, found.sessionId);
   assert.equal(followup.state, "queued");
@@ -439,17 +492,58 @@ test("MCP dispatch, get_job and cancel_job use the shared job runner", async t =
   assert.equal(cancelled.exitCode, 130);
   const http = await (await fetch(`${url}/api/jobs/${job.id}`)).json();
   const viaMcp = await call(client, "get_job", { id: job.id });
-  assert.match(viaMcp.createdAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d$/);
-  assert.equal(Date.parse(viaMcp.createdAt), Date.parse(http.createdAt));
-  assert.deepEqual(viaMcp, JSON.parse(localizeTimestamps(JSON.stringify(http))));
+  assert.deepEqual(Object.keys(viaMcp).sort(), ["exitCode", "id", "sessionId", "state"]);
+  assert.equal(viaMcp.id, http.id);
+  assert.equal(viaMcp.sessionId, http.sessionId);
+  assert.equal(viaMcp.state, http.state);
+  assert.equal(viaMcp.exitCode, http.exitCode);
   const rename = await call(client, "dispatch", { sessionId: found.sessionId, prompt: "/rename MCP title" });
   await until(() => server.jobs.get(rename.id).state === "completed");
   assert.deepEqual(actions, [{ nativeId: found.sessionId.slice("local:codex:".length), action: "rename", args: "MCP title" }]);
   const missing = await client.callTool({ name: "get_job", arguments: { id: "missing" } });
   assert.equal(missing.isError, true);
-  store.saveJob({ ...server.jobs.get(job.id), finalText: "\u0001".repeat(50000) });
-  assert.match((await call(client, "get_job", { id: job.id })).finalText, /\[truncated\]/);
+  store.saveJob({ ...server.jobs.get(job.id), finalText: "x".repeat(50000), prompt: "private prompt echo ".repeat(1000) });
+  const compactText = await callText(client, "get_job", { id: job.id });
+  const compact = JSON.parse(compactText);
+  assert.ok(Buffer.byteLength(compactText) < 4500, `get_job output was ${Buffer.byteLength(compactText)} bytes`);
+  assert.equal(compact.finalText.length, 4000);
+  assert.match(compact.finalText, /\[truncated\]$/);
+  assert.equal(compact.prompt, undefined);
+  const expanded = await call(client, "get_job", { id: job.id, maxChars: 9000 });
+  assert.equal(expanded.finalText.length, 9000);
   assert.equal(store.getJob(job.id)?.finalText?.length, 50000);
+});
+
+test("MCP dispatch links concurrent similar prompts after late truncated Claude events", async () => {
+  const usage = new McpSessionUsage();
+  const parentA = "local:claude:parent-a";
+  const parentB = "local:claude:parent-b";
+  const store = { mcpUsage: usage, sessions: new Map([[parentA, { sessionId: parentA }], [parentB, { sessionId: parentB }]]) };
+  const dispatchedInputs: Record<string, unknown>[] = [];
+  let dispatchedCount = 0;
+  const jobs = { dispatchChecked: async (input: unknown) => {
+    dispatchedInputs.push(input as Record<string, unknown>);
+    return { id: `job-${++dispatchedCount}`, state: "queued" };
+  } };
+  const hub = Object.assign(Object.create(HubAggregator.prototype), { store, jobs }) as HubAggregator;
+  const tools = new HubTools(hub);
+  const sharedPrefix = "p".repeat(600);
+  const prompts = Array.from({ length: 4 }, (_, index) => `${sharedPrefix}TASK-${index} ${"x".repeat(900)}`);
+  const ambiguousPrompt = `Ambiguous call. ${"y".repeat(900)}`;
+  const output = Promise.all([...prompts, ambiguousPrompt].map(prompt => tools.dispatch({ kind: "claude", cwd: "D:/repo", prompt })));
+  const observe = (sessionId: string, seq: number, prompt: string) => usage.observe({
+    type: "tool_call", sessionId, seq, ts: new Date().toISOString(), callId: `call-${sessionId}-${seq}`,
+    name: "mcp__agenthub__dispatch", input: { truncated: true, json: JSON.stringify({ prompt }).slice(0, 620) },
+  });
+  await delay(1_650);
+  prompts.forEach((prompt, index) => observe(parentA, index + 1, prompt));
+  observe(parentA, 5, ambiguousPrompt);
+  setTimeout(() => observe(parentB, 1, ambiguousPrompt), 100);
+
+  const results = await output;
+  assert.deepEqual(results.map(result => JSON.parse(result).state), Array(5).fill("queued"));
+  for (const prompt of prompts) assert.equal(dispatchedInputs.find(job => job.prompt === prompt)?.parentSessionId, parentA);
+  assert.equal(dispatchedInputs.find(job => job.prompt === ambiguousPrompt)?.parentSessionId, undefined);
 });
 
 test("MCP dispatch forwards interrupt to the job runner and rejects it without a sessionId", async t => {
@@ -516,18 +610,18 @@ test("MCP Claude follow-ups accept permission modes, model, effort and structure
   const first = await call(client, "dispatch", { kind: "claude", cwd: process.cwd(), prompt: "[approval] first", permissionMode: "plan", profile: "deepseek" });
   await until(() => !!store.getJob(first.id)?.sessionId);
   const sessionId = store.getJob(first.id)!.sessionId!;
-  assert.equal(first.profile, "deepseek");
+  assert.equal(store.getJob(first.id)?.profile, "deepseek");
   Object.assign(source, { refreshTerminal: async () => ({ state: "open", holder: "terminal" }) });
   const blocked = await client.callTool({ name: "dispatch", arguments: { sessionId, prompt: "next" } });
   assert.equal(blocked.isError, true);
   const next = await call(client, "dispatch", { sessionId, prompt: "", permissionMode: "acceptEdits", model: "sonnet", effort: "high", confirmTerminal: true, items: [{ type: "command", name: "inspect" }] });
   assert.equal(next.state, "queued");
-  assert.equal(next.permissionMode, "acceptEdits");
-  assert.equal(next.profile, "deepseek");
-  assert.equal(next.model, "sonnet");
-  assert.equal(next.effort, "high");
-  assert.equal(next.confirmTerminal, true);
-  assert.deepEqual(next.items, [{ type: "command", name: "inspect" }]);
+  assert.equal(store.getJob(next.id)?.permissionMode, "acceptEdits");
+  assert.equal(store.getJob(next.id)?.profile, "deepseek");
+  assert.equal(store.getJob(next.id)?.model, "sonnet");
+  assert.equal(store.getJob(next.id)?.effort, "high");
+  assert.equal(store.getJob(next.id)?.confirmTerminal, true);
+  assert.deepEqual(store.getJob(next.id)?.items, [{ type: "command", name: "inspect" }]);
 });
 
 test("MCP orders and searches sessions, omits finished tasks and reads the newest events first", async t => {

@@ -74,9 +74,10 @@ for (const staleReason of ["inactive", "spinning"] as const) {
       assert.equal(session.staleReason, staleReason);
     }
     store.upsertSession({ ...meta, status: "running", stale: false, staleReason: undefined });
-    for (const session of await summaries(tools, meta.sessionId)) {
-      assert.equal(session.stale, false);
-      assert.equal(session.staleReason, undefined);
-    }
+    const [listed, detail] = await summaries(tools, meta.sessionId);
+    assert.equal(listed.stale, undefined);
+    assert.equal(listed.staleReason, undefined);
+    assert.equal(detail.stale, false);
+    assert.equal(detail.staleReason, undefined);
   });
 }

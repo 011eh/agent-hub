@@ -114,7 +114,9 @@ Use `dispatch` with `{kind, cwd, prompt, tag}` to start a local session or `{ses
 
 - Codex accepts `approvalPolicy` and `sandbox` on new jobs and follow-ups. The Jobs section lists the supported modes and granular policy keys. Omit both unless the user requests an override. Follow-ups retain overrides across restarts. Pass `null` to clear one.
 - Claude accepts `profile: "deepseek"` to use the DeepSeek settings file. Omit it to keep the current profile or pass `null` to clear it.
-- Follow-ups wait for the next delivery opportunity by default. For native input, `get_job` shows `forwardedInput.consumed` as false while queued and true once read. Use `interrupt: true` with `sessionId` only when the user requests immediate delivery or the message must change work in progress. This can interrupt the current turn and sends queued messages in order.
+- Follow-ups wait for the next delivery opportunity by default. Use judgment whether to set `interrupt: true` with `sessionId` for immediate delivery, considering urgency and whether current work should be interrupted or redirected. This may stop the current turn. For native input, `get_job` shows `forwardedInput.consumed` as false while queued and true once read. Queued messages are sent in order.
+
+`dispatch`, `get_job` and `cancel_job` return compact job summaries with the id, state and available session, exit, error, queued-input and retry details. They omit the prompt and other job internals. `get_job` includes `finalText`, capped at 4,000 characters by default. Set `maxChars` up to 23,000 for a longer excerpt. Reading a finished job still suppresses its automatic report. `wait_for` returns only the session id, status, error if present and pending approval/question flags. `close_session` returns the session id and close status.
 
 ### Compact MCP session output
 
