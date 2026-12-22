@@ -935,7 +935,7 @@ for (const withDraft of [false, true]) test(`Claude native now sends the ordered
   for (const job of [initial, first, second, last]) assert.equal((await waitJob(store, job.id)).finalText, "native now done");
 });
 
-test("Claude native now merges an already forwarded queued message with the draft", async t => {
+test("Claude native now merges two already forwarded queued messages with the draft", async t => {
   const { source, store, runner } = fixture(t, 1, 3, [0, 0, 0], "claude");
   const steered: { text: string; priority: unknown }[] = [];
   const cancelled: string[] = [];
@@ -944,13 +944,15 @@ test("Claude native now merges an already forwarded queued message with the draf
   const initial = runner.dispatch({ kind: "claude", cwd: process.cwd(), prompt: "initial" });
   const { sessionId } = await waitJob(store, initial.id, job => Boolean(job.sessionId));
   store.upsertSession({ sessionId: sessionId!, machine: "local", kind: "claude", nativeId: "session:1", status: "running", capabilities: source.capabilities });
-  const queued = runner.dispatch({ sessionId, prompt: "queued" });
-  await waitJob(store, queued.id, job => !!job.forwardedInput);
+  const first = runner.dispatch({ sessionId, prompt: "q1" });
+  await waitJob(store, first.id, job => !!job.forwardedInput);
+  const second = runner.dispatch({ sessionId, prompt: "q2" });
+  await waitJob(store, second.id, job => !!job.forwardedInput);
   const draft = await runner.dispatchChecked({ sessionId, prompt: "draft", interrupt: true });
-  assert.deepEqual(cancelled, ["later:queued"]);
-  assert.deepEqual(steered, [{ text: "queued", priority: "later" }, { text: "queued\n\ndraft", priority: "now" }]);
+  assert.deepEqual(cancelled, ["later:q1", "later:q2"]);
+  assert.deepEqual(steered, [{ text: "q1", priority: "later" }, { text: "q2", priority: "later" }, { text: "q1\n\nq2\n\ndraft", priority: "now" }]);
   assert.deepEqual(source.interrupts, []);
-  for (const job of [queued, draft]) assert.equal(runner.get(job.id).forwardedInput?.priority, "now");
+  for (const job of [first, second, draft]) assert.equal(runner.get(job.id).forwardedInput?.priority, "now");
 });
 
 test("Claude concurrent native-now messages serialize admission without interrupting accepted input", async t => {
@@ -1199,6 +1201,134 @@ test("immediate sending merges an idle session's backlog when capacity becomes a
       assert.equal(runner.get(last.id).mergedInto, first.id);
     });
   }
+});
+
+test("Codex send-now withdraws two native queued inputs and batches them before the new message", async t => {
+  const { source, store, runner } = fixture(t);
+  const submissions: string[] = [], cancelled: string[] = [];
+  const nativeDone = new Map<string, PromiseWithResolvers<TurnResult>>();
+  source.control.queueInput = async (_nativeId, text, _items, clientId) => {
+    submissions.push(text);
+    const result = Promise.withResolvers<TurnResult>();
+    nativeDone.set(text, result);
+    return { nativeQueue: true, clientId, uuid: text, priority: "later", done: result.promise };
+  };
+  source.control.cancelInput = async (_nativeId, uuid) => { cancelled.push(uuid); nativeDone.get(uuid)!.resolve({ outcome: "interrupted" }); return true; };
+  const initial = runner.dispatch(request("initial"));
+  const sessionId = (await waitJob(store, initial.id, job => !!job.sessionId)).sessionId!;
+  const meta = { sessionId, machine: "local", kind: "codex" as const, nativeId: "session:1", status: "running" as const, capabilities: source.capabilities };
+  store.upsertSession(meta);
+  source.control.interrupt = async nativeId => { source.interrupts.push(nativeId); store.upsertSession({ ...meta, status: "idle" }); source.complete(nativeId, { outcome: "interrupted" }); };
+  const first = runner.dispatch({ sessionId, prompt: "q1" });
+  await waitJob(store, first.id, job => !!job.forwardedInput);
+  const second = runner.dispatch({ sessionId, prompt: "q2" });
+  await waitJob(store, second.id, job => !!job.forwardedInput);
+  const immediate = await runner.dispatchChecked({ sessionId, prompt: "new", interrupt: true });
+  await waitForCondition(() => source.sends.some(call => call.text === "q1\n\nq2\n\nnew"));
+  assert.deepEqual(submissions, ["q1", "q2"]);
+  assert.deepEqual(cancelled, ["q1", "q2"]);
+  assert.equal(runner.get(immediate.id).mergedInto, first.id);
+  assert.equal(runner.get(second.id).mergedInto, first.id);
+  assert.deepEqual(source.sends.map(call => call.text), ["q1\n\nq2\n\nnew"]);
+  source.complete("session:1", { outcome: "completed" });
+  for (const job of [initial, first, second, immediate]) await waitJob(store, job.id);
+});
+
+test("send-now with an empty queue keeps the new message as the only prompt", async t => {
+  const { source, store, runner } = fixture(t);
+  const initial = runner.dispatch(request("initial"));
+  const sessionId = (await waitJob(store, initial.id, job => !!job.sessionId)).sessionId!;
+  const meta = { sessionId, machine: "local", kind: "codex" as const, nativeId: "session:1", status: "running" as const, capabilities: source.capabilities };
+  store.upsertSession(meta);
+  source.control.interrupt = async nativeId => { source.interrupts.push(nativeId); store.upsertSession({ ...meta, status: "idle" }); source.complete(nativeId, { outcome: "interrupted" }); };
+  const immediate = await runner.dispatchChecked({ sessionId, prompt: "new", interrupt: true });
+  await waitForCondition(() => source.sends.length === 1);
+  assert.deepEqual(source.sends.map(call => call.text), ["new"]);
+  assert.equal(runner.get(immediate.id).state, "running");
+  source.complete("session:1", { outcome: "completed" });
+  await waitJob(store, immediate.id);
+});
+
+test("send-now does not replay a native input consumed during withdrawal", async t => {
+  const { source, store, runner } = fixture(t);
+  const done = new Map<string, PromiseWithResolvers<TurnResult>>();
+  const submissions: string[] = [], cancelled: string[] = [];
+  source.control.queueInput = async (_nativeId, text, _items, clientId) => {
+    submissions.push(text);
+    const result = Promise.withResolvers<TurnResult>();
+    done.set(text, result);
+    return { nativeQueue: true, clientId, uuid: text, priority: "later", done: result.promise };
+  };
+  source.control.cancelInput = async (_nativeId, uuid) => { cancelled.push(uuid); return uuid !== "q1"; };
+  const initial = runner.dispatch(request("initial"));
+  const sessionId = (await waitJob(store, initial.id, job => !!job.sessionId)).sessionId!;
+  const meta = { sessionId, machine: "local", kind: "codex" as const, nativeId: "session:1", status: "running" as const, capabilities: source.capabilities };
+  store.upsertSession(meta);
+  source.control.interrupt = async nativeId => { source.interrupts.push(nativeId); store.upsertSession({ ...meta, status: "idle" }); source.complete(nativeId, { outcome: "interrupted" }); };
+  const consumed = runner.dispatch({ sessionId, prompt: "q1" });
+  await waitJob(store, consumed.id, job => !!job.forwardedInput);
+  const queued = runner.dispatch({ sessionId, prompt: "q2" });
+  await waitJob(store, queued.id, job => !!job.forwardedInput);
+  const immediate = await runner.dispatchChecked({ sessionId, prompt: "new", interrupt: true });
+  done.get("q1")!.resolve({ outcome: "completed" });
+  await waitForCondition(() => source.sends.some(call => call.text === "q2\n\nnew"));
+  assert.deepEqual(cancelled, ["q1", "q2"]);
+  assert.equal(runner.get(consumed.id).forwardedInput?.consumed, true);
+  assert.deepEqual(source.sends.map(call => call.text), ["q2\n\nnew"]);
+  source.complete("session:1", { outcome: "completed" });
+  for (const job of [initial, consumed, queued, immediate]) await waitJob(store, job.id);
+  assert.deepEqual(submissions, ["q1", "q2"]);
+});
+
+test("send-now keeps a command barrier ahead of the new message", async t => {
+  const { source, store, runner } = fixture(t);
+  const initial = runner.dispatch(request("initial"));
+  const sessionId = (await waitJob(store, initial.id, job => !!job.sessionId)).sessionId!;
+  const meta = { sessionId, machine: "local", kind: "codex" as const, nativeId: "session:1", status: "running" as const, capabilities: source.capabilities };
+  store.upsertSession(meta);
+  source.control.interrupt = async nativeId => { source.interrupts.push(nativeId); store.upsertSession({ ...meta, status: "idle" }); source.complete(nativeId, { outcome: "interrupted" }); };
+  const actionDone = Promise.withResolvers<TurnResult>();
+  const actions: string[] = [];
+  source.control.action = async (_nativeId, action) => { actions.push(action); return { nativeId: "session:1", done: actionDone.promise }; };
+  const command = runner.dispatch({ sessionId, prompt: "/compact" });
+  const immediate = await runner.dispatchChecked({ sessionId, prompt: "new", interrupt: true });
+  await waitJob(store, command.id, job => job.state === "running");
+  assert.ok(runner.get(command.id).queueOrder! < runner.get(immediate.id).queueOrder!);
+  assert.equal(runner.get(immediate.id).state, "queued");
+  assert.deepEqual(actions, ["compact"]);
+  actionDone.resolve({ outcome: "completed" });
+  await waitJob(store, immediate.id, job => job.state === "running");
+  assert.deepEqual(source.sends.map(call => call.text), ["new"]);
+});
+
+test("send-now leaves a settings change out of the active native queue and sends it in order on a fresh turn", async t => {
+  const { source, store, runner } = fixture(t);
+  const nativeInputs: string[] = [], cancelled: string[] = [];
+  source.control.defaults = async () => ({ model: "base" });
+  source.control.queueInput = async (_nativeId, text, _items, clientId) => {
+    nativeInputs.push(text);
+    return { nativeQueue: true, clientId, uuid: text, priority: "later", done: new Promise<TurnResult>(() => {}) };
+  };
+  source.control.cancelInput = async (_nativeId, uuid) => { cancelled.push(uuid); return true; };
+  const sessionId = "local:codex:session:settings-barrier";
+  const meta = { sessionId, machine: "local", kind: "codex" as const, nativeId: "session:settings-barrier", status: "running" as const, capabilities: source.capabilities };
+  store.upsertSession(meta);
+  source.control.interrupt = async () => { source.interrupts.push(meta.nativeId); store.upsertSession({ ...meta, status: "idle" }); };
+  const first = runner.dispatch({ sessionId, prompt: "q1" });
+  await waitJob(store, first.id, job => !!job.forwardedInput);
+  const changed = runner.dispatch({ sessionId, prompt: "q2", model: "new-model" });
+  const immediate = await runner.dispatchChecked({ sessionId, prompt: "new", interrupt: true });
+  assert.deepEqual(nativeInputs, ["q1"]);
+  assert.deepEqual(cancelled, ["q1"]);
+  assert.equal(runner.get(changed.id).forwardedInput, undefined);
+  await waitForCondition(() => source.sends.some(call => call.text === "q1\n\nq2\n\nnew"));
+  assert.deepEqual(source.sends, [{ nativeId: meta.nativeId, text: "q1\n\nq2\n\nnew", policy: { model: "new-model" } }]);
+  assert.equal(runner.get(changed.id).mergedInto, first.id);
+  assert.equal(runner.get(immediate.id).mergedInto, first.id);
+  source.complete(meta.nativeId, { outcome: "completed" });
+  await waitJob(store, first.id);
+  await waitJob(store, changed.id);
+  await waitJob(store, immediate.id);
 });
 
 test("queue-only sending interrupts a running turn while messages are still queued", async t => {

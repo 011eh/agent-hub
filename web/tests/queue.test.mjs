@@ -52,6 +52,27 @@ test("the editable queue keeps insertion order and excludes messages delivered i
   assert.equal(activeJob({ ...jobs[2], state: "failed" }), false);
 });
 
+test("send-now moves queued messages before the new message and reconciles one merged transcript row", () => {
+  const sessionId = "local:codex:immediate-batch";
+  const createdAt = "2026-12-02T00:00:00Z";
+  const prompts = ["q1", "q2", "new"];
+  const jobs = prompts.map((prompt, index) => ({
+    id: `job-${index + 1}`, clientRequestId: `request-${index + 1}`, sessionId, kind: "codex", state: "running",
+    prompt, createdAt, startedAt: createdAt, queueOrder: index + 1, ...(index ? { mergedInto: "job-1" } : {}),
+  }));
+  const sends = jobs.map((job, index) => ({ id: job.clientRequestId, job, baseSeq: 1, queued: true, tokens: [] }));
+  const optimistic = pendingUserMessages(sends, jobs, []);
+  assert.deepEqual(optimistic.queued, []);
+  assert.deepEqual(optimistic.echoes.map(row => row.text), prompts);
+
+  const transcript = { k: "msg", role: "user", key: "m:merged-batch:0", seq: 2, ts: createdAt, text: prompts.join("\n\n") };
+  const delivered = pendingUserMessages(sends, jobs, [transcript]);
+  assert.deepEqual(delivered.queued, []);
+  assert.deepEqual(delivered.echoes, []);
+  assert.deepEqual([...delivered.delivered], jobs.map(job => job.id));
+  assert.equal(delivered.rowKeys.get(transcript.key), `send:${jobs[0].clientRequestId}`);
+});
+
 test("an unconfirmed Codex input stays in the queue even if an earlier turn echoed identical text", () => {
   const at = "2026-12-02T00:00:00Z";
   const job = { id: "waiting", kind: "codex", sessionId: "local:codex:thread", state: "running", prompt: "same text", createdAt: at, queueOrder: 2 };

@@ -109,6 +109,8 @@ export class JobRunner {
   private pendingSettings = new Map<string, Promise<void>>();
   private nativeInputs = new Map<string, Job>();
   private nativeAdmissions = new Map<string, Promise<boolean>>();
+  private withdrawingNativeInputs = new Set<string>();
+  private pendingNativeCompletions = new Map<string, TurnResult>();
   private recoveredInputs: Job[] = [];
   private started = false;
   private stopped = false;
@@ -309,6 +311,17 @@ export class JobRunner {
     this.immediateJobs.add(job);
     try {
       await this.withdrawDeferredInputs(target);
+      // Codex's native queue starts one queued submission per turn.  Promoting
+      // the head here would leave the remaining native submissions behind the
+      // new immediate job.  Withdraw the still-pending native inputs first so
+      // the hub can merge them with the new job in queue order.
+      const withdrewNativeInputs = await this.withdrawNativeQueuedInputs(target);
+      if (withdrewNativeInputs) {
+        const meta = this.store.sessions.get(target);
+        if (sessionBusy(meta) || this.interruptions.has(target) ||
+          [...this.active.values()].some(active => active.sessionIds.has(target))) await this.interrupt(target);
+        return this.get(job.id);
+      }
       if (await this.forwardNow(target) || this.get(job.id).state !== "queued") return this.get(job.id);
       const meta = this.store.sessions.get(target);
       if (sessionBusy(meta) || this.interruptions.has(target) ||
@@ -625,6 +638,69 @@ export class JobRunner {
     finally { active.recalling = undefined; }
   }
 
+  /** Return pending Codex native inputs to the hub queue for an immediate batch. */
+  private async withdrawNativeQueuedInputs(sessionId: string): Promise<boolean> {
+    const meta = this.store.sessions.get(sessionId);
+    if (!meta || meta.kind !== "codex") return false;
+    await this.nativeAdmissions.get(sessionId);
+    const driver = this.control("codex");
+    if (!driver.cancelInput) return false;
+    const inputs = [...this.nativeInputs.values()]
+      .filter(job => job.sessionId === sessionId && job.state === "running" && job.forwardedInput?.nativeQueue === true &&
+        job.forwardedInput.priority === "later" && !job.forwardedInput.consumed && !job.forwardedInput.uncertain && job.forwardedInput.uuid)
+      .sort((left, right) => left.queueOrder! - right.queueOrder!);
+    let withdrew = false;
+    for (const job of inputs) {
+      const uuid = job.forwardedInput!.uuid!;
+      this.withdrawingNativeInputs.add(job.id);
+      let cancelled: boolean;
+      try { cancelled = await driver.cancelInput(meta.nativeId, uuid); }
+      catch (error) {
+        this.withdrawingNativeInputs.delete(job.id);
+        const completed = this.pendingNativeCompletions.get(job.id);
+        this.pendingNativeCompletions.delete(job.id);
+        if (completed) this.finishNativeInput(job, completed);
+        throw error;
+      }
+      if (!cancelled) {
+        this.withdrawingNativeInputs.delete(job.id);
+        job.forwardedInput!.consumed = true;
+        this.store.saveJob(job);
+        const completed = this.pendingNativeCompletions.get(job.id);
+        this.pendingNativeCompletions.delete(job.id);
+        if (completed) this.finishNativeInput(job, completed);
+        continue;
+      }
+      this.pendingNativeCompletions.delete(job.id);
+      // The admission's done promise resolves after cancelInput.  Set the
+      // state before removing the native record so its completion callback
+      // cannot turn this withdrawn input into a cancelled job.
+      delete job.forwardedInput;
+      delete job.nativeAdmission;
+      job.state = "queued";
+      job.attempts = 0;
+      delete job.startedAt;
+      this.nativeInputs.delete(job.id);
+      this.store.saveJob(job);
+      this.queue.push(job.id);
+      this.withdrawingNativeInputs.delete(job.id);
+      withdrew = true;
+    }
+    if (withdrew) this.queue.sort((left, right) => this.get(left).queueOrder! - this.get(right).queueOrder!);
+    return withdrew;
+  }
+
+  private finishNativeInput(job: Job, result: TurnResult): void {
+    if (this.nativeInputs.get(job.id) !== job) return;
+    if (!this.stopped && this.get(job.id).state === "running") {
+      job.finalText = result.finalText;
+      this.finish(job, result.outcome === "completed" ? "completed" : result.outcome === "interrupted" ? "cancelled" : "failed",
+        result.outcome === "completed" ? 0 : result.outcome === "interrupted" ? 130 : 1, result.error, []);
+    }
+    this.nativeInputs.delete(job.id);
+    this.pump();
+  }
+
   private async expediteInputs(leaderId: string, active: ActiveJob): Promise<boolean> {
     const leader = this.get(leaderId);
     const sessionId = leader.sessionId!;
@@ -918,13 +994,12 @@ export class JobRunner {
       this.pump();
       if (admitted) {
         const result = await done!.catch((error): TurnResult => ({ outcome: "failed", error: error instanceof Error ? error.message : String(error) }));
-        if (!this.stopped && this.get(job.id).state === "running") {
-          job.finalText = result.finalText;
-          this.finish(job, result.outcome === "completed" ? "completed" : result.outcome === "interrupted" ? "cancelled" : "failed",
-            result.outcome === "completed" ? 0 : result.outcome === "interrupted" ? 130 : 1, result.error, []);
-        }
+        // cancelInput may resolve the native result before it confirms whether
+        // the item was withdrawn or consumed. Let the withdrawal settle first.
+        if (this.withdrawingNativeInputs.has(job.id)) this.pendingNativeCompletions.set(job.id, result);
+        else this.finishNativeInput(job, result);
       }
-      this.nativeInputs.delete(job.id);
+      if (!admitted && this.nativeInputs.get(job.id) === job) this.nativeInputs.delete(job.id);
       this.pump();
     })();
     return forwarding;
