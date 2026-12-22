@@ -2843,12 +2843,14 @@ test("async questions support keyboard choices, free text, retry identity and id
   const hub = await fixture(); const { page, state } = hub;
   await page.addInitScript(() => Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true }));
   const sessionId = state.sessions[0].sessionId;
-  const questions = [{ title: "Which database?", options: ["Postgres", "SQLite"] }, { title: "Anything else?", options: null }];
+  const questions = [{ id: "database", title: "Which database?", options: ["Postgres", "SQLite"] }, { id: "follow-up", title: "Anything else?", options: null }];
+  const messageQuestions = [{ id: "database", question: "Which database should we use?", options: [{ label: "Postgres" }, { label: "SQLite" }] },
+    { id: "follow-up", question: "Any other requirements?", options: [] }];
   state.sessions[0] = { ...state.sessions[0], status: "waiting_approval", pendingAsyncQuestion: { turnActive: false, questions: [
-    { question: "Which database?", options: [{ label: "Postgres" }, { label: "SQLite" }] }, { question: "Anything else?", options: [] },
+    ...messageQuestions,
   ] } };
   hub.event(sessionId, { type: "tool_call", callId: "async-idle", name: "functions.request_user_input_async", input: JSON.stringify({ questions }) });
-  hub.event(sessionId, { type: "message", role: "assistant", itemId: "async-idle", text: "We need a database before the migration.\n\nWhich database?\n- Postgres\n- SQLite\n\nAnything else?" });
+  hub.event(sessionId, { type: "message", role: "assistant", itemId: "async-question-message", text: "We need a database before the migration.\n\nWhich database should we use?\n- Postgres\n- SQLite\n\nAny other requirements?", delivery: "async", questions: messageQuestions });
   hub.event(sessionId, { type: "tool_call_update", callId: "async-idle", status: "completed", output: '{"accepted":true}' });
   let acknowledge;
   try {
@@ -2863,7 +2865,7 @@ test("async questions support keyboard choices, free text, retry identity and id
     await expect(page.locator(".timeline-block.approval-record")).toHaveCount(1);
     await expect(page.getByText("We need a database before the migration.", { exact: true })).toBeVisible();
     await form.locator(".approval-other").nth(1).fill("Run the tests");
-    await form.getByRole("textbox", { name: "Which database? · 备注", exact: true }).fill("Use WAL");
+    await form.getByRole("textbox", { name: "Which database should we use? · 备注", exact: true }).fill("Use WAL");
     state.failure = { status: 503, body: { error: "synthetic async answer failure" } };
     await form.locator(".approval-other").nth(1).press("Enter");
     await expect(form.locator(".inline-error")).toContainText("synthetic async answer failure");
@@ -2881,15 +2883,17 @@ test("async questions support keyboard choices, free text, retry identity and id
     assert.equal(state.requests.length, 2);
     assert.equal(state.requests[1].clientRequestId, submissionId);
     assert.equal(state.requests[1].sessionId, sessionId);
-    assert.equal(state.requests[1].prompt, "Which database?\nSQLite\nUse WAL\n\nAnything else?\nRun the tests");
+    assert.equal(state.requests[1].prompt, "Which database should we use?\nSQLite\nUse WAL\n\nAny other requirements?\nRun the tests");
     assert.deepEqual(state.approvals, []);
     assert.deepEqual(state.steers, []);
-    await expect(card.locator(".approval-answer").filter({ hasText: "Which database?" })).toContainText("Use WAL");
+    await expect(page.locator(".timeline-block.approval-record")).toHaveCount(1);
+    await expect(card.locator(".approval-answer").filter({ hasText: "Which database should we use?" })).toContainText("Use WAL");
     await expect(page.locator(".message-user").filter({ hasText: "Run the tests" })).toHaveCount(0);
     hub.event(sessionId, { type: "message", role: "user", text: state.requests[1].prompt });
     await page.reload();
     await expect(page.locator(".pending-approvals .approval-questions")).toHaveCount(0);
-    await expect(card.locator(".approval-answer").filter({ hasText: "Anything else?" })).toContainText("Run the tests");
+    await expect(page.locator(".timeline-block.approval-record")).toHaveCount(1);
+    await expect(card.locator(".approval-answer").filter({ hasText: "Any other requirements?" })).toContainText("Run the tests");
     await expect(page.locator(".approval-lost")).toHaveCount(0);
     const approval = { requestId: "separate", text: "Allow this command?", options: ["accept", "decline"], at: new Date().toISOString() };
     hub.update({ pendingApprovals: [approval] });

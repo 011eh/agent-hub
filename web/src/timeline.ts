@@ -170,12 +170,20 @@ export function applyEvents(
   };
   const questionKey = (questions: ApprovalQuestion[], fallback: string) => {
     const signature = JSON.stringify(questions.map(question => [question.question, question.options]));
+    const questionIds = (items: ApprovalQuestion[]) => {
+      const ids = items.map(question => question.id);
+      return ids.length && ids.every((id): id is string => !!id) && new Set(ids).size === ids.length
+        ? JSON.stringify([...ids].sort())
+        : undefined;
+    };
+    const ids = questionIds(questions);
     for (let position = blocks.length - 1; position >= 0; position--) {
       const block = blocks[position];
       if (block.k !== "msg") continue;
       if (block.role === "user" && !block.injected) break;
-      if (block.questionDecision) break;
-      if (block.delivery === "async" && block.questions && JSON.stringify(block.questions.map(question => [question.question, question.options])) === signature) return block.key;
+      if (block.questionDecision || block.answers) break;
+      if (block.delivery === "async" && block.questions && (JSON.stringify(block.questions.map(question => [question.question, question.options])) === signature ||
+        ids && questionIds(block.questions) === ids)) return block.key;
     }
     return fallback;
   };
@@ -252,7 +260,7 @@ export function applyEvents(
           const resolution = asyncQuestionResolutions.get(questionRequestId);
           const questionDecision = resolution && event.ts <= resolution.ts ? resolution.decision : undefined;
           if (previous?.k !== "msg" || previous.questionDecision) put({ ...base, key, k: "msg", role: "assistant", text: "", streaming: false, questions, delivery: "async", questionRequestId, questionDecision });
-          else put({ ...previous, questionRequestId, questionDecision });
+          else put({ ...previous, questions, delivery: "async", questionRequestId, questionDecision });
           break;
         }
         if (questions) {

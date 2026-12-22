@@ -59,6 +59,21 @@ test("namespaced async question tools retain their structured question payload",
   assert.deepEqual(mapped?.body.type === "tool_call" && mapped.body.questions, normalized);
 });
 
+test("Codex question copies preserve native IDs when the wording and item IDs differ", () => {
+  const toolQuestions = [{ id: "database", title: "Which database?", options: ["Postgres", "SQLite"] }];
+  const messageQuestions = [{ id: "database", question: "Which database should we use?", options: [{ label: "Postgres" }, { label: "SQLite" }] }];
+  const [tool] = mapRecord({ type: "response_item", payload: {
+    type: "function_call", call_id: "call-question", name: "functions.request_user_input_async", arguments: JSON.stringify({ questions: toolQuestions }),
+  } });
+  const [message] = mapItem({ type: "agentMessage", id: "message-question", text: "", delivery: "async", questions: messageQuestions }, true);
+  assert.equal(tool?.body.type, "tool_call");
+  assert.equal(message?.body.type, "message");
+  assert.equal(tool?.body.type === "tool_call" && tool.body.callId, "call-question");
+  assert.equal(message?.body.type === "message" && message.body.itemId, "message-question");
+  assert.equal(tool?.body.type === "tool_call" && tool.body.questions?.[0]?.id, "database");
+  assert.equal(message?.body.type === "message" && message.body.questions?.[0]?.id, "database");
+});
+
 test("question normalization preserves synchronous metadata and skips invalid entries", () => {
   const synchronous = { id: "format", header: "Format", question: "Choose formats", multiSelect: true,
     options: [{ label: "JSON", description: "Structured data" }, { label: "CSV" }] };
