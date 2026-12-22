@@ -1453,7 +1453,7 @@ function FavoritesDialog({ sessions, machines, favoriteTimes, now, onSelect, onU
   return <div className="favorites-anchor" ref={root}>
     <button ref={trigger} type="button" className="header-icon-button favorites-trigger" aria-label={text.favorites} title={text.favorites}
       aria-expanded={open} aria-haspopup="dialog" aria-controls="favorites-dialog" onClick={() => open ? close() : setOpen(true)}>
-      <Icon name="star" size={15} fill="none" />
+      <Icon name="bookmarks" size={15} fill={open ? "currentColor" : "none"} />
     </button>
     {open ? <section ref={dialog} className="favorites-dialog" id="favorites-dialog" role="dialog" aria-labelledby="favorites-heading">
       <header className="favorites-dialog-heading">
