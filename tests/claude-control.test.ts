@@ -101,7 +101,7 @@ async function setup(t: TestContext, idleMinutes = 30) {
   const script = join(root, "fake-cli.mjs"); await writeFile(script, fake);
   const launches: string[][] = [], envs: Record<string, string>[] = [], children: ChildProcessWithoutNullStreams[] = [];
   const transcripts = new Map<string, string>();
-  const forks: { id: string; path: string; cwd: string }[] = [];
+  const forks: { id: string; path: string; cwd: string; settings?: unknown }[] = [];
   const launch = (args: string[], cwd: string, env: Record<string, string> = {}) => {
     launches.push(args); envs.push(env);
     const child = spawn(process.execPath, [script, ...args], { cwd, stdio: "pipe", windowsHide: true });
@@ -110,7 +110,7 @@ async function setup(t: TestContext, idleMinutes = 30) {
   const statuses: Array<{ status: string; compactError?: string }> = [];
   const hookReplies: Array<{ id: string; text: string; input?: { uuid: string; content: unknown } }> = [];
   const control = new ClaudeControl({ launch, idleMinutes, lookup: id => transcripts.has(id) ? ({ cwd: root, status: "idle", transcriptPath: transcripts.get(id) }) : undefined,
-    forked: (id, path, cwd) => { forks.push({ id, path, cwd }); }, hookReply: (_id, reply, input) => hookReplies.push({ ...reply, input }), changed: (_id, _request, status, compactError) => statuses.push({ status, compactError }) });
+    forked: (id, path, cwd, settings) => { forks.push({ id, path, cwd, settings }); }, hookReply: (_id, reply, input) => hookReplies.push({ ...reply, input }), changed: (_id, _request, status, compactError) => statuses.push({ status, compactError }) });
   t.after(async () => {
     await control.stop();
     await Promise.all(children.map(child => child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : new Promise<void>(resolve => { child.once("close", () => resolve()); child.kill(); })));
@@ -925,7 +925,7 @@ async function addRewindTranscript(f: Awaited<ReturnType<typeof setup>>, nativeI
 test("Claude rewinds files through the rewind_files control request and keeps the session as loaded as it was", async t => {
   const f = await setup(t);
   const checkpoint = "11111111-2222-4333-8444-555555555555";
-  const first = await f.control.start({ cwd: f.root, prompt: "hello" });
+  const first = await f.control.start({ cwd: f.root, prompt: "hello", model: "sonnet", effort: "high" });
   await first.done;
   const originalPath = await addRewindTranscript(f, first.nativeId);
   const original = await readFile(originalPath, "utf8");
@@ -945,6 +945,7 @@ test("Claude rewinds files through the rewind_files control request and keeps th
   assert.equal(await readFile(originalPath, "utf8"), original, "the original transcript is left untouched");
   const forkPath = f.forks.find(fork => fork.id === rewound.nativeId)?.path;
   assert.ok(forkPath);
+  assert.deepEqual(f.forks.find(fork => fork.id === rewound.nativeId)?.settings, { model: "sonnet", effort: "high" }, "the fork keeps the model, effort and profile of the rewound session");
   const forkRecords = (await readFile(forkPath!, "utf8")).trim().split("\n").map(line => JSON.parse(line));
   assert.ok(forkRecords.some(record => record.uuid === rewindIds.previous));
   assert.ok(forkRecords.some(record => record.uuid === rewindIds.assistant));

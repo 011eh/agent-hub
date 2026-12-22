@@ -101,7 +101,8 @@ export interface ClaudeControlOptions {
   limits?: (rateLimits: Record<string, unknown>) => void;
   lookup?: (nativeId: string) => { cwd?: string; status?: SessionStatus; transcriptPath?: string; controlSettings?: ControlSettings } | undefined;
   refreshTerminal?: (nativeId: string) => Promise<TerminalState | undefined>;
-  forked?: (nativeId: string, transcriptPath: string, cwd: string) => Promise<void> | void;
+  /** `settings` are the rewound session's model, effort, permission mode and profile; the fork keeps running with them. */
+  forked?: (nativeId: string, transcriptPath: string, cwd: string, settings: ControlSettings) => Promise<void> | void;
 }
 
 /** `result.modelUsage[model].contextWindow` of the main model: the init model when listed, else the model with the most input. */
@@ -441,7 +442,7 @@ export class ClaudeControl implements SourceControl {
       }
       await rename(staging, path);
       staging = undefined;
-      await this.options.forked?.(forkId, path, session.request.cwd);
+      await this.options.forked?.(forkId, path, session.request.cwd, controlSettings(session.request));
       return { nativeId: forkId, rewind: { ...rewind, draft: transcript.draft } };
     } finally {
       if (staging) await unlink(staging).catch(() => {});

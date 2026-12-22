@@ -6,7 +6,7 @@ import { agenthubHome } from "../../home.ts";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import type { AgentSource, HubEvent, Page, AccountLimits, ClaudeHealth, SessionContext, SessionMeta, SessionStatus, SessionError, TurnMarker, TurnResult, SourceSettings, PendingApproval, ControlStartRequest, ApprovalAnswers, ApprovalDecision } from "../../model/index.ts";
+import type { AgentSource, HubEvent, Page, AccountLimits, ClaudeHealth, SessionContext, SessionMeta, SessionStatus, SessionError, TurnMarker, TurnResult, SourceSettings, PendingApproval, ControlStartRequest, ControlSettings, ApprovalAnswers, ApprovalDecision } from "../../model/index.ts";
 import type { SourceContext } from "../index.ts";
 import { apiError, boundedRaw, clipped, exportToolOutput, hasConversationContent, interrupted, object, promptHookReply, realPrompt, startsTurn, storedEvent, string, taskNotificationOnly, textContent, transcriptEvents, turnPrompt, userPrompt, toolTitle } from "./mapping.ts";
 import { hasSessionContent } from "../../model/session.ts";
@@ -158,7 +158,7 @@ export class ClaudeSource implements AgentSource {
       lookup: id => {
         const state = this.sessions.get(id);
         return state && { cwd: state.meta.cwd, status: state.meta.status, transcriptPath: state.transcriptPath, controlSettings: state.meta.controlSettings };
-      }, refreshTerminal: id => this.refreshTerminal(id), forked: (id, path, cwd) => this.controlForked(id, path, cwd), approval: (id, approval) => this.controlApproval(id, approval), hookReply: (id, reply, input) => this.controlHookReply(id, reply, input), approvalResolved: (id, requestId, decision, answers, notes) => this.controlApprovalResolved(id, requestId, decision, answers, notes), changed: (id, request, status, compactError, result, compaction) => this.controlChanged(id, request, status, compactError, result, compaction), usage: (id, usage) => this.controlUsage(id, usage), limits: value => this.controlLimits(value) });
+      }, refreshTerminal: id => this.refreshTerminal(id), forked: (id, path, cwd, settings) => this.controlForked(id, path, cwd, settings), approval: (id, approval) => this.controlApproval(id, approval), hookReply: (id, reply, input) => this.controlHookReply(id, reply, input), approvalResolved: (id, requestId, decision, answers, notes) => this.controlApprovalResolved(id, requestId, decision, answers, notes), changed: (id, request, status, compactError, result, compaction) => this.controlChanged(id, request, status, compactError, result, compaction), usage: (id, usage) => this.controlUsage(id, usage), limits: value => this.controlLimits(value) });
     this.control.commands = (cwd, id) => claudeCommands(this.options.homeDir, cwd, this.control.slashCommands(id));
     this.control.defaults = async (cwd, id) => {
       const defaults = await claudeDefaults(this.options.homeDir, this.options.settingsPath, cwd);
@@ -176,12 +176,14 @@ export class ClaudeSource implements AgentSource {
     const next = this.pending.then(() => { if (this.active) work(); });
     this.pending = next.catch(error => { this.lastError = error; });
   }
-  private async controlForked(id: string, path: string, cwd: string): Promise<void> {
+  private async controlForked(id: string, path: string, cwd: string, settings: ControlSettings): Promise<void> {
     const next = this.pending.then(async () => {
       if (!this.active) return;
       await this.tail(path, false, id);
       const state = this.session(id);
       state.meta.cwd ||= cwd;
+      // Without these the fork's next turn starts without the DeepSeek profile and falls back to the default model.
+      state.meta.controlSettings = settings;
       state.meta.status = "idle";
       this.save(state);
       this.upsert?.(state.meta);
