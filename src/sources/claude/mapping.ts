@@ -123,6 +123,12 @@ export function apiError(record: RecordValue, full = false): string | undefined 
   return full ? text : clipped(text, 8_000);
 }
 
+export function syntheticNoResponse(record: RecordValue): boolean {
+  if (record.type !== "assistant" || record.isApiErrorMessage === true) return false;
+  const message = object(record.message);
+  return message.model === "<synthetic>" && textContent(message.content).trim() === "No response requested.";
+}
+
 export function hasConversationContent(record: RecordValue): boolean {
   if (record.isSidechain === true || record.isMeta === true || record.isCompactSummary === true) return false;
   if (apiError(record)) return true;
@@ -185,7 +191,7 @@ export function transcriptEvents(record: RecordValue, launches?: ReadonlyMap<str
   if (type === "system" && record.subtype === "oversized_record") {
     return [{ key: "oversized", body: { type: "other", label: "Claude transcript record exceeds 8 MiB; content omitted" } }];
   }
-  if (apiError(record) || interrupted(record)) return [];
+  if (apiError(record) || interrupted(record) || syntheticNoResponse(record)) return [];
   if (type === "system" && ["compact_boundary", "microcompact_boundary"].includes(string(record.subtype))) {
     const callId = `compaction:${string(record.uuid) || string(record.timestamp) || "boundary"}`;
     const compaction = compactionMetadata(record);
