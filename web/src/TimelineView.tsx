@@ -28,6 +28,7 @@ import { compactionBlocks } from "./compaction";
 import { hasVisibleText } from "../../src/model/session.ts";
 import { timelineMotionStateFor, unseenTimelineRowKeys } from "./timelineMotion";
 import { composerImages } from "./sessionSends";
+import { insertEchoesAtSendBoundary } from "./echoOrder";
 
 const RowContent = memo(
   function RowContent({
@@ -308,7 +309,7 @@ export function TimelineView({
   const scrollFrame = useRef(0);
   const groupedRows = useMemo(
     () => {
-      const blocks = presentedBlocks.filter(block => catalog.sourcesReady || block.k !== "status" || !blockFailure(block)).map(block => {
+      let blocks = presentedBlocks.filter(block => catalog.sourcesReady || block.k !== "status" || !blockFailure(block)).map(block => {
         if (block.k !== "msg") return block;
         const images = block.images?.length ? block.images : block.key === firstPrompt?.key ? composerImages(initialTokens, { sessionId: id }) : delivery?.rowImages.get(block.key);
         const files = block.files?.length ? block.files : block.key === firstPrompt?.key
@@ -318,7 +319,7 @@ export function TimelineView({
       if (pendingPrompt) blocks.unshift({ k: "msg", role: "user", streaming: false, key: initialKey, seq: 0, ts: tasks.session?.startedAt ?? tasks.session?.updatedAt ?? new Date().toISOString(),
         text: initialPrompt, images: composerImages(initialTokens, { sessionId: id }),
         files: initialTokens.flatMap(token => token.item?.type === "file" ? [{ name: token.item.name, path: token.item.path }] : []) });
-      if (delivery?.echoes.length) blocks.push(...delivery.echoes);
+      if (delivery?.echoes.length) blocks = insertEchoesAtSendBoundary(blocks, delivery.echoes);
       const failure = tasks.session?.lastError;
       if (catalog.sourcesReady && data.settled && tasks.session?.status === "error" && failure &&
           !blocks.some(block => { const recorded = blockFailure(block); return recorded && sameFailure(recorded, failure); })) {
