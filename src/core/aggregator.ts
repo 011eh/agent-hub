@@ -3,13 +3,18 @@ import { HubStore, eventCursor, pageLimit } from "./store.ts";
 import { PeerManager, PeerUnavailable } from "../lan/peers.ts";
 import { hostname } from "node:os";
 import type { JobRunner } from "./jobs.ts";
+import type { TaskSubscriptions } from "./subscriptions.ts";
 import type { DeviceInfo } from "./device.ts";
 import { publicSession } from "../model/tasks.ts";
 import type { ExportContent } from "./session-export.ts";
 
+/** What an MCP client says about the session behind a tool call. */
+export interface McpCaller { codexThreadId?: string; claudeToolUseId?: string }
+
 // HTTP and MCP use the same local/peer lookup and paging rules.
 export class HubAggregator {
   readonly jobs?: JobRunner;
+  subscriptions?: TaskSubscriptions;
   private store: HubStore;
   private peers: PeerManager;
   private machine: string;
@@ -79,6 +84,16 @@ export class HubAggregator {
     if (found.length === 1) return found[0];
   }
 
+  /** Local session behind an MCP request. Codex names its thread; Claude only names the tool call, matched through its events. */
+  async callerSession(caller: McpCaller): Promise<string | undefined> {
+    const id = caller.codexThreadId ? `${this.machine}:codex:${caller.codexThreadId}`
+      : caller.claudeToolUseId ? await this.store.mcpUsage.waitForCaller(caller.claudeToolUseId) : undefined;
+    return id && this.store.sessions.has(id) ? id : undefined;
+  }
+
+  sessionParent(id: string): string | undefined { return this.store.sessions.get(id)?.parentSessionId; }
+  sessionCwd(id: string): string | undefined { return this.store.sessions.get(id)?.cwd || undefined; }
+
   async resolveSessionId(id: string): Promise<string> {
     if (this.store.sessions.has(id) || this.peers.owns(id)) return id;
     const suffix = `:${id}`;
@@ -94,6 +109,8 @@ export class HubAggregator {
   }
 
   isPeerSession(id: string): boolean { return !this.store.sessions.has(id) && this.peers.owns(id); }
+
+  hasJob(id: string): boolean { return !!this.store.getJob(id); }
 
   peerJobs(state?: string): Job[] { return this.peers.jobs(state); }
 

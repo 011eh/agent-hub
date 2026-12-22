@@ -12,6 +12,7 @@ import { HubStore } from "../src/core/store.ts";
 import { HubHttpServer } from "../src/http/server.ts";
 import { FakeSource } from "../src/sources/fake/index.ts";
 import { config } from "./helpers.ts";
+import { mcpCaller } from "../src/mcp/server.ts";
 import { McpCallLog, McpSessionUsage, RingLogger } from "../src/core/observability.ts";
 
 async function connect(t: TestContext, url: string, headers?: Record<string, string>) {
@@ -59,7 +60,7 @@ test("MCP HTTP initializes, lists and executes all tools with paging and bounded
   t.after(() => hub.close());
   const client = await connect(t, hub.url);
   const tools = (await client.listTools()).tools;
-  assert.deepEqual(tools.map(tool => tool.name).sort(), ["cancel_job", "close_session", "dispatch", "get_job", "get_resume_context", "get_session", "get_session_tree", "list_sessions", "tail_output", "wait_for"]);
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ["cancel_job", "close_session", "dispatch", "get_job", "get_resume_context", "get_session", "get_session_tree", "list_sessions", "subscribe", "tail_output", "wait_for"]);
   const instructions = client.getInstructions() ?? "";
   assert.ok(Buffer.byteLength(instructions) <= 2560);
   for (const usage of ["get_resume_context", "get_session_tree", "dispatch", "get_job", "wait_for", "hub-dispatch.mjs", "Use your judgment whether to set interrupt:true"]) assert.ok(instructions.includes(usage), `instructions mention ${usage}`);
@@ -544,6 +545,39 @@ test("MCP dispatch links concurrent similar prompts after late truncated Claude 
   assert.deepEqual(results.map(result => JSON.parse(result).state), Array(5).fill("queued"));
   for (const prompt of prompts) assert.equal(dispatchedInputs.find(job => job.prompt === prompt)?.parentSessionId, parentA);
   assert.equal(dispatchedInputs.find(job => job.prompt === ambiguousPrompt)?.parentSessionId, undefined);
+});
+
+test("MCP dispatch identifies Claude by tool use id and Codex by thread, and defaults cwd to the caller's", async () => {
+  const usage = new McpSessionUsage();
+  const claude = "local:claude:caller", codex = "local:codex:thread-1", child = "local:codex:child";
+  const store = { mcpUsage: usage, sessions: new Map([[claude, { sessionId: claude, cwd: "D:/claude" }], [codex, { sessionId: codex, cwd: "D:/codex" }],
+    [child, { sessionId: child, parentSessionId: "local:claude:other" }]]) };
+  const inputs: Record<string, unknown>[] = [];
+  const jobs = { dispatchChecked: async (input: unknown) => { inputs.push(input as Record<string, unknown>); return { id: "job", state: "queued" }; } };
+  const hub = Object.assign(Object.create(HubAggregator.prototype), { store, jobs, machine: "local", peers: { owns: () => false } }) as HubAggregator;
+  const tools = new HubTools(hub);
+  // Metadata as sent by claude-code 2.1.354 and codex 0.178.0.
+  const fromClaude = mcpCaller({ "claudecode/toolUseId": "toolu_1", progressToken: 2 });
+  const fromCodex = mcpCaller({ callId: "exec-1", threadId: "thread-1", "x-codex-turn-metadata": { session_id: "root", thread_id: "thread-1" } });
+  assert.deepEqual(fromCodex, { codexThreadId: "thread-1", claudeToolUseId: undefined });
+  assert.deepEqual(mcpCaller({ threadId: "unrelated" }), { codexThreadId: undefined, claudeToolUseId: undefined });
+
+  const waiting = tools.dispatch({ kind: "codex", prompt: "same prompt" }, fromClaude);
+  const observe = (sessionId: string, callId: string) => usage.observe({ type: "tool_call", sessionId, seq: 1, ts: new Date().toISOString(), callId, name: "mcp__agent-hub__dispatch", input: { prompt: "same prompt" } });
+  observe("local:claude:lookalike", "toolu_2");
+  observe(claude, "toolu_1");
+  assert.deepEqual(JSON.parse(await waiting), { id: "job", state: "queued", cwd: "D:/claude" });
+  assert.deepEqual(inputs.at(-1), { kind: "codex", prompt: "same prompt", parentSessionId: claude, cwd: "D:/claude" });
+
+  assert.equal(JSON.parse(await tools.dispatch({ kind: "claude", prompt: "x", cwd: "D:/elsewhere" }, fromCodex)).cwd, undefined);
+  assert.deepEqual(inputs.at(-1), { kind: "claude", prompt: "x", cwd: "D:/elsewhere", parentSessionId: codex });
+  await tools.dispatch({ kind: "claude", prompt: "x", parentSessionId: claude }, fromCodex);
+  assert.deepEqual([inputs.at(-1)!.parentSessionId, inputs.at(-1)!.cwd], [claude, "D:/codex"]);
+  await tools.dispatch({ sessionId: child, prompt: "next" }, fromCodex);
+  assert.deepEqual(inputs.at(-1), { sessionId: child, prompt: "next" });
+  await tools.dispatch({ sessionId: codex, prompt: "self" }, fromCodex);
+  assert.equal(inputs.at(-1)!.parentSessionId, undefined);
+  await assert.rejects(tools.dispatch({ kind: "claude", prompt: "x" }, { codexThreadId: "unknown" }), /cwd is required/);
 });
 
 test("MCP dispatch forwards interrupt to the job runner and rejects it without a sessionId", async t => {

@@ -9,6 +9,7 @@ import { activeJob, composerDisabledReason, inputItemToken, loadDraft, queuedSes
 import type { ComposerToken } from "./controlState";
 import { awaitingNativeInputConfirmation, canPromoteInput, canRecallInput, immediateInput, matchSendJob, nativeQueuedInput, pendingUserMessages, restoreSessionSends, type PendingSend } from "./sessionSends";
 import { attachmentText as a, composerText as c, controlText as t, dateLocale, labels, systemText, text } from "./strings";
+import { CollapseBelow } from "./CollapseBelow";
 import { Icon } from "./icons";
 import { KindIcon } from "./brandIcons";
 import { duration, exactTime, newClientId } from "./utils";
@@ -262,19 +263,20 @@ function DeliveryProvider({ session, allowed, online, local, remoteAllowed, mode
   </ControlContext.Provider>;
 }
 
-export function ApprovalActions({ requestId, shortcuts = false, blockAccept = false }: { requestId?: string; shortcuts?: boolean; blockAccept?: boolean }) {
+export function ApprovalActions({ requestId, shortcuts = false, blockAccept = false, trailing }: { requestId?: string; shortcuts?: boolean; blockAccept?: boolean; trailing?: ReactNode }) {
   const control = useContext(ApprovalContext);
   const pending = control?.session.pendingApprovals?.find(approval => approval.requestId === requestId);
   if (!control?.allowed || !pending || control.answered.has(pending.requestId)) return null;
   if (pending.questions) return <QuestionForm requestId={pending.requestId} questions={pending.questions} options={pending.options} />;
-  return <>
+  return <div className="approval-footer">
     <div className="approval-actions" role="group" aria-label={t.approvalRequest}>
       {pending.options.map(decision => <button key={decision} type="button" className={`approval-action approval-${decision}`}
         disabled={!control.online || control.session.stale || control.answering.has(pending.requestId) || blockAccept && (decision === "accept" || decision === "accept_session")}
         onClick={() => void control.respond(pending.requestId, decision)}>{t[decision]}{shortcuts && decision !== "cancel" ? <kbd>{decision === "accept" ? "Y" : decision === "accept_session" ? "A" : "N"}</kbd> : null}</button>)}
+      {trailing}
     </div>
     {control.errors[pending.requestId] ? <div className="inline-error" role="status">{control.errors[pending.requestId]}</div> : null}
-  </>;
+  </div>;
 }
 
 interface QuestionChoice { labels: string[]; other: string; notes?: string }
@@ -344,13 +346,15 @@ function QuestionForm({ requestId, questions, options, onRespond, disabledReason
           onChange={event => { const notes = event.currentTarget.value; update(index, value => ({ ...value, notes })); }} />
       </fieldset>;
     })}
-    <div className="approval-actions" role="group" aria-label={t.approvalRequest}>
-      <button type="submit" className="approval-action approval-accept" disabled={disabled || !complete}>{t.submitAnswers}</button>
-      {options.filter(decision => decision === "decline" || decision === "cancel").map(decision => <button key={decision} type="button" className={`approval-action approval-${decision}`} disabled={disabled}
-        onClick={() => void respond(requestId, decision)}>{decision === "decline" ? t.skipQuestions : cancelLabel ?? t[decision]}</button>)}
+    <div className="approval-footer">
+      <div className="approval-actions" role="group" aria-label={t.approvalRequest}>
+        <button type="submit" className="approval-action approval-accept" disabled={disabled || !complete}>{t.submitAnswers}</button>
+        {options.filter(decision => decision === "decline" || decision === "cancel").map(decision => <button key={decision} type="button" className={`approval-action approval-${decision}`} disabled={disabled}
+          onClick={() => void respond(requestId, decision)}>{decision === "decline" ? t.skipQuestions : cancelLabel ?? t[decision]}</button>)}
+      </div>
+      {control.errors[requestId] ? <div className="inline-error" role="status">{control.errors[requestId]}</div> : null}
+      {disabledReason ? <p role="status">{disabledReason}</p> : null}
     </div>
-    {control.errors[requestId] ? <div className="inline-error" role="status">{control.errors[requestId]}</div> : null}
-    {disabledReason ? <p role="status">{disabledReason}</p> : null}
   </form>;
 }
 
@@ -373,13 +377,13 @@ export function ApprovalRequest({ requestId, value, details, readOnly, resolved,
         {notes?.[question] ? <p><span className="approval-answer-label">{t.questionNotes}</span> {notes[question]}</p> : null}
         {resolved && decision === "accept" && !answers?.[question] && !notes?.[question] ? <p>{t.questionUnanswered}</p> : null}
       </div>) : <p>{value}</p>}
-      {details ? <details className="approval-details"><summary>{text.more}<Icon name="chevronRight" size={13} /></summary><pre>{details}</pre></details> : null}
+      {details ? <details className="approval-details"><summary>{text.more}<Icon name="chevronRight" size={13} /></summary><pre>{details}</pre><CollapseBelow /></details> : null}
     </article>;
   }
   return <article className="timeline-block approval">
     <div className="approval-heading"><strong><Icon name="alert" size={14} /> {resolved ? t.approvalEnded : readOnly ? text.waiting : control?.allowed ? labels.waiting : text.waiting}</strong>{children}</div>
     <p>{value}</p>
-    {details ? <details className="approval-details"><summary>{text.more}<Icon name="chevronRight" size={13} /></summary><pre>{details}</pre></details> : null}
+    {details ? <details className="approval-details"><summary>{text.more}<Icon name="chevronRight" size={13} /></summary><pre>{details}</pre><CollapseBelow /></details> : null}
     {!readOnly ? <ApprovalActions requestId={requestId} /> : null}
   </article>;
 }
@@ -484,13 +488,17 @@ function DockedApproval({ requestId, value, details, asks }: { requestId: string
     observer.observe(element);
     return () => observer.disconnect();
   }, [value]);
-  return <article className="control-approval" tabIndex={0}>
+  const card = useRef<HTMLElement>(null);
+  // While expanded, Collapse sits in the sticky footer with the decisions. Questions keep it above their form.
+  const toggle = expanded && !asks ? null : <button type="button" className="text-button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? text.collapse : text.more}</button>;
+  const collapse = expanded && !asks ? <button type="button" className="text-button approval-collapse" aria-expanded onClick={() => { setExpanded(false); card.current?.focus({ preventScroll: true }); }}>{text.collapse}</button> : null;
+  return <article ref={card} className="control-approval" tabIndex={0}>
     <div className="approval-title"><Icon name="alert" /><p ref={body} className={expanded ? "" : "approval-clamped"}>{asks ? t.questionsTitle : value}</p></div>
     {details ? <>
-      <button type="button" className="text-button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? text.collapse : text.more}</button>
+      {toggle}
       {expanded ? <pre className="approval-details-content">{details}</pre> : null}
-    </> : long && !asks ? <button type="button" className="text-button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? text.collapse : text.more}</button> : null}
-    <ApprovalActions requestId={requestId} shortcuts />
+    </> : long && !asks ? toggle : null}
+    <ApprovalActions requestId={requestId} shortcuts trailing={collapse} />
   </article>;
 }
 

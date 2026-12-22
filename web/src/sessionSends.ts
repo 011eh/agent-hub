@@ -3,7 +3,7 @@ import type { Job } from "./model.ts";
 import { clip, withoutFileMentions, type Block } from "./timeline.ts";
 import { isCompactionJob } from "./compaction.ts";
 import { clip as codexClip, MAX_TEXT } from "../../src/sources/codex/text.ts";
-import { hasVisibleText } from "../../src/model/session.ts";
+import { hasVisibleText, prefixedPrompt } from "../../src/model/session.ts";
 
 export interface PendingSend {
   id: string;
@@ -154,9 +154,20 @@ export function messageAttachments({ text, files = [], images = [], tokens = [],
   return { files: attachments, images: previews };
 }
 
-function inputFiles({ job, send }: Input, includeSkills = false) {
-  const items = job.items ?? send?.tokens.flatMap(token => token.item ? [token.item] : []) ?? [];
+function inputItems({ job, send }: Input) {
+  return job.items ?? send?.tokens.flatMap(token => token.item ? [token.item] : []) ?? [];
+}
+
+function inputFiles(input: Input, includeSkills = false) {
+  const items = inputItems(input);
   return items.flatMap(item => item.type === "file" || includeSkills && item.type === "skill" ? [{ name: item.name, path: item.path }] : []);
+}
+
+// The transcript records command and skill prefixes that the typed prompt does not carry.
+// File mentions are left out: matchesInputText compares files separately.
+function sentText(members: Input[]) {
+  return prefixedPrompt(members.map(({ job }) => job.prompt).join("\n\n"),
+    members.flatMap(inputItems).filter(item => item.type !== "file"), members[0]!.job.kind === "claude").trim();
 }
 
 // Claude stores a slash command's name and arguments apart, so the whitespace typed between them
@@ -217,16 +228,16 @@ export function pendingUserMessages(sends: PendingSend[], jobs: Job[], blocks: B
     members.some(member => composerImages(member.send?.tokens ?? [], { ...member.job,
       jobId: member.send?.jobId ?? (member.send ? undefined : member.job.id), clientRequestId: member.job.clientRequestId ?? member.send?.id }).length > 0);
   const claimed = new Set<string>();
-  function record(members: Input[], message: UserMessage) {
-    claimed.add(message.key);
+  function record(members: Input[], message: UserMessage, shared = false) {
+    if (!shared) claimed.add(message.key);
     for (const { job } of members) delivered.add(job.id);
     const send = members.find(member => member.send)?.send;
-    if (send) rowKeys.set(message.key, `send:${send.id}`);
+    if (send && !rowKeys.has(message.key)) rowKeys.set(message.key, `send:${send.id}`);
     const images = members.flatMap(member => composerImages(member.send?.tokens ?? [], { ...member.job,
       jobId: member.send?.jobId ?? (member.send ? undefined : member.job.id), clientRequestId: member.job.clientRequestId ?? member.send?.id }));
-    if (images.length) rowImages.set(message.key, images);
+    if (images.length) rowImages.set(message.key, [...rowImages.get(message.key) ?? [], ...images]);
     const files = members.flatMap(member => inputFiles(member, true));
-    if (files.length) rowFiles.set(message.key, files);
+    if (files.length) rowFiles.set(message.key, [...rowFiles.get(message.key) ?? [], ...files]);
   }
   // Claude transcript item IDs have the native input UUID followed by a content-block suffix.
   // Reserve those matches before matching generic or older messages with the same text.
@@ -237,10 +248,15 @@ export function pendingUserMessages(sends: PendingSend[], jobs: Job[], blocks: B
     const entry = messages.filter(block => (block.key === key || block.key.startsWith(key + ":")) && !claimed.has(block.key) && canRender(block, members));
     // Claude merges queued prompts into one transcript entry named after one of them. Claim the block that
     // carries this input's own text, so the other merged inputs can still find theirs.
-    const prompt = clip(members.map(({ job }) => job.prompt).join("\n\n").trim());
+    const prompt = clip(sentText(members));
     const files = members.flatMap(input => inputFiles(input));
     const message = entry.find(block => matchesInputText(block, prompt, files)) ?? entry[0];
-    if (message) record(members, message);
+    if (message) { record(members, message); continue; }
+    // The merged entry lists its other inputs. Their text can be part of a single block, which its own input claims.
+    const merged = messages.filter(block => block.mergedInputs?.includes(uuid));
+    const own = merged.find(block => !claimed.has(block.key) && matchesInputText(block, prompt, files));
+    if (own) record(members, own);
+    else if (merged.length) record(members, merged[0]!, true);
   }
   // The entry a merged flush writes is named after one queued input's UUID; its other blocks belong to sibling inputs.
   const queuedUuids = new Set(ordered.flatMap(({ job }) => job.forwardedInput?.uuid ? [job.forwardedInput.uuid] : []));
@@ -274,7 +290,7 @@ export function pendingUserMessages(sends: PendingSend[], jobs: Job[], blocks: B
   const truncated: { members: Input[]; prompt: string }[] = [];
   for (const members of candidates) {
     if (members.some(({ job }) => delivered.has(job.id))) continue;
-    const prompt = members.map(({ job }) => job.prompt).join("\n\n").trim();
+    const prompt = sentText(members);
     if (!matchText(members, clip(prompt)) && members[0]!.job.kind === "codex" && prompt.length > MAX_TEXT) {
       truncated.push({ members, prompt: codexClip(prompt) });
     }

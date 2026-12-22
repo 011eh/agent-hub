@@ -2,14 +2,16 @@ import { memo, useEffect, useRef, useState } from "react";
 import type { Block } from "./timeline";
 import type { BlockViewState, LayoutChange } from "./components";
 import { Markdown, Timestamp } from "./components";
+import { CollapseBelow } from "./CollapseBelow";
 import { Icon, Spinner } from "./icons";
 import { attachmentText as a, dateLocale, text } from "./strings";
 import { duration, formatSeconds, readableError } from "./utils";
 
-export const CompactionRow = memo(function CompactionRow({ block, views, onLayoutChange }: {
+export const CompactionRow = memo(function CompactionRow({ block, views, onLayoutChange, onOpenFile }: {
   block: Extract<Block, { k: "tool" }>;
   views: Map<string, BlockViewState>;
   onLayoutChange: LayoutChange;
+  onOpenFile?: (path: string, line?: number) => void;
 }) {
   const [open, setOpen] = useState(() => views.get(block.key)?.open ?? false);
   const [now, setNow] = useState(Date.now);
@@ -19,7 +21,9 @@ export const CompactionRow = memo(function CompactionRow({ block, views, onLayou
   const result = block.compaction;
   const summary = typeof result?.summary === "string" ? result.summary.trim() : "";
   const command = block.compactionCommand;
-  const expandable = Boolean(summary || command);
+  const files = result?.references?.filter(reference => reference.kind === "file") ?? [];
+  const skills = result?.references?.filter(reference => reference.kind === "skill") ?? [];
+  const expandable = Boolean(summary || command || files.length || skills.length);
   useEffect(() => {
     if (!running) return;
     setNow(Date.now());
@@ -54,14 +58,23 @@ export const CompactionRow = memo(function CompactionRow({ block, views, onLayou
       setOpen(!open);
     }}>{header}</button> : <div className="block-toggle compaction-heading" role="status" aria-atomic="true">{header}</div>}
     {failed && block.output.trim() ? <p className="compaction-error">{readableError(block.output)}</p> : null}
-    {open && expandable ? <div className="compaction-summary">
+    {open && expandable ? <><div className="compaction-summary">
       {command ? <div className="compaction-command">
         <span>{text.activityKinds.command}</span>
         <pre className="injected-text">{command.invocation}</pre>
         {command.context ? <pre className="injected-text">{command.context}</pre> : null}
         {command.output ? <><span>{text.output}</span><pre className="injected-text">{command.output}</pre></> : null}
       </div> : null}
+      {files.length || skills.length ? <ul className="compaction-references" aria-label={text.compactReferences}>
+        {files.map(file => <li key={file.path ?? file.name}>
+          <span>{file.lines === undefined ? text.compactFileReferenced : text.compactFileRead}</span>
+          {file.path && onOpenFile ? <button type="button" title={file.path} aria-label={`${text.fileOpenPreview}: ${file.path}`} onClick={() => onOpenFile(file.path!)}>{file.name}</button>
+            : <span title={file.path}>{file.name}</span>}
+          {file.lines === undefined ? null : <span>({text.compactFileLines.replace("{n}", file.lines.toLocaleString(dateLocale))})</span>}
+        </li>)}
+        {skills.length ? <li><span>{text.compactSkills}</span><span>{skills.map(skill => skill.name).join(", ")}</span></li> : null}
+      </ul> : null}
       {summary ? <Markdown value={summary} /> : null}
-    </div> : null}
+    </div><CollapseBelow /></> : null}
   </article>;
 });

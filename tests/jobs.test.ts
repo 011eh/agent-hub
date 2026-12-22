@@ -2014,6 +2014,51 @@ test("a finished child job reports its result directly to an idle parent session
   await waitJob(store, report.id);
 });
 
+function lateDispatch(store: HubStore, parentId: string, callId: string, jobId: string, status: "completed" | "failed" = "completed", escaped = false) {
+  const ts = new Date().toISOString();
+  const text = JSON.stringify({ id: jobId, state: "running" });
+  store.append({ sessionId: parentId, seq: 1, ts, type: "tool_call", callId, name: "mcp__agenthub__dispatch", input: { prompt: "child work" } });
+  store.append({ sessionId: parentId, seq: 2, ts, type: "tool_call_update", callId, status, output: escaped ? JSON.stringify({ content: [{ type: "text", text }] }) : text });
+}
+
+test("a dispatch result links a running job to its caller and its completion is reported", async t => {
+  const { source, store, runner } = fixture(t);
+  const parentId = "local:codex:session:late-caller";
+  store.upsertSession({ sessionId: parentId, machine: "local", kind: "codex", nativeId: "session:late-caller", status: "idle", capabilities: source.capabilities });
+  const child = runner.dispatch(request("child work"));
+  const childId = (await waitJob(store, child.id, job => !!job.sessionId)).sessionId!;
+  store.upsertSession({ sessionId: childId, machine: "local", kind: "codex", nativeId: childId.slice("local:codex:".length), status: "running", capabilities: source.capabilities });
+  lateDispatch(store, parentId, "denied", child.id, "failed");
+  assert.equal(store.getJob(child.id)?.parentSessionId, undefined);
+  lateDispatch(store, parentId, "call", child.id, "completed", true);
+  assert.equal(store.getJob(child.id)?.parentSessionId, parentId);
+  assert.equal(store.sessions.get(childId)?.parentSessionId, parentId);
+  lateDispatch(store, "local:codex:session:late-caller", "again", child.id);
+  source.complete(childId.slice("local:codex:".length), { outcome: "completed", finalText: "late child result" });
+  const completed = await waitJob(store, child.id);
+  assert.equal(completed.parentSessionId, parentId);
+  assert.equal(store.getJob(child.id)?.parentReportState, "direct");
+  assert.equal(store.listJobs().filter(job => job.reportForJobId === child.id).length, 1);
+});
+
+test("a dispatch result links finished jobs, reports only recent ones and keeps an existing parent", async t => {
+  const { source, store } = fixture(t);
+  const parentId = "local:codex:session:late-finished";
+  store.upsertSession({ sessionId: parentId, machine: "local", kind: "codex", nativeId: "session:late-finished", status: "idle", capabilities: source.capabilities });
+  const save = (id: string, age: number, parentSessionId?: string) => {
+    const at = new Date(Date.now() - age).toISOString();
+    store.saveJob({ id, kind: "codex", state: "completed", prompt: "child work", cwd: process.cwd(), attempts: 1, createdAt: at, endedAt: at,
+      exitCode: 0, finalText: "done", sessionId: `local:codex:${id}`, ...(parentSessionId ? { parentSessionId } : {}) });
+  };
+  const [recent, old, owned] = [1, 2, 3].map(n => `00000000-0000-4000-8000-00000000000${n}`) as [string, string, string];
+  save(recent, 1000); save(old, 24 * 60 * 60_000); save(owned, 1000, "local:codex:other");
+  for (const id of [recent, old, owned]) lateDispatch(store, parentId, id, id);
+  await waitForCondition(() => store.getJob(recent)?.parentReportState === "direct");
+  assert.equal(store.getJob(old)?.parentSessionId, parentId);
+  assert.equal(store.getJob(old)?.parentReportState, undefined);
+  assert.equal(store.getJob(owned)?.parentSessionId, "local:codex:other");
+});
+
 test("a finished child job waits in the parent's queue while the parent is busy", async t => {
   const { source, store, runner } = fixture(t);
   const parentId = "local:codex:session:busy-parent";

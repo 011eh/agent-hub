@@ -27,6 +27,8 @@ export type Block = Base &
         files?: { name: string; path: string }[];
         questions?: ApprovalQuestion[];
         delivery?: "async";
+        /** UUIDs of other queued inputs Claude merged into this message. */
+        mergedInputs?: string[];
         answers?: ApprovalAnswers;
         questionRequestId?: string;
         questionDecision?: "cancel";
@@ -217,6 +219,7 @@ export function applyEvents(
           files: event.files?.length ? event.files : previous?.k === "msg" ? previous.files : undefined,
           questions: event.questions ?? (previous?.k === "msg" ? previous.questions : undefined),
           delivery: event.delivery ?? (event.questions?.length ? "async" : previous?.k === "msg" ? previous.delivery : undefined),
+          mergedInputs: event.mergedInputs ?? (previous?.k === "msg" ? previous.mergedInputs : undefined),
           questionRequestId,
           questionDecision: event.questions?.length ? questionResolution && event.ts <= questionResolution.ts ? questionResolution.decision : undefined
             : previous?.k === "msg" ? previous.questionDecision : undefined,
@@ -722,5 +725,7 @@ export function isCompaction(block: Block): block is Extract<Block, { k: "tool" 
 function mergeCompaction(previous?: ContextCompaction, next?: ContextCompaction): ContextCompaction | undefined {
   if (!next) return previous;
   const mergedCallIds = [...new Set([...(previous?.mergedCallIds ?? []), ...(next.mergedCallIds ?? [])])];
-  return { ...previous, ...next, ...(mergedCallIds.length ? { mergedCallIds } : {}) };
+  const references = [...new Map([...(previous?.references ?? []), ...(next.references ?? [])]
+    .map(reference => [`${reference.kind}:${reference.path ?? reference.name}`, reference])).values()];
+  return { ...previous, ...next, ...(mergedCallIds.length ? { mergedCallIds } : {}), ...(references.length ? { references } : {}) };
 }

@@ -143,7 +143,7 @@ test("a legacy peer cursor and overlapping event pages still reach the beginning
   assert.deepEqual(hub.requests, [Number.MAX_SAFE_INTEGER, 90, 40]);
 });
 
-test("reconnect recovers an omitted user message before a later live reply", { timeout: 30000 }, async t => {
+test("live sequence gaps recover an omitted user message before a later reply", { timeout: 30000 }, async t => {
   const hub = await historyFixture(t, { records: [{ type: "message", role: "user", text: "Initial prompt" }] });
   const reconnect = hub.page.getByRole("button", { name: /已连接.*点击重连/ });
   const initialFill = hub.page.waitForResponse(response => new URL(response.url()).searchParams.get("since") === "1" && response.url().includes("/events?"));
@@ -160,11 +160,13 @@ test("reconnect recovers an omitted user message before a later live reply", { t
   append("assistant", "Initial reply");
   await expect(hub.page.getByText("Initial reply", { exact: true })).toBeVisible();
   append("user", "Recover this prompt", false);
+  const gapFill = hub.page.waitForRequest(request => {
+    const url = new URL(request.url());
+    return url.pathname.endsWith("/events") && url.searchParams.get("since") === "2";
+  });
   append("assistant", "Later live reply");
+  await gapFill;
   await expect(hub.page.getByText("Later live reply", { exact: true })).toBeVisible();
-  await expect(hub.page.getByText("Recover this prompt", { exact: true })).toHaveCount(0);
-
-  await reconnect.click();
   await expect(hub.page.getByText("Recover this prompt", { exact: true })).toBeVisible();
   const messages = hub.page.locator(".timeline-scroll article p");
   await expect(messages).toHaveText(["Initial prompt", "Initial reply", "Recover this prompt", "Later live reply"]);

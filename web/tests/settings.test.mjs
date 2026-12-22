@@ -140,6 +140,9 @@ test("settings tab saves a label and a collapse pattern and the sidebar updates 
     await page.getByLabel("收起的目录", { exact: true }).fill("**/beta\n");
     await page.getByLabel("更早目录的时限", { exact: true }).fill("3");
     await page.getByLabel("每个目录的会话数", { exact: true }).fill("1");
+    const reportWindow = page.getByLabel("自动回报时限", { exact: true });
+    assert.equal(await reportWindow.inputValue(), "30");
+    await reportWindow.fill("45");
     const collapseInactive = page.getByRole("checkbox", { name: "默认收起不活跃目录", exact: true });
     assert.equal(await collapseInactive.isChecked(), true);
     await collapseInactive.uncheck();
@@ -167,6 +170,7 @@ test("settings tab saves a label and a collapse pattern and the sidebar updates 
     assert.deepEqual(saved.directoryFilters.collapse, ["**/beta"]);
     assert.equal(saved.olderAfterDays, 3);
     assert.equal(saved.directorySessionLimit, 1);
+    assert.deepEqual(saved.dispatch, { directReportMinutes: 45 });
     assert.equal(saved.collapseInactiveDirectories, false);
     assert.deepEqual(saved.extra, { keep: true });
     assert.equal(await save.isDisabled(), true);
@@ -209,7 +213,7 @@ test("browser preferences stay separate from machine drafts and the dirty save b
     assert.equal(await local.locator("#settings-machine-label").count(), 0);
     for (const heading of ["Machine appearance", "Session list", "Security and nodes"]) assert.equal(await page.getByRole("heading", { name: heading, exact: true }).count(), 1);
     const sectionNav = page.locator(".settings-sections-nav");
-    assert.deepEqual(await sectionNav.locator("button").allTextContents(), ["Machine appearance", "Session list", "Security and nodes", "Read-only information", "This browser"]);
+    assert.deepEqual(await sectionNav.locator("button").allTextContents(), ["Machine appearance", "Session list", "Task reports", "Security and nodes", "Read-only information", "This browser"]);
     assert.equal(await sectionNav.getByRole("button", { name: "Machine appearance", exact: true }).getAttribute("aria-current"), "location");
     assert.equal(await sectionNav.evaluate(element => element.scrollWidth > element.clientWidth), false);
     assert.equal(await page.locator(".settings-local-preference-row").evaluateAll(elements => elements.some(element => element.scrollWidth > element.clientWidth)), false);
@@ -304,6 +308,30 @@ test("settings tab uses English strings and shows validation errors", { timeout:
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     assert.deepEqual(errors, []);
   } finally { await context.close(); await browser.close(); await hub.close(); }
+});
+
+test("the automatic report window rejects invalid values, saves and keeps other dispatch settings", { timeout: 60000 }, async t => {
+  const hub = await fixture(undefined, { dispatch: { retry: 2 } });
+  t.after(() => hub.close());
+  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ locale: "en-US" });
+  await page.goto(`${hub.url}/#/system/settings`);
+  const field = page.getByLabel("Automatic report window", { exact: true });
+  const save = page.getByRole("button", { name: "Save", exact: true });
+  await field.waitFor();
+  assert.equal(await field.inputValue(), "30");
+  await field.fill("0");
+  await save.click();
+  await page.getByText("Must be a whole number of at least 1", { exact: true }).waitFor();
+  assert.equal(await field.getAttribute("aria-invalid"), "true");
+  await field.fill("45");
+  await save.click();
+  await page.getByRole("status").filter({ hasText: "Saved and applied" }).waitFor();
+  assert.deepEqual(JSON.parse(await readFile(hub.configPath, "utf8")).dispatch, { retry: 2, directReportMinutes: 45 });
+  await page.reload();
+  await field.waitFor();
+  assert.equal(await field.inputValue(), "45");
 });
 
 /** A peer that accepts connections and never answers, so every request times out. */

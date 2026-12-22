@@ -6,11 +6,11 @@ import { agenthubHome } from "../../home.ts";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import type { AgentSource, HubEvent, Page, AccountLimits, ClaudeHealth, SessionContext, SessionMeta, SessionStatus, SessionError, TurnMarker, TurnResult, SourceSettings, PendingApproval, ControlStartRequest, ControlSettings, ApprovalAnswers, ApprovalDecision } from "../../model/index.ts";
+import type { AgentSource, CompactionReference, HubEvent, Page, AccountLimits, ClaudeHealth, SessionContext, SessionMeta, SessionStatus, SessionError, TurnMarker, TurnResult, SourceSettings, PendingApproval, ControlStartRequest, ControlSettings, ApprovalAnswers, ApprovalDecision } from "../../model/index.ts";
 import type { SourceContext } from "../index.ts";
-import { apiError, boundedRaw, clipped, exportToolOutput, hasConversationContent, interrupted, object, promptHookReply, realPrompt, startsTurn, storedEvent, string, taskNotificationOnly, textContent, transcriptEvents, turnPrompt, userPrompt, toolTitle } from "./mapping.ts";
+import { apiError, boundedRaw, clipped, compactionReferences, exportToolOutput, followCompaction, hasConversationContent, inCompaction, interrupted, object, promptHookReply, realPrompt, startsTurn, storedEvent, string, taskNotificationOnly, textContent, transcriptEvents, turnPrompt, userPrompt, toolTitle } from "./mapping.ts";
 import { hasSessionContent } from "../../model/session.ts";
-import type { EventBody, RecordValue } from "./mapping.ts";
+import type { CompactionChain, EventBody, RecordValue } from "./mapping.ts";
 import { readBatch } from "./tail.ts";
 import { readMetadata } from "./metadata.ts";
 import { addContextText, claudeCache, claudeUsage, contextText, estimateContext, contextUsage, contextWindow, record, sameClaudeInput, tokens, type ContextText } from "../context.ts";
@@ -65,6 +65,9 @@ interface SessionState extends TaskTracking {
   compaction?: { callId: string; startedAt: string; endedAt?: string; status: CompactionChange["status"]; boundaryId?: string };
   contextText?: ContextText;
   contextOffset?: number;
+  compactionChain?: CompactionChain;
+  /** Compactions indexed before summaries and references were linked have been completed from the transcript. */
+  compactionsLinked?: boolean;
 }
 interface TailState { path: string; identity: string; offset: number; size: number; mtime: number; head: string; headBytes: number; generation: number; retiredAt?: number; lazy?: boolean; nativeId?: string }
 interface ExportLocation { path: string; start: number; end: number; hash: string }
@@ -727,6 +730,50 @@ export class ClaudeSource implements AgentSource {
       await this.tail(tail.path, false, nativeSessionId);
     }
     await this.hydrateQuestions(nativeSessionId);
+    await this.hydrateCompactions(nativeSessionId);
+  }
+
+  /** Complete cached compactions in place, so their cursors and position stay unchanged. */
+  private async hydrateCompactions(nativeSessionId: string): Promise<void> {
+    const state = this.sessions.get(nativeSessionId);
+    const path = state?.transcriptPath;
+    if (!path || state.compactionsLinked || state.meta.subagentOf) return;
+    if (!this.prepare("SELECT 1 FROM events WHERE session=? AND key LIKE '%:compact:completed' LIMIT 1").get(nativeSessionId)) return;
+    const found = new Map<string, { summary?: string; references: CompactionReference[] }>();
+    let chain: CompactionChain | undefined;
+    let offset = 0;
+    try {
+      while (true) {
+        const batch = await readBatch(path, offset);
+        if (batch.offset === offset) break;
+        offset = batch.offset;
+        for (const { value: record } of batch.lines) {
+          if (inCompaction(chain, record)) {
+            const facts = found.get(chain.boundary) ?? { references: [] };
+            facts.references.push(...compactionReferences(record));
+            for (const { body } of transcriptEvents(record)) if (body.type === "tool_call_update" && body.compaction?.summary) facts.summary = body.compaction.summary;
+            found.set(chain.boundary, facts);
+          }
+          chain = followCompaction(chain, record);
+        }
+      }
+    } catch (error) { if (!absent(error)) throw error; return; }
+    this.transaction(() => {
+      for (const [boundary, { summary, references }] of found) {
+        const row = this.prepare("SELECT seq, body FROM events WHERE session=? AND key=?").get(nativeSessionId, `${boundary}:compact:completed`);
+        if (!row) continue;
+        const event = JSON.parse(row.body as string) as HubEvent;
+        if (event.type !== "tool_call_update") continue;
+        const linked = (key: string) => !!this.prepare("SELECT 1 FROM events WHERE session=? AND key LIKE ? AND json_extract(body, '$.callId')=? LIMIT 1")
+          .get(nativeSessionId, `%:${key}`, event.callId);
+        const addSummary = summary && !linked("compact:summary"), addReferences = references.length > 0 && !linked("compact:references");
+        if (!addSummary && !addReferences) continue;
+        const compaction = { ...event.compaction, ...(addSummary ? { summary } : {}), ...(addReferences ? { references } : {}) };
+        this.prepare("UPDATE events SET body=? WHERE session=? AND seq=?").run(JSON.stringify({ ...event, compaction }), nativeSessionId, row.seq!);
+      }
+      state.compactionsLinked = true;
+      this.save(state);
+    });
   }
 
   private readonly hydratedCalls = new Set<string>();
@@ -1093,6 +1140,13 @@ export class ClaudeSource implements AgentSource {
       }
     }
     const mapped = trackTasks(state.meta, { ...record, uuid: uuid || fallbackKey }, ts, state);
+    const compactionParent = inCompaction(state.compactionChain, record) ? state.compactionChain.boundary : string(record.parentUuid);
+    if (inCompaction(state.compactionChain, record)) {
+      const references = compactionReferences(record);
+      if (references.length) this.transcriptCompaction(state, uuid || fallbackKey, compactionParent, ts, "compact:references",
+        { type: "tool_call_update", callId: "", status: "completed", compaction: { references } });
+    }
+    state.compactionChain = followCompaction(state.compactionChain, record);
     const notificationOnly = taskNotificationOnly(record, mapped);
     if (startsTurn(record, mapped) && (!state.meta.lastTurnStartedAt || ts > state.meta.lastTurnStartedAt)) state.meta.lastTurnStartedAt = ts;
     if (!notificationOnly && (type === "user" || type === "assistant")) {
@@ -1116,7 +1170,7 @@ export class ClaudeSource implements AgentSource {
     }
     for (const item of mapped) {
       if ((item.body.type === "tool_call" || item.body.type === "tool_call_update") && item.body.compaction !== undefined) {
-        this.transcriptCompaction(state, uuid || fallbackKey, string(record.parentUuid), ts, item.key, item.body);
+        this.transcriptCompaction(state, uuid || fallbackKey, compactionParent, ts, item.key, item.body);
         continue;
       }
       if (estimateNew) addContextText(state.contextText ??= contextText(state.compactedAt), item.body, ts);
@@ -1148,7 +1202,7 @@ export class ClaudeSource implements AgentSource {
   }
 
   private transcriptCompaction(state: SessionState, id: string, parent: string, ts: string, key: string, body: Extract<EventBody, { type: "tool_call" | "tool_call_update" }>): void {
-    if (key === "compact:summary") {
+    if (key === "compact:summary" || key === "compact:references") {
       const boundary = this.prepare("SELECT body FROM events WHERE session=? AND key IN (?, ?) ORDER BY seq DESC LIMIT 1")
         .get(state.meta.nativeId, `${parent}:compact:completed`, `${parent}:compact`);
       if (!boundary) return;

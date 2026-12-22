@@ -25,7 +25,7 @@ function approvalSummary(request: Record<string, unknown>): string {
   return `${name}: ${line.length > 120 ? `${line.slice(0, 119)}…` : line}`;
 }
 type InputContent = Awaited<ReturnType<typeof claudeInput>>;
-type PendingInput = { priority: "next" | "now" | "later"; content: InputContent };
+type PendingInput = { priority: "next" | "now" | "later"; content: InputContent; consumed?: boolean; notify?: () => void };
 interface Session {
   id: string;
   request: ControlStartRequest;
@@ -240,7 +240,7 @@ export class ClaudeControl implements SourceControl {
     return this.begin(session, text, true);
   }
 
-  async steer(nativeId: string, text: string, items?: InputItem[], expectedTurnId?: string, priority: "next" | "now" | "later" = "next", trackTurn = false): Promise<{ uuid: string; turnId?: string; done?: Promise<TurnResult> }> {
+  async steer(nativeId: string, text: string, items?: InputItem[], expectedTurnId?: string, priority: "next" | "now" | "later" = "next", trackTurn = false): Promise<{ uuid: string; turnId?: string; done?: Promise<TurnResult>; onConsumed: (listener: () => void) => void }> {
     if (!text?.trim() && !items?.length) throw new ControlError("invalid", "prompt or items are required");
     if (expectedTurnId !== undefined && !expectedTurnId.trim()) throw new ControlError("invalid", "expectedTurnId must be nonempty");
     const session = this.session(nativeId);
@@ -260,7 +260,8 @@ export class ClaudeControl implements SourceControl {
     const done = trackTurn ? (session.completion ??= Promise.withResolvers<TurnResult>()).promise : undefined;
     const uuid = randomUUID();
     const pending = session.pendingInputs ??= new Map();
-    pending.set(uuid, { priority, content });
+    const input: PendingInput = { priority, content };
+    pending.set(uuid, input);
     session.steered = true;
     try {
       await this.writeInput(session, uuid, content, priority);
@@ -269,7 +270,9 @@ export class ClaudeControl implements SourceControl {
       if (!pending.size && session.pendingResult && session.turnId === turnId) this.finish(session, session.pendingResult);
       throw error;
     }
-    return done ? { uuid, turnId, done } : { uuid };
+    // Claude can start the input before the caller has recorded its UUID, so a late listener is called at once.
+    const onConsumed = (listener: () => void) => { if (input.consumed) listener(); else input.notify = listener; };
+    return { uuid, onConsumed, ...(done ? { turnId, done } : {}) };
   }
 
   private acceptsInput(session: Session, child: NonNullable<Session["child"]>, turnId: string): boolean {
@@ -334,6 +337,14 @@ export class ClaudeControl implements SourceControl {
     if (active && (prompt === undefined || textContent(active.content) === prompt)) return { uuid: session.activeInputId!, content: active.content };
     const matching = [...pending].filter(([, input]) => prompt === undefined ? pending.size === 1 : textContent(input.content) === prompt);
     if (matching.length === 1) return { uuid: matching[0]![0], content: matching[0]![1].content };
+  }
+
+  /** Claude took the input out of its queue. Several inputs can be merged into one turn, each with its own signal. */
+  private consumeInput(session: Session, id: string): void {
+    const input = session.pendingInputs?.get(id);
+    if (!input || input.consumed) return;
+    input.consumed = true;
+    input.notify?.();
   }
 
   private removeInput(session: Session, pending: Map<string, PendingInput>, uuid: string): void {
@@ -761,12 +772,13 @@ export class ClaudeControl implements SourceControl {
       const answersInput = !!session.pendingInputs && (ids?.some(id => session.pendingInputs!.has(id)) || session.pendingInputs.has(lastId));
       const autonomous = !answersInput && (session.autonomous || object(message.origin).kind === "task-notification");
       if (!session.interrupted && !(autonomous && session.busy) && session.pendingInputs?.size) {
-        if (ids) for (const id of ids) session.pendingInputs.delete(id);
+        // Older CLIs send no lifecycle messages, so the result is their first sign of consumption.
+        if (ids) for (const id of ids) { this.consumeInput(session, id); session.pendingInputs.delete(id); }
         else if (lastId && session.pendingInputs.has(lastId)) {
           // Older CLIs report only the last message when several inputs share a response.
           const priority = session.pendingInputs.get(lastId)?.priority;
           for (const [id, input] of session.pendingInputs) {
-            if (input.priority !== "later" || priority === "later") session.pendingInputs.delete(id);
+            if (input.priority !== "later" || priority === "later") { this.consumeInput(session, id); session.pendingInputs.delete(id); }
             if (id === lastId) break;
           }
         } else if (!session.steered) session.pendingInputs.clear();
@@ -791,7 +803,10 @@ export class ClaudeControl implements SourceControl {
   private trackPromptHooks(session: Session, message: Record<string, unknown>): void {
     if (message.type === "command_lifecycle") {
       const id = string(message.command_uuid);
-      if (message.state === "started" && session.pendingInputs?.has(id)) session.activeInputId = id;
+      if (message.state === "started" && session.pendingInputs?.has(id)) {
+        session.activeInputId = id;
+        this.consumeInput(session, id);
+      }
       if (message.state === "completed") {
         const reason = session.blockedInputs?.get(id);
         session.blockedInputs?.delete(id);

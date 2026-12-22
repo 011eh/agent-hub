@@ -1,11 +1,14 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { HubEvent, Job, SessionMeta, SessionStatus, TaskStatus } from "../model/index.ts";
-import type { HubAggregator } from "../core/aggregator.ts";
+import type { HubAggregator, McpCaller } from "../core/aggregator.ts";
 
 export const MAX_TEXT = 24000;
 const MAX_FIELD = 1500;
 // Tool inputs and outputs dominate session pages, so they are cut shorter unless the caller asks for more.
 const MAX_TOOL_FIELD = 400;
+const TOOL_SUMMARY = 160;
+// One expanded record can afford more than a page of them.
+const EXPANDED_FIELD = 4000;
 export const MAX_REQUESTED_FIELD = 8000;
 const RESUME_DEFAULT_EVENTS = 12;
 const RESUME_MAX_EVENTS = 20;
@@ -334,15 +337,37 @@ function digestMessage(group: DeltaGroup, complete: Extract<HubEvent, { type: "m
   return { summary, firstSeq: first.seq, seq: last.seq };
 }
 
-function digestToolCall(events: ToolEvent[], fieldLimit: number | undefined): DigestCandidate | undefined {
+/** One line saying what a tool call did: the agent's own description when present, otherwise its main argument. */
+function toolSummary(call: Extract<HubEvent, { type: "tool_call" }>): string | undefined {
+  const input = call.input && typeof call.input === "object" ? call.input as Record<string, unknown> : {};
+  const text = [input.description, input.command, input.file_path, input.path, input.pattern, input.query, input.tag, call.title]
+    .find((value): value is string => typeof value === "string" && !!value.trim() && value !== call.name)
+    ?? (typeof call.input === "string" ? call.input : call.input === undefined || !Object.keys(input).length ? "" : JSON.stringify(call.input));
+  // Codex records the shell executable and its flags before the actual command.
+  const line = text.replace(/^"?[^\n"]*?\b(?:pwsh|powershell|bash|zsh|sh|cmd)(?:\.exe)?"?\s+(?:-\w+\s+)*?(?:-Command|-l?c|\/c)\s+/i, "").replace(/\s+/g, " ").trim();
+  return line.length > TOOL_SUMMARY ? `${line.slice(0, TOOL_SUMMARY - 1)}…` : line || undefined;
+}
+
+/** Replaces tool input and output with one line; a failure keeps its output because that is the reason. */
+function compactTool(summary: Record<string, unknown>, call?: Extract<HubEvent, { type: "tool_call" }>): void {
+  const failed = summary.status === "failed" || summary.status === "killed" || !!summary.exitCode;
+  if (call) summary.summary = toolSummary(call);
+  delete summary.input;
+  delete summary.firstSeq;
+  if (!failed || !summary.output) delete summary.output;
+  if (!summary.exitCode) delete summary.exitCode;
+}
+
+function digestToolCall(events: ToolEvent[], fieldLimit: number | undefined, details: boolean): DigestCandidate | undefined {
   const call = events.find(event => event.type === "tool_call");
   if (!call) return undefined;
   const record = digestRecord(call, fieldLimit, events[0]!.seq, events.at(-1)!);
   Object.assign(record.summary, toolResult(events, fieldLimit ?? MAX_TOOL_FIELD));
+  if (!details) compactTool(record.summary, call);
   return record;
 }
 
-function digestCandidates(events: HubEvent[], fieldLimit: number | undefined, resolved: Map<string, Extract<HubEvent, { type: "message" }>>, tail: boolean, blockedEdgeItems = new Set<string>(), priorStatusEvents: HubEvent[] = []): { records: DigestCandidate[]; omittedFirstSeq?: number } {
+function digestCandidates(events: HubEvent[], fieldLimit: number | undefined, resolved: Map<string, Extract<HubEvent, { type: "message" }>>, tail: boolean, blockedEdgeItems = new Set<string>(), priorStatusEvents: HubEvent[] = [], toolDetails = false): { records: DigestCandidate[]; omittedFirstSeq?: number } {
   const ordered = [...events].sort((a, b) => a.seq - b.seq);
   const groups = digestDeltaGroups(ordered);
   const messages = new Map<string, Extract<HubEvent, { type: "message" }>>();
@@ -367,7 +392,7 @@ function digestCandidates(events: HubEvent[], fieldLimit: number | undefined, re
   const toolGroups = groupToolEvents(ordered);
   const groupedToolSeqs = new Set<number>();
   for (const group of toolGroups.values()) {
-    const candidate = digestToolCall(group, fieldLimit);
+    const candidate = digestToolCall(group, fieldLimit, toolDetails);
     if (!candidate) continue;
     records.push(candidate);
     for (const event of group) groupedToolSeqs.add(event.seq);
@@ -383,6 +408,7 @@ function digestCandidates(events: HubEvent[], fieldLimit: number | undefined, re
     if (event.type === "message" && event.itemId !== undefined && groupedItems.has(event.itemId)) continue;
     if ((event.type === "tool_call" || event.type === "tool_call_update") && groupedToolSeqs.has(event.seq)) continue;
     const candidate = digestRecord(event, fieldLimit);
+    if (event.type === "tool_call_update" && !toolDetails) compactTool(candidate.summary);
     if (event.type === "status_changed") {
       const signature = JSON.stringify({ status: event.status, marker: event.marker, error: event.error, turnId: event.turnId });
       if (!event.error && signature === lastStatus.signature) continue;
@@ -410,23 +436,48 @@ export class HubTools {
     return JSON.stringify({ sessionId, closed: true });
   }
 
-  async dispatch(input: unknown): Promise<string> {
+  async dispatch(input: unknown, caller: McpCaller = {}): Promise<string> {
     if (input && typeof input === "object" && "sessionId" in input && typeof input.sessionId === "string") {
       input = { ...input, sessionId: await this.hub.resolveSessionId(input.sessionId) };
       this.hub.assertLocalControl((input as { sessionId: string }).sessionId);
     }
     if (!this.hub.jobs) throw new Error("Dispatch is unavailable");
-    if (input && typeof input === "object" && !("parentSessionId" in input && input.parentSessionId) && "prompt" in input && typeof input.prompt === "string") {
-      const target = "sessionId" in input && typeof input.sessionId === "string" ? input.sessionId : undefined;
-      const parentSessionId = await this.hub.dispatchParent(input.prompt, target);
-      if (parentSessionId) input = { ...input, parentSessionId };
+    let defaultCwd: string | undefined;
+    if (input && typeof input === "object" && "prompt" in input && typeof input.prompt === "string") {
+      const request = input as { prompt: string; sessionId?: unknown; parentSessionId?: unknown; cwd?: unknown };
+      const target = typeof request.sessionId === "string" ? request.sessionId : undefined;
+      const identified = !!(caller.codexThreadId || caller.claudeToolUseId);
+      // A follow-up never moves a session that already has a parent.
+      const needsParent = !request.parentSessionId && !(target && this.hub.sessionParent(target));
+      const needsCwd = !target && !request.cwd;
+      const callerId = needsParent || needsCwd
+        ? identified ? await this.hub.callerSession(caller) : await this.hub.dispatchParent(request.prompt, target) : undefined;
+      if (needsParent && callerId && callerId !== target) input = { ...request, parentSessionId: callerId };
+      if (needsCwd) {
+        defaultCwd = callerId && this.hub.sessionCwd(callerId);
+        if (!defaultCwd) throw new Error("cwd is required because the calling session could not be identified");
+        input = { ...input as object, cwd: defaultCwd };
+      }
     }
-    return boundedText(jobSummary(await this.hub.jobs.dispatchChecked(input)));
+    // Echo a filled-in directory so the caller can notice a wrong one.
+    return boundedText({ ...jobSummary(await this.hub.jobs.dispatchChecked(input)), ...(defaultCwd ? { cwd: defaultCwd } : {}) });
   }
 
   async getJob(id: string, maxChars?: number): Promise<string> {
     if (!this.hub.jobs) throw new Error("Dispatch is unavailable");
     return boundedText(jobSummary(this.hub.jobs.get(id), { includeFinalText: true, maxChars }));
+  }
+
+  async subscribe(id: string, subscriberId?: string, caller: McpCaller = {}): Promise<string> {
+    if (!this.hub.subscriptions || !this.hub.jobs) throw new Error("Subscriptions are unavailable");
+    const subscriber = subscriberId ? await this.hub.resolveSessionId(subscriberId) : await this.hub.callerSession(caller);
+    if (!subscriber) throw new Error("The calling session could not be identified. Pass subscriberId");
+    const target = this.hub.hasJob(id) ? id : await this.hub.resolveSessionId(id);
+    if (this.hub.isPeerSession(target) || this.hub.ownsPeerJob(target)) throw new Error("Only work on this machine can be subscribed to");
+    const { subscription, targetKind, state } = this.hub.subscriptions.subscribe(subscriber, target);
+    return boundedText({ subscribed: !!subscription, [targetKind === "job" ? "jobId" : "sessionId"]: target, state,
+      ...(subscription ? { directReportMinutes: this.hub.jobs.directReportMinutes }
+        : { note: `Nothing is running. Read the result with ${targetKind === "job" ? "get_job" : "get_resume_context"}.` }) });
   }
 
   async cancelJob(id: string): Promise<string> {
@@ -607,13 +658,30 @@ export class HubTools {
     return boundedText(result);
   }
 
+  /** The full digest record that contains event `seq`, with its tool call and updates joined. */
+  private async expandRecord(id: string, seq: number, fieldLimit = EXPANDED_FIELD): Promise<string> {
+    const [before, after] = await Promise.all([
+      this.hub.events(id, new URLSearchParams({ before: String(seq + 1), limit: "500" })),
+      this.hub.events(id, new URLSearchParams({ since: String(seq), limit: "200" })),
+    ]);
+    const target = before.items.at(-1);
+    if (target?.seq !== seq) throw new Error(`No event with seq ${seq}`);
+    const same = (event: HubEvent) => event.seq === seq ||
+      "callId" in target && "callId" in event && !!target.callId && event.callId === target.callId ||
+      (target.type === "message" || target.type === "message_delta") && (event.type === "message" || event.type === "message_delta") && !!target.itemId && event.itemId === target.itemId;
+    const { records } = digestCandidates([...before.items, ...after.items].filter(same), fieldLimit, new Map(), true, undefined, undefined, true);
+    const record = records.find(candidate => candidate.firstSeq <= seq && candidate.seq >= seq)!;
+    return boundedText({ event: record.summary });
+  }
+
   /** Without `since`, returns the newest events (or those before `before`); with it, pages forward. */
   async getSession(requestedId: string, options: { since?: number; before?: number; limit?: number; maxFieldChars?: number;
-    includeDetails?: boolean; includeIds?: boolean; includeTimestamps?: boolean; view?: "digest" | "raw" } = {}): Promise<string> {
+    seq?: number; includeToolDetails?: boolean; includeDetails?: boolean; includeIds?: boolean; includeTimestamps?: boolean; view?: "digest" | "raw" } = {}): Promise<string> {
     const { since, before, includeDetails } = options;
     if (since !== undefined && before !== undefined) throw new Error("Use either since or before");
     const id = await this.hub.resolveSessionId(requestedId);
     const meta = await this.hub.session(id);
+    if (options.seq !== undefined) return this.expandRecord(id, options.seq, options.maxFieldChars && Math.min(options.maxFieldChars, MAX_REQUESTED_FIELD));
     const forward = since !== undefined;
     const requestedLimit = Math.max(1, Math.min(options.limit ?? (options.view === "raw" ? 30 : 15), 100));
     const limit = String(requestedLimit);
@@ -710,7 +778,7 @@ export class HubTools {
           }
         }
 
-        const digest = digestCandidates(raw, fieldLimit, resolved, tail, blockedEdgeItems, priorStatusEvents);
+        const digest = digestCandidates(raw, fieldLimit, resolved, tail, blockedEdgeItems, priorStatusEvents, options.includeToolDetails);
         candidates = digest.records;
         omittedFirstSeq = digest.omittedFirstSeq;
         const visibleCount = omittedFirstSeq === undefined ? candidates.length : candidates.filter(candidate => candidate.seq < omittedFirstSeq!).length;

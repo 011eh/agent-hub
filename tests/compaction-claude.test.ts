@@ -66,6 +66,64 @@ test("Claude history keeps one compaction identity and linked summary across rep
   assert.deepEqual(after, before);
 });
 
+test("Claude links summaries and kept references across attachments and completes older cached rows", async t => {
+  const root = await mkdtemp(join(tmpdir(), "agenthub-compaction-links-"));
+  const projectsRoot = join(root, "projects");
+  await mkdir(projectsRoot);
+  const attach = (uuid: string, parentUuid: string, attachment: Record<string, unknown>) =>
+    ({ type: "attachment", uuid, parentUuid, sessionId: "main", timestamp: "2026-12-05T01:02:38.334Z", attachment });
+  const rows = [
+    records[0]!,
+    attach("a1", "boundary-synthetic", { type: "instructions", files: [] }),
+    attach("a2", "a1", { type: "compact_file_reference", filename: "D:\\work\\a.ts", displayPath: "a.ts", pathOnly: true }),
+    { ...records[1], parentUuid: "a2" },
+    attach("a3", "summary-synthetic", { type: "file", filename: "D:\\work\\b.md", displayPath: "b.md", content: { type: "text", file: { content: "private body", numLines: 15 } } }),
+    attach("a4", "a3", { type: "invoked_skills", skills: [{ name: "demo", content: "private skill" }] }),
+    { type: "user", uuid: "u1", parentUuid: "a4", sessionId: "main", timestamp: "2026-12-05T01:03:00.000Z", message: { role: "user", content: "Look at this" } },
+    attach("a5", "u1", { type: "file", filename: "D:\\work\\mention.md", displayPath: "mention.md" }),
+  ];
+  const expected = [
+    { kind: "file", name: "a.ts", path: "D:\\work\\a.ts" },
+    { kind: "file", name: "b.md", path: "D:\\work\\b.md", lines: 15 },
+    { kind: "skill", name: "demo" },
+  ];
+  await writeFile(join(projectsRoot, "main.jsonl"), lines(rows));
+  const options = { homeDir: root, projectsRoot, dataDir: join(root, "data"), spoolPath: join(root, "hooks.jsonl"), pollIntervalMs: 60_000, processStarts: async () => ({}) };
+  let source = new ClaudeSource("local", options);
+  t.after(async () => { await source.stop(); await rm(root, { recursive: true, force: true }); });
+  await source.start(() => {});
+  const compactions = (events: HubEvent[]) => events.flatMap(event => event.type === "tool_call_update" && event.compaction ? [event] : []);
+  const first = (await source.readEvents("main", 0, 500)).items;
+  const linked = compactions(first).filter(event => !event.compaction?.beforeTokens);
+  assert.deepEqual(linked.flatMap(event => event.compaction?.references ?? []), expected);
+  assert.equal(linked.filter(event => event.compaction?.summary).length, 1);
+  assert.ok(linked.every(event => event.callId === "compaction:boundary-synthetic"));
+  assert.ok(!JSON.stringify(first).includes("private"));
+  await source.stop();
+
+  // Recreate a cache written before the records were linked.
+  const { DatabaseSync } = await import("node:sqlite");
+  const { readdir } = await import("node:fs/promises");
+  const name = (await readdir(options.dataDir)).find(file => /\.(db|sqlite)$/.test(file))!;
+  const db = new DatabaseSync(join(options.dataDir, name));
+  db.exec("DELETE FROM events WHERE key LIKE '%:compact:summary' OR key LIKE '%:compact:references'");
+  const saved = db.prepare("SELECT seq, body FROM events WHERE key LIKE '%:compact:completed'").get()!;
+  const old = JSON.parse(saved.body as string);
+  delete old.compaction.summary; delete old.compaction.references;
+  db.prepare("UPDATE events SET body=? WHERE seq=? AND session='main'").run(JSON.stringify(old), saved.seq!);
+  const state = JSON.parse(db.prepare("SELECT body FROM sessions WHERE id='main'").get()!.body as string);
+  delete state.compactionsLinked;
+  db.prepare("UPDATE sessions SET body=? WHERE id='main'").run(JSON.stringify(state));
+  db.close();
+  source = new ClaudeSource("local", options);
+  await source.start(() => {});
+  const restored = compactions((await source.readEvents("main", 0, 500)).items);
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0]!.seq, saved.seq);
+  assert.ok(restored[0]!.compaction?.summary);
+  assert.deepEqual(restored[0]!.compaction?.references, expected);
+});
+
 test("Claude source persists batched live compaction outcomes and adopts delayed transcript results", async t => {
   const root = await mkdtemp(join(tmpdir(), "agenthub-compaction-protocol-"));
   const projectsRoot = join(root, "projects");

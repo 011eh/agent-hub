@@ -1,4 +1,4 @@
-import type { ContextCompaction, HubEvent, TaskStatus } from "../../model/index.ts";
+import type { CompactionReference, ContextCompaction, HubEvent, TaskStatus } from "../../model/index.ts";
 import { classifyUserMessage } from "./injected.ts";
 import { wholeInjection } from "../injected.ts";
 import { hasSessionContent } from "../../model/session.ts";
@@ -58,6 +58,37 @@ export function compactionMetadata(record: RecordValue): ContextCompaction {
   const trigger = metadata.trigger === "manual" || metadata.trigger === "auto" ? metadata.trigger : undefined;
   return { ...(trigger ? { trigger } : {}), ...(beforeTokens !== undefined ? { beforeTokens } : {}),
     ...(afterTokens !== undefined ? { afterTokens } : {}), ...(durationMs !== undefined ? { durationMs } : {}) };
+}
+
+/** Records written for one compaction, linked by parentUuid from its boundary. */
+export interface CompactionChain { boundary: string; ids: string[] }
+/** Newer Claude versions put attachments between the boundary and its summary, so the direct parent is not enough. */
+export function followCompaction(chain: CompactionChain | undefined, record: RecordValue): CompactionChain | undefined {
+  if (record.isSidechain === true) return chain;
+  const uuid = string(record.uuid);
+  if (record.type === "system" && record.subtype === "compact_boundary") return uuid ? { boundary: uuid, ids: [uuid] } : undefined;
+  if (record.type === "assistant") return undefined;
+  if (!chain || !uuid || !inCompaction(chain, record)) return chain;
+  return { ...chain, ids: [...chain.ids, uuid] };
+}
+export function inCompaction(chain: CompactionChain | undefined, record: RecordValue): chain is CompactionChain {
+  return !!chain && (record.type === "attachment" || record.isCompactSummary === true) && chain.ids.includes(string(record.parentUuid));
+}
+
+/** Names and paths only; restored file and skill contents stay in the transcript. */
+export function compactionReferences(record: RecordValue): CompactionReference[] {
+  const attachment = object(record.attachment);
+  if (attachment.type === "compact_file_reference" || attachment.type === "file") {
+    const path = string(attachment.filename);
+    if (!path) return [];
+    const lines = object(object(attachment.content).file).numLines;
+    return [{ kind: "file", name: string(attachment.displayPath) || path, path,
+      ...(typeof lines === "number" && Number.isSafeInteger(lines) && lines >= 0 ? { lines } : {}) }];
+  }
+  if (attachment.type === "invoked_skills" && Array.isArray(attachment.skills)) {
+    return attachment.skills.map(skill => string(object(skill).name)).filter(Boolean).map(name => ({ kind: "skill", name }));
+  }
+  return [];
 }
 
 export interface TaskNotification { taskId: string; toolUseId?: string; outputFile?: string; status: TaskStatus; summary: string }
@@ -239,6 +270,9 @@ export function transcriptEvents(record: RecordValue, launches?: ReadonlyMap<str
     return [];
   });
   if (type === "user") {
+    // Claude writes queued messages it merged as one record named after the last of them and lists the others here.
+    const merged = Array.isArray(record.mergedSendUuids) ? record.mergedSendUuids.filter((id): id is string => typeof id === "string") : [];
+    if (merged.length) for (const { body } of events) if (body.type === "message" && !body.injected) body.mergedInputs = merged;
     const media = attachments(content, full);
     if (media.images || media.files) {
       const first = events.find(event => event.body.type === "message" && !event.body.injected);

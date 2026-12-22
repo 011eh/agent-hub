@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import type { ComponentProps } from "react";
 import { createPortal } from "react-dom";
 import { authHeaders } from "./data";
-import { attachmentText as a } from "./strings";
+import { attachmentText as a, text } from "./strings";
 import { Icon } from "./icons";
+import type { FileOpenResult } from "./FilePanel";
 import "./messageAttachments.css";
 
 export { messageAttachments } from "./sessionSends";
@@ -20,7 +21,7 @@ export function useFileChips(files: MessageFile[] = [], images: MessageImage[] =
   };
 }
 
-function useAttachmentSrc(src: string, enabled = true) {
+export function useAttachmentSrc(src: string, enabled = true) {
   const [loaded, setLoaded] = useState<{ path: string; url?: string; failed?: boolean }>();
   const authenticated = /^\/api\/(?:uploads\/[^/?#]+|sessions\/[^/?#]+\/images\/\d+)$/.test(src) || src.startsWith("/api/files/image?");
   const needsToken = authenticated && Boolean(authHeaders().Authorization);
@@ -220,9 +221,33 @@ export function MessageImages({ images = [], onFailure }: { images?: MessageImag
   </>;
 }
 
-export function MessageFiles({ files = [] }: { files?: MessageFile[] }) {
+export function MessageFiles({ files = [], onOpenFile, onOpenDefaultFile, openAllowed = false }: {
+  files?: MessageFile[];
+  onOpenFile?: (path: string) => void;
+  onOpenDefaultFile?: (path: string) => Promise<FileOpenResult>;
+  openAllowed?: boolean;
+}) {
+  const [feedback, setFeedback] = useState<Record<string, { text: string; error: boolean }>>({});
   if (!files.length) return null;
-  return <div className="message-files">{files.map((file, index) => <span key={`${file.path}-${index}`} className="message-file" title={file.path} tabIndex={0}>
-    <Icon name="file" /><span>{file.name}</span>
-  </span>)}</div>;
+  return <div className="message-files">{files.map((file, index) => {
+    const key = `${file.path}-${index}`;
+    const result = feedback[key];
+    return <span key={key} className="message-file-item">
+      <button type="button" className="message-file message-file-button" title={file.path}
+        aria-label={`${text.fileOpenPreview}: ${file.path}`} onClick={() => onOpenFile?.(file.path)}>
+        <Icon name="file" /><span>{file.name}</span>
+      </button>
+      {openAllowed && onOpenDefaultFile ? <button type="button" className="file-open-default message-file-open-default" aria-label={`${text.fileOpenDefault}: ${file.path}`} title={`${text.fileOpenDefault}: ${file.path}`}
+        onClick={async event => {
+          event.stopPropagation();
+          setFeedback(value => { const next = { ...value }; delete next[key]; return next; });
+          try {
+            const action = await onOpenDefaultFile(file.path);
+            if (action.openedWith === "text-editor") setFeedback(value => ({ ...value, [key]: { text: text.fileEditorSuccess, error: false } }));
+            else if (action.action === "reveal") setFeedback(value => ({ ...value, [key]: { text: text.fileRevealSuccess, error: false } }));
+          } catch { setFeedback(value => ({ ...value, [key]: { text: text.fileOpenFailed, error: true } })); }
+        }}><Icon name="externalOpen" size={13} /></button> : null}
+      {result ? <span className={`message-file-feedback${result.error ? " inline-error" : " file-panel-action-status"}`} role={result.error ? "alert" : "status"}>{result.text}</span> : null}
+    </span>;
+  })}</div>;
 }

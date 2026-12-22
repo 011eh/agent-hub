@@ -182,6 +182,16 @@ export interface ContextCompaction {
   afterTokens?: number;
   durationMs?: number;
   summary?: string;
+  /** Files and skills the agent carried into the compacted context. */
+  references?: CompactionReference[];
+}
+
+export interface CompactionReference {
+  kind: "file" | "skill";
+  name: string;
+  path?: string;
+  /** Lines restored with the file. Absent when only its path was kept. */
+  lines?: number;
 }
 
 export type HubEvent = {
@@ -190,7 +200,7 @@ export type HubEvent = {
   ts: string;
   raw?: unknown;
 } & (
-  | { type: "message"; role: "user" | "assistant" | "system"; text: string; itemId?: string; injected?: InjectedContext; images?: { src: string }[]; files?: { name: string; path: string }[]; questions?: ApprovalQuestion[]; delivery?: "async" }
+  | { type: "message"; role: "user" | "assistant" | "system"; text: string; itemId?: string; injected?: InjectedContext; images?: { src: string }[]; files?: { name: string; path: string }[]; questions?: ApprovalQuestion[]; delivery?: "async"; mergedInputs?: string[] }
   | { type: "subagent_message"; sender: string; recipient: string; messageType?: string; text: string; encrypted?: boolean; itemId?: string }
   | { type: "message_delta"; itemId: string; text: string }
   | { type: "reasoning"; text: string; itemId?: string }
@@ -207,7 +217,7 @@ export type HubEvent = {
 
 export interface UncollectedCodexResult {
   job: string;
-  source?: "wrapper" | "hub";
+  source?: "wrapper" | "hub" | "subscription";
   state?: JobState;
   sessionId?: string;
   /** Native Codex thread ID from the explicit session link, when available. */
@@ -426,8 +436,11 @@ export interface SourceControl {
   send(nativeId: string, text: string, policy?: TurnPolicy): Promise<TurnHandle>;
   /** The driver checks terminal ownership inside steer, including direct calls without a job. */
   readonly checksTerminalOnSteer?: boolean;
-  /** Appends input to the active turn. trackTurn requests the result of the exact turn accepting the input. */
-  steer?(nativeId: string, text: string, items?: InputItem[], expectedTurnId?: string, priority?: "next" | "now" | "later", trackTurn?: boolean): Promise<void | { uuid?: string; turnId?: string; done?: Promise<TurnResult> }>;
+  /**
+   * Appends input to the active turn. trackTurn requests the result of the exact turn accepting the input.
+   * onConsumed reports when the agent takes a deferred input out of its own queue.
+   */
+  steer?(nativeId: string, text: string, items?: InputItem[], expectedTurnId?: string, priority?: "next" | "now" | "later", trackTurn?: boolean): Promise<void | { uuid?: string; turnId?: string; done?: Promise<TurnResult>; onConsumed?: (listener: () => void) => void }>;
   /** Durable follow-up input whose result can belong to a subsequent native turn. */
   queueInput?(nativeId: string, text: string, items: InputItem[], clientId: string): Promise<InputAdmission>;
   /** Reattaches an already handed-off input by identity without submitting text again. */
@@ -521,6 +534,22 @@ export interface Job extends ControlSettings {
   error?: string;
   /** 0 completed, 1 failed, 75 gave up (quota or retries exhausted), 130 cancelled. */
   exitCode?: number;
+}
+
+/** A session's one-time request to hear about work it did not dispatch. Independent of the target's parent link. */
+export interface TaskSubscription {
+  id: string;
+  subscriberId: string;
+  targetKind: "job" | "session";
+  targetId: string;
+  /** Start of the direct report window. */
+  createdAt: string;
+  state: "pending" | "direct" | "reminder" | "read" | "dismissed" | "handled";
+  outcome?: JobState;
+  code?: number;
+  endedAt?: string;
+  reportJobId?: string;
+  waitForTerminalClose?: boolean;
 }
 
 export interface AgentSource {

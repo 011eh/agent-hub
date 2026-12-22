@@ -26,6 +26,20 @@ test("busy Enter survives reload and a late identical echo, then hands off to th
   assert.equal(result.rowKeys.get("m:replacement:0"), "send:request");
 });
 
+test("a send with a Claude skill hands off to the slash-prefixed transcript row", () => {
+  const createdAt = "2026-12-02T00:00:00Z";
+  const item = { type: "skill", name: "edge-browser", path: "C:\\skills\\edge-browser\\SKILL.md" };
+  const job = { id: "job", clientRequestId: "request", kind: "claude", sessionId: "local:claude:thread",
+    state: "running", prompt: "check the page", createdAt };
+  const send = { id: "request", job, baseSeq: 1, queued: false, tokens: [{ id: "token", name: item.name, item }] };
+  const transcript = { k: "msg", role: "user", key: "m:entry:0", seq: 2, ts: createdAt, text: "/edge-browser check the page" };
+  for (const current of [job, { ...job, items: [item] }]) {
+    const delivery = pendingUserMessages([send], [current], [transcript]);
+    assert.deepEqual(delivery.echoes, []);
+    assert.equal(delivery.rowKeys.get(transcript.key), "send:request");
+  }
+});
+
 test("automatic report jobs do not reappear as queued sends or timeline echoes", () => {
   const report = { id: "report", reportForJobId: "child", kind: "claude", sessionId: "local:claude:thread",
     state: "cancelled", prompt: "A delegated hub job finished", createdAt: "2026-12-02T00:00:00Z" };

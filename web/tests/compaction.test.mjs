@@ -25,6 +25,19 @@ test("compaction updates merge metrics and remain independent of process groups 
   }
 });
 
+test("compaction references accumulate across updates without duplicates", () => {
+  const file = { kind: "file", name: "a.ts", path: "D:/a.ts" };
+  const base = { sessionId: "s", ts: "2026-12-05T01:02:38.333Z" };
+  const timeline = applyEvents(emptyTimeline(), [
+    { ...base, seq: 1, type: "tool_call", callId: "c", name: "context_compaction", compaction: {} },
+    { ...base, seq: 2, type: "tool_call_update", callId: "c", status: "completed", compaction: { references: [file] } },
+    { ...base, seq: 3, type: "tool_call_update", callId: "c", status: "completed", compaction: { summary: "Done" } },
+    { ...base, seq: 4, type: "tool_call_update", callId: "c", status: "completed", compaction: { references: [file, { kind: "skill", name: "demo" }] } },
+  ]);
+  const block = timeline.blocks.find(isCompaction);
+  assert.deepEqual(block.compaction, { references: [file, { kind: "skill", name: "demo" }], summary: "Done" });
+});
+
 test("job feedback is replaced by its native record once and keeps its row identity", () => {
   const pending = compactionBlocks([], [job()], session);
   assert.equal(pending.length, 1);

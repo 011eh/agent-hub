@@ -28,6 +28,7 @@ import { compactionBlocks } from "./compaction";
 import { hasVisibleText } from "../../src/model/session.ts";
 import { timelineMotionStateFor, unseenTimelineRowKeys } from "./timelineMotion";
 import { composerImages } from "./sessionSends";
+import type { FileOpenResult } from "./FilePanel";
 import { insertEchoesAtSendBoundary } from "./echoOrder";
 
 const RowContent = memo(
@@ -42,6 +43,9 @@ const RowContent = memo(
     planKey,
     toolOpen,
     onToolToggle,
+    onOpenFile,
+    onOpenDefaultFile,
+    fileOpenAllowed,
   }: {
     row: TimelineRow;
     roots: PathRoots;
@@ -53,6 +57,9 @@ const RowContent = memo(
     planKey?: string;
     toolOpen?: boolean;
     onToolToggle?: (open: boolean) => void;
+    onOpenFile?: (path: string, line?: number) => void;
+    onOpenDefaultFile?: (path: string) => Promise<FileOpenResult>;
+    fileOpenAllowed: boolean;
   }) {
     const content = row.blocks.map((block) => (
       <TimelineBlock
@@ -65,9 +72,12 @@ const RowContent = memo(
         showInjected={showInjected}
         activityDetail={activityDetail}
         latestPlan={block.key === planKey}
+        onOpenFile={onOpenFile}
+        onOpenDefaultFile={onOpenDefaultFile}
+        fileOpenAllowed={fileOpenAllowed}
       />
     ));
-    if (row.kind === "process" && !(row.blocks.length === 1 && row.blocks[0].k === "reasoning")) return <ToolGroup activityDetail={activityDetail} blocks={row.blocks as ActivityBlock[]} showReasoning={showReasoning} groupKey={row.key} expanded={toolOpen ?? false} onToggle={onToolToggle!} views={views} onLayoutChange={onLayoutChange} roots={roots} />;
+    if (row.kind === "process" && !(row.blocks.length === 1 && row.blocks[0].k === "reasoning")) return <ToolGroup activityDetail={activityDetail} blocks={row.blocks as ActivityBlock[]} showReasoning={showReasoning} groupKey={row.key} expanded={toolOpen ?? false} onToggle={onToolToggle!} views={views} onLayoutChange={onLayoutChange} roots={roots} onOpenFile={onOpenFile} onOpenDefaultFile={onOpenDefaultFile} fileOpenAllowed={fileOpenAllowed} />;
     if (row.blocks.length === 1) return content;
     const injected = row.blocks[0].k === "msg" && !!row.blocks[0].injected;
     if (!injected || activityDetail !== "detailed") return content;
@@ -87,6 +97,9 @@ const RowContent = memo(
     previous.activityDetail === next.activityDetail &&
     previous.planKey === next.planKey &&
     previous.toolOpen === next.toolOpen &&
+    previous.onOpenFile === next.onOpenFile &&
+    previous.onOpenDefaultFile === next.onOpenDefaultFile &&
+    previous.fileOpenAllowed === next.fileOpenAllowed &&
     previous.row.key === next.row.key &&
     previous.row.blocks.length === next.row.blocks.length &&
     previous.row.blocks.every(
@@ -232,6 +245,9 @@ export function TimelineView({
   initialPrompt,
   initialTokens = noTokens,
   initialRunning = false,
+  onOpenFile,
+  onOpenDefaultFile,
+  fileOpenAllowed = false,
 }: {
   id: string;
   cwd?: string;
@@ -242,6 +258,9 @@ export function TimelineView({
   initialPrompt?: string;
   initialTokens?: ComposerToken[];
   initialRunning?: boolean;
+  onOpenFile?: (path: string, line?: number) => void;
+  onOpenDefaultFile?: (path: string) => Promise<FileOpenResult>;
+  fileOpenAllowed?: boolean;
 }) {
   const activityDetail = useActivityDetail();
   const roots = useMemo(() => ({ cwd }), [cwd]);
@@ -504,6 +523,13 @@ export function TimelineView({
     const element = scrollRef.current;
     if (!element) return;
     const offset = target.getBoundingClientRect().top - element.getBoundingClientRect().top;
+    // Collapsing from below: move to the block before it shrinks, or the old scroll position would
+    // put its row outside the virtual window and unmount the anchor.
+    if (reveal && offset < 8) {
+      element.scrollTop += offset - 8;
+      expectedTop.current = element.scrollTop;
+      setViewport({ top: element.scrollTop, height: element.clientHeight });
+    }
     interactionAnchor.current = { target, offset: reveal ? Math.max(8, offset) : offset };
     follow.current = false;
     setFollowing(false);
@@ -846,6 +872,11 @@ export function TimelineView({
         <div
           ref={contentRef}
           className="virtual-content"
+          onClick={event => {
+            // Native disclosures resize without reporting it; keep them in place instead of following to the end.
+            const summary = event.defaultPrevented ? null : (event.target as HTMLElement).closest("summary");
+            if (summary?.parentElement instanceof HTMLDetailsElement) onLayoutChange(summary.parentElement, summary.parentElement.open);
+          }}
           style={{
             paddingTop: offsets[start],
             paddingBottom: offsets.at(-1)! - offsets[end],
@@ -862,6 +893,9 @@ export function TimelineView({
                 showReasoning={showReasoning}
                 showInjected={showInjected}
                 activityDetail={activityDetail}
+                onOpenFile={onOpenFile}
+                onOpenDefaultFile={onOpenDefaultFile}
+                fileOpenAllowed={fileOpenAllowed}
                 planKey={planKey}
                 toolOpen={processGroupOpen(row, manualToolGroups)}
                 onToolToggle={(open) => {

@@ -858,6 +858,35 @@ for (const immediate of [false, true]) test(`Claude source and jobs correlate ${
   assert.equal((await f.messages()).some(message => message.request?.subtype === "interrupt"), false);
 });
 
+test("Claude jobs merged into one native turn are all marked consumed when it starts", async t => {
+  t.after(async () => { await jobs.stop(); await source.stop(); store.close(); });
+  const f = await setup(t);
+  const source = new ClaudeSource("test", { homeDir: f.root, projectsRoot: join(f.root, "projects"), dataDir: join(f.root, "data"), spoolPath: join(f.root, "hooks.jsonl"), launch: f.launch, pollIntervalMs: 60_000 });
+  const store = new HubStore(":memory:", [source]);
+  const jobs = new JobRunner(store, { machine: "test" });
+  await source.start(event => store.append(event), meta => store.upsertSession(meta));
+  jobs.start();
+  const first = await jobs.dispatchChecked({ kind: "claude", cwd: f.root, prompt: "hold" });
+  const sessionId = await waitFor(() => {
+    const id = jobs.get(first.id).sessionId;
+    return id && store.sessions.has(id) ? id : undefined;
+  });
+  const queued: string[] = [];
+  for (const prompt of ["one", "two", "three"]) queued.push((await jobs.dispatchChecked({ sessionId, prompt })).id);
+  const uuids = await waitFor(() => {
+    const ids = queued.map(id => jobs.get(id).forwardedInput?.uuid);
+    return ids.every(Boolean) ? ids : undefined;
+  });
+  const consumed = () => queued.map(id => !!jobs.get(id).forwardedInput?.consumed);
+  assert.deepEqual(consumed(), [false, false, false]);
+  emitProtocol(f.children[0]!, uuids.slice(0, 2).map(command_uuid => ({ type: "command_lifecycle", state: "started", command_uuid })));
+  await waitFor(() => consumed()[1]);
+  assert.deepEqual(consumed(), [true, true, false]);
+  assert.equal(jobs.get(queued[0]!).state, "running");
+  await assert.rejects(jobs.unqueue(queued[0]!), { code: "input_consumed" });
+  assert.equal((await f.messages()).some(message => message.request?.subtype === "cancel_async_message"), false, "a consumed batch is never cancelled");
+});
+
 for (const consumed of [false, true]) test(`Claude jobs recall ${consumed ? "reports consumed native input" : "returns native queued input after the earlier result"}`, async t => {
   t.after(async () => { await jobs.stop(); await source.stop(); store.close(); });
   const f = await setup(t);

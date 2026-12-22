@@ -2,7 +2,7 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import type { AgentSource, HubEvent, Job, JobState, Page, SessionMeta, SessionStatus, SourceSettings, UncollectedCodexResult } from "../model/index.ts";
+import type { AgentSource, HubEvent, Job, JobState, Page, SessionMeta, SessionStatus, SourceSettings, TaskSubscription, UncollectedCodexResult } from "../model/index.ts";
 import { McpSessionUsage, log } from "./observability.ts";
 import { controlSettings, prefixedPrompt } from "./inputs.ts";
 import { publicSession } from "../model/tasks.ts";
@@ -110,6 +110,13 @@ export class HubStore {
     }
     if (event.type === "tool_call_update") {
       const key = `${event.sessionId}:${event.callId}`;
+      if (this.dispatchCalls.has(key) && ["completed", "failed"].includes(event.status ?? "")) {
+        this.dispatchCalls.delete(key);
+        // The result may be plain JSON or JSON escaped inside an MCP content block.
+        const jobId = event.status === "completed" ? /\\?"id\\?"\s*:\s*\\?"([0-9a-f-]{36})\\?"/i.exec(event.output ?? "")?.[1] : undefined;
+        if (jobId) this.linkDispatchedJob(jobId, event.sessionId);
+        return;
+      }
       const pending = this.parentCancelCalls.get(key);
       if (!pending || !["completed", "failed"].includes(event.status ?? "")) return;
       this.parentCancelCalls.delete(key);
@@ -121,6 +128,10 @@ export class HubStore {
     }
     if (event.type !== "tool_call" ||
       !(/^mcp__(?:agenthub|wheelhouse|agent-hub)__/.test(event.name) || ["agenthub", "wheelhouse", "agent-hub"].includes(event.server ?? ""))) return;
+    if (/(?:^|__)dispatch$/.test(event.name)) {
+      this.dispatchCalls.add(`${event.sessionId}:${event.callId}`);
+      return;
+    }
     const input = event.input as { id?: unknown; json?: unknown } | null | undefined;
     let id = typeof input?.id === "string" ? input.id : undefined;
     if (!id && typeof input?.json === "string") {
@@ -139,11 +150,41 @@ export class HubStore {
     }
     if (!/(?:^|__)get_job$/.test(event.name)) return;
     const job = this.getJob(id);
-    if (!job || job.parentSessionId !== event.sessionId || !["completed", "failed", "cancelled"].includes(job.state) || !job.endedAt) return;
+    if (!job || !["completed", "failed", "cancelled"].includes(job.state) || !job.endedAt) return;
     const readAt = Date.parse(event.ts), endedAt = Date.parse(job.endedAt);
     if (!Number.isFinite(readAt) || readAt < endedAt) return;
-    this.markJobReport(id, "read", undefined, event.ts);
+    for (const state of ["pending", "reminder"] as const) for (const item of this.subscriptions(state)) {
+      if (item.targetId === id && item.subscriberId === event.sessionId) this.saveSubscription({ ...item, state: "read" });
+    }
+    if (job.parentSessionId === event.sessionId) this.markJobReport(id, "read", undefined, event.ts);
   }
+  /**
+   * Records the session whose dispatch call returned this job as its parent. The prompt match made before the
+   * job is created can miss a caller whose events arrive late; the returned job id identifies it exactly.
+   */
+  private linkDispatchedJob(id: string, parentSessionId: string): void {
+    const job = this.getJob(id);
+    if (!job || job.parentSessionId || job.reportForJobId || job.sessionId === parentSessionId) return;
+    // A follow-up does not move a session that already has a parent.
+    if (job.sessionId && this.sessionParents.has(job.sessionId)) return;
+    this.lateParents.set(id, parentSessionId);
+    this.saveJob(job);
+    for (const listener of this.lateParentListeners) listener(this.getJob(id)!);
+  }
+
+  /** Applies a parent found after dispatch to a job object read before that. */
+  adoptParent(job: Job): void {
+    const parentSessionId = this.lateParents.get(job.id);
+    if (!parentSessionId) return;
+    job.parentSessionId ??= parentSessionId;
+    if (job.sessionId && job.parentSessionId === parentSessionId) this.setSessionParent(job.sessionId, parentSessionId);
+  }
+
+  subscribeLateParents(listener: (job: Job) => void): () => void {
+    this.lateParentListeners.add(listener);
+    return () => { this.lateParentListeners.delete(listener); };
+  }
+
   parentCancelledJob(id: string, parentSessionId: string, endedAt: string): boolean {
     const cancel = this.parentCancels.get(id);
     return cancel?.parentSessionId === parentSessionId && Number.isFinite(Date.parse(cancel.at)) && Date.parse(cancel.at) <= Date.parse(endedAt);
@@ -163,6 +204,9 @@ export class HubStore {
   private jobListeners = new Set<(job: Job) => void>();
   private parentCancels = new Map<string, { parentSessionId: string; at: string }>();
   private parentCancelCalls = new Map<string, { jobId: string; parentSessionId: string; at: string }>();
+  private dispatchCalls = new Set<string>();
+  private lateParents = new Map<string, string>();
+  private lateParentListeners = new Set<(job: Job) => void>();
   private metadataJson = new Map<string, string>();
   private sessionFavorites = new Map<string, SessionFavorite>();
   private legacyHistory = new Set<string>();
@@ -187,6 +231,8 @@ export class HubStore {
       CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS codex_result_actions (job TEXT PRIMARY KEY, dispatch_id TEXT, accepted INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS codex_result_dispatch ON codex_result_actions(dispatch_id);
+      CREATE TABLE IF NOT EXISTS task_subscriptions (id TEXT PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS task_subscription_states ON task_subscriptions(state);
       CREATE TABLE IF NOT EXISTS session_images (session_id TEXT NOT NULL, idx INTEGER NOT NULL, path TEXT NOT NULL, event_seq INTEGER NOT NULL, slot INTEGER NOT NULL,
         PRIMARY KEY(session_id, idx), UNIQUE(session_id, event_seq, slot));
       CREATE INDEX IF NOT EXISTS job_states ON jobs(state);
@@ -331,6 +377,7 @@ export class HubStore {
   }
 
   saveJob(job: Job, codexResults?: string[]): void {
+    this.adoptParent(job);
     const { queueOrder: _queueOrder, ...body } = job;
     const save = () => this.prepare("INSERT INTO jobs VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, body=excluded.body RETURNING rowid")
       .get(job.id, job.state, JSON.stringify(body))!;
@@ -371,6 +418,20 @@ export class HubStore {
   getJob(id: string): Job | undefined {
     const row = this.prepare("SELECT rowid, body FROM jobs WHERE id=?").get(id);
     return row ? readJob(row) : undefined;
+  }
+
+  saveSubscription(subscription: TaskSubscription): void {
+    this.prepare("INSERT INTO task_subscriptions VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, body=excluded.body")
+      .run(subscription.id, subscription.state, JSON.stringify(subscription));
+  }
+
+  getSubscription(id: string): TaskSubscription | undefined {
+    const row = this.prepare("SELECT body FROM task_subscriptions WHERE id=?").get(id);
+    return row ? JSON.parse(row.body as string) as TaskSubscription : undefined;
+  }
+
+  subscriptions(state: TaskSubscription["state"]): TaskSubscription[] {
+    return this.prepare("SELECT body FROM task_subscriptions WHERE state=? ORDER BY rowid").all(state).map(row => JSON.parse(row.body as string) as TaskSubscription);
   }
 
   jobByClientRequestId(id: string): Job | undefined {

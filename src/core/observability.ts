@@ -95,9 +95,23 @@ export class McpSessionUsage {
   private readonly max: number;
   private readonly dispatches: { sessionId: string; text: string; truncated: boolean; at: number }[] = [];
   private readonly dispatchListeners = new Set<() => void>();
+  private readonly callOwners = new Map<string, string>();
+  private readonly callListeners = new Set<() => void>();
   constructor(max = 20000) { this.max = max; }
 
-  /** Sessions whose recent hub `dispatch` tool call carried this prompt; an MCP request does not say who sent it. */
+  /** Session that made the hub tool call with this id. Its event can trail the MCP request, so wait briefly. */
+  waitForCaller(callId: string, timeoutMs = 5_000): Promise<string | undefined> {
+    const known = this.callOwners.get(callId);
+    if (known) return Promise.resolve(known);
+    return new Promise(resolve => {
+      const finish = () => { clearTimeout(timeout); this.callListeners.delete(onCall); resolve(this.callOwners.get(callId)); };
+      const onCall = () => { if (this.callOwners.has(callId)) finish(); };
+      const timeout = setTimeout(finish, timeoutMs);
+      this.callListeners.add(onCall);
+    });
+  }
+
+  /** Sessions whose recent hub `dispatch` tool call carried this prompt, for clients that do not identify the call. */
   findDispatchers(prompt: string, now = Date.now(), windowMs = 120_000): string[] {
     const found = new Set<string>();
     for (const call of this.dispatches) {
@@ -162,6 +176,9 @@ export class McpSessionUsage {
     this.recordDispatch(event);
     const changed = new Set([event.sessionId]);
     this.calls.set(key, { sessionId: event.sessionId, call: event.callId, seq: event.seq, ts: event.ts });
+    // A forked session replays its original's calls; the first owner is the real caller.
+    if (!this.callOwners.has(event.callId)) this.callOwners.set(event.callId, event.sessionId);
+    for (const listener of this.callListeners) listener();
     const entry = this.sessions.get(event.sessionId) ?? { sessionId: event.sessionId, lastCall: event.ts, count: 0 };
     entry.count++;
     if (event.ts >= entry.lastCall) { entry.lastCall = event.ts; entry.call = event.callId; entry.seq = event.seq; }
@@ -170,6 +187,7 @@ export class McpSessionUsage {
       const oldestKey = this.calls.keys().next().value!;
       const oldest = this.calls.get(oldestKey)!;
       this.calls.delete(oldestKey);
+      if (this.callOwners.get(oldest.call) === oldest.sessionId) this.callOwners.delete(oldest.call);
       const retained = this.sessions.get(oldest.sessionId)!;
       retained.count--;
       if (!retained.count) this.sessions.delete(oldest.sessionId);

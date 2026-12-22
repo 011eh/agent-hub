@@ -73,7 +73,7 @@ test("get_session digest handles ids and timestamps independently and preserves 
     event(3, { type: "tool_call_update", callId: "cmd", status: "completed", output: "y".repeat(500), exitCode: 0 }),
     event(4, { type: "message_delta", itemId: "stream", text: "pending" }),
   ]);
-  const compact = await get(tools);
+  const compact = await get(tools, { includeToolDetails: true });
   assert.equal((compact.events[0]!.text as string).length, 1500);
   assert.equal((compact.events[1]!.input as string).length, 400);
   assert.equal((compact.events[1]!.output as string).length, 400);
@@ -168,7 +168,7 @@ test("get_session digest merges a tool call with its updates and removes duplica
     event(5, { type: "status_changed", status: "idle" }),
     event(6, { type: "status_changed", status: "error", error: "failed" }),
   ]);
-  const result = await get(tools);
+  const result = await get(tools, { includeToolDetails: true });
   const call = result.events.find(entry => entry.type === "tool_call")!;
   assert.equal(call.callId, undefined);
   assert.equal(call.name, "shell");
@@ -178,6 +178,38 @@ test("get_session digest merges a tool call with its updates and removes duplica
   assert.equal(result.events.filter(entry => entry.type === "tool_call_update").length, 0);
   assert.deepEqual(result.events.filter(entry => entry.type === "status_changed").map(entry => entry.status), ["idle", "error"]);
   assert.equal(result.events.find(entry => entry.status === "error")!.error, "failed");
+});
+
+test("get_session shows one line per tool call, keeps failures and expands one record by seq", async () => {
+  const long = "x".repeat(3000);
+  const tools = makeEvents([
+    event(1, { type: "tool_call", callId: "a", name: "PowerShell", input: { command: "git status", description: "Check the tree" } }),
+    event(2, { type: "tool_call", callId: "b", name: "command", input: { command: "D:\\Program Files\\PowerShell\\7\\pwsh.exe\n-Command\nnpm   test" } }),
+    event(3, { type: "message", role: "assistant", itemId: "note", text: "between" }),
+    event(4, { type: "tool_call_update", callId: "b", status: "failed", output: "1 failed", exitCode: 1 }),
+    event(5, { type: "tool_call_update", callId: "a", status: "running", outputDelta: "part" }),
+    event(6, { type: "tool_call_update", callId: "a", status: "completed", output: long, exitCode: 0 }),
+    event(7, { type: "tool_call", callId: "c", name: "exec", input: "const r = await tools.run();\n" + long }),
+    event(8, { type: "tool_call_update", callId: "gone", status: "completed", output: long }),
+  ]);
+  const digest = await get(tools, { maxFieldChars: 1500 });
+  assert.deepEqual(digest.events.filter(entry => entry.type !== "message").map(entry => ({ ...entry, summary: String(entry.summary).slice(0, 28) })), [
+    { seq: 4, type: "tool_call", name: "command", status: "failed", output: "1 failed", exitCode: 1, summary: "npm test" },
+    { seq: 6, type: "tool_call", name: "PowerShell", status: "completed", summary: "Check the tree" },
+    { seq: 7, type: "tool_call", name: "exec", summary: "const r = await tools.run();" },
+    { seq: 8, type: "tool_call_update", status: "completed", summary: "undefined" },
+  ]);
+  assert.equal(String(digest.events.find(entry => entry.seq === 7)!.summary).length, 160);
+  // Any seq of an interleaved call expands that call, not its neighbours.
+  for (const seq of [1, 5, 6]) {
+    const { event: record } = await get(tools, { seq }) as unknown as { event: Record<string, unknown> };
+    assert.equal(record.name, "PowerShell");
+    assert.match(String(record.input), /git status/);
+    assert.equal(record.output, long);
+  }
+  assert.equal(String(((await get(tools, { seq: 6, maxFieldChars: 200 })) as unknown as { event: { output: string } }).event.output).length, 200);
+  assert.equal(((await get(tools, { seq: 3 })) as unknown as { event: { text: string } }).event.text, "between");
+  await assert.rejects(get(tools, { seq: 99 }), /No event with seq 99/);
 });
 
 test("get_session digest keeps backward and forward cursors continuous across mixed records", async () => {

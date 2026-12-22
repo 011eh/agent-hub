@@ -28,7 +28,7 @@ function slashAction(kind: string, prompt: string, items?: InputItem[]): JobActi
   return { action, actionArgs: args };
 }
 
-function sessionBusy(meta: SessionMeta | undefined): boolean {
+export function sessionBusy(meta: SessionMeta | undefined): boolean {
   return meta?.status === "running" || meta?.status === "compacting" ||
     meta?.status === "waiting_approval" && (meta.pendingAsyncQuestion?.turnActive !== false || !!meta.pendingApprovals?.length);
 }
@@ -115,6 +115,7 @@ export class JobRunner {
   private started = false;
   private stopped = false;
   private unsubscribeSessions?: () => void;
+  private unsubscribeLateParents?: () => void;
   private reportRecalls = new Map<string, Promise<void>>();
 
   constructor(store: HubStore, config: Pick<HubConfig, "machine" | "dispatch"> & { fake?: boolean }, options: JobRunnerOptions = {}) {
@@ -174,6 +175,14 @@ export class JobRunner {
         queueMicrotask(() => this.pump());
       }
     });
+    this.unsubscribeLateParents = this.store.subscribeLateParents(job => {
+      if (!["completed", "failed", "cancelled"].includes(job.state) || job.parentReportState || !job.endedAt) return;
+      // Replayed history also links old jobs; only a recent completion is still news to the parent.
+      if (Date.now() - Date.parse(job.endedAt) > this.settings.directReportMinutes * 60_000) return;
+      this.store.markJobReport(job.id, "pending");
+      // Let the source finish publishing the caller's events first.
+      queueMicrotask(() => { if (!this.stopped) this.reportFinishedJob(job); });
+    });
     for (const job of this.recoveredRetries.values()) {
       const active: ActiveJob = { controller: new AbortController(), ready: Promise.withResolvers<void>(), sessionIds: new Set() };
       if (job.sessionId) active.sessionIds.add(job.sessionId);
@@ -201,6 +210,8 @@ export class JobRunner {
     };
     this.pump();
   }
+
+  get directReportMinutes(): number { return this.settings.directReportMinutes; }
 
   get(id: string): Job {
     const job = this.store.getJob(id);
@@ -1114,6 +1125,7 @@ export class JobRunner {
         }
         job.forwardedInput = job.kind === "claude" ? { uuid: input?.uuid, priority: priority ?? "later" } : { uuid: input?.uuid };
         this.store.saveJob(job);
+        input?.onConsumed?.(() => this.markConsumed([job], input.uuid));
         return true;
       } catch (error) {
         this.rejectedExternalInputs.set(meta.sessionId, meta.lastTurnStartedAt);
@@ -1227,6 +1239,7 @@ export class JobRunner {
           : { uuid: input?.uuid, ...(members.length > 1 ? { batchId: members[0]!.id } : {}) };
         this.store.saveJob(job);
       }
+      input?.onConsumed?.(() => this.markConsumed(members, input.uuid));
       return true;
     } catch (error) {
       if (active.controller.signal.aborted) return true;
@@ -1247,6 +1260,19 @@ export class JobRunner {
         this.queue.sort((left, right) => this.get(left).queueOrder! - this.get(right).queueOrder!);
       }
       return !queued;
+    }
+  }
+
+  /** The agent took these inputs out of its own queue, so clients stop listing them as queued. */
+  private markConsumed(jobs: Job[], uuid?: string): void {
+    if (this.stopped) return;
+    for (const job of jobs) {
+      // A recalled or promoted input no longer carries this UUID.
+      const current = this.get(job.id);
+      if (current.state !== "running" || current.forwardedInput?.uuid !== uuid || current.forwardedInput?.consumed) continue;
+      current.forwardedInput!.consumed = true;
+      if (job.forwardedInput?.uuid === uuid) job.forwardedInput!.consumed = true;
+      this.store.saveJob(current);
     }
   }
 
@@ -1303,6 +1329,7 @@ export class JobRunner {
   private finish(job: Job, state: JobState, exitCode: number, error?: string, members?: Job[]): void {
     Object.assign(job, { state, exitCode, endedAt: new Date().toISOString(), error, retry: undefined });
     const completedMembers = members ?? this.active.get(job.id)?.mergedJobs ?? [];
+    for (const finished of [job, ...completedMembers]) this.store.adoptParent(finished);
     if (job.parentSessionId && state === "cancelled" && job.endedAt && this.store.parentCancelledJob(job.id, job.parentSessionId, job.endedAt)) {
       job.parentReportState = "handled";
     } else if (job.parentSessionId && !job.reportForJobId && !job.parentReportState) job.parentReportState = "pending";
@@ -1486,6 +1513,7 @@ export class JobRunner {
   async stop(): Promise<void> {
     this.stopped = true;
     this.unsubscribeSessions?.();
+    this.unsubscribeLateParents?.();
     for (const active of this.active.values()) {
       if (active.retryNow && !active.controller.signal.aborted) active.suspendRetry = true;
       active.controller.abort();

@@ -25,9 +25,11 @@ import type { PeerTestResult } from "../model/system.ts";
 import { ControlError, type Job } from "../model/index.ts";
 import { JobRunner } from "../core/jobs.ts";
 import { CodexResultNotices, defaultCodexResultCommand } from "../core/codex-results.ts";
+import { TaskSubscriptions } from "../core/subscriptions.ts";
 import { conversationMarkdown, exportContentHeader, exportFilename, formatExportEvent, sessionExportHeader, type ExportContent } from "../core/session-export.ts";
 import { ComposerService } from "../core/composer.ts";
 import { imageMime } from "../core/inputs.ts";
+import { FileBrowser, type FileBrowserLauncher } from "../core/file-browser.ts";
 import type { LifecycleAction, LifecycleController } from "../core/lifecycle.ts";
 const version = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
 const startedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
@@ -108,6 +110,7 @@ async function readJson(req: IncomingMessage, allowEmpty = false, maxBytes = 64 
 export class HubHttpServer {
   readonly jobs: JobRunner;
   readonly codexResults: CodexResultNotices;
+  private subscriptions: TaskSubscriptions;
   private composer: ComposerService;
   private ownsJobs: boolean;
   private local?: Server;
@@ -122,10 +125,11 @@ export class HubHttpServer {
   private settingsQueue: Promise<unknown> = Promise.resolve();
   private closed = false;
   readonly peers: PeerManager;
+  private fileBrowser: FileBrowser;
   readonly logger = hubLogger;
   readonly mcpCalls = new McpCallLog(500, this.logger);
 
-  constructor(store: HubStore, config: HubConfig, healthProvider?: () => SourceHealth[], jobs?: JobRunner, lifecycle?: LifecycleController) {
+  constructor(store: HubStore, config: HubConfig, healthProvider?: () => SourceHealth[], jobs?: JobRunner, lifecycle?: LifecycleController, fileBrowserLauncher?: FileBrowserLauncher) {
     this.store = store;
     this.config = validateConfig(config);
     this.jobs = jobs ?? new JobRunner(store, config);
@@ -133,8 +137,10 @@ export class HubHttpServer {
       () => config.dispatch?.codexResultCommand ?? defaultCodexResultCommand);
     this.composer = new ComposerService(store, this.jobs, config.database === ":memory:" ? resolve("data") : dirname(resolve(config.database)));
     this.peers = new PeerManager(config.peers, path => this.composer.readUpload(path));
+    this.fileBrowser = new FileBrowser(fileBrowserLauncher);
     this.ownsJobs = !jobs;
     this.hub = new HubAggregator(store, this.peers, config.machine, config.machineLabel, this.jobs, config.machineColor, config.machineIcon);
+    this.subscriptions = this.hub.subscriptions = new TaskSubscriptions(store, this.jobs, config.machine);
     this.streams = new EventStreams(store, this.peers);
     this.healthProvider = healthProvider;
     this.lifecycle = lifecycle;
@@ -161,6 +167,7 @@ export class HubHttpServer {
       await this.peers.refresh();
       await this.codexResults.start();
       if (this.ownsJobs) this.jobs.start();
+      this.subscriptions.start();
       return { port, lanPort };
     } catch (error) {
       await this.close();
@@ -259,6 +266,7 @@ export class HubHttpServer {
       if (await this.peerConversationRoute(req, res, url)) return;
       if (await this.jobsRoute(req, res, url)) return;
       if (await this.favoriteRoute(req, res, url)) return;
+      if (await this.fileBrowserRoute(req, res, url, lan)) return;
       if (await this.fileImageRoute(req, res, url)) return;
       if (await this.composerRoute(req, res, url)) return;
       if (req.method !== "GET" && req.method !== "HEAD") {
@@ -626,6 +634,56 @@ export class HubHttpServer {
     return true;
   }
 
+  private async fileBrowserRoute(req: IncomingMessage, res: ServerResponse, url: URL, lan: boolean): Promise<boolean> {
+    const match = /^\/api\/sessions\/([^/]+)\/files\/(list|content|open|access)$/.exec(url.pathname);
+    if (!match) return false;
+    const id = decodeURIComponent(match[1]!);
+    const operation = match[2]!;
+    if (operation === "open") {
+      if (req.method !== "POST") { res.setHeader("Allow", "POST"); throw new RequestError(405, "POST required"); }
+      if (lan || !isLoopback(req.socket.remoteAddress)) throw new RequestError(403, "Opening files is available only from the local loopback listener");
+      if (this.hub.isPeerSession(id)) throw new PeerUnavailable("Opening files for peer sessions is not supported", 501);
+      const session = this.store.sessions.get(id);
+      if (!session) throw new ControlError("not_found", "Session not found");
+      const body = await readJson(req) as Record<string, unknown> | null;
+      if (!body || typeof body !== "object" || typeof body.path !== "string" || (body.action !== "open" && body.action !== "reveal")) {
+        throw new ControlError("invalid", "File open request must include a path and action");
+      }
+      json(res, await this.fileBrowser.open(session.cwd ?? "", body.path, body.action));
+      return true;
+    }
+    if (req.method !== "GET") { res.setHeader("Allow", "GET"); throw new RequestError(405, "GET required"); }
+    if (operation === "access") {
+      const session = this.store.sessions.get(id);
+      if (!session && !this.hub.isPeerSession(id)) throw new ControlError("not_found", "Session not found");
+      json(res, { openAllowed: !this.hub.isPeerSession(id) && !lan && isLoopback(req.socket.remoteAddress) });
+      return true;
+    }
+    const path = url.searchParams.get("path") ?? "";
+    if (this.hub.isPeerSession(id)) {
+      const forwarded = await this.hub.forwardSession(id, `/api/sessions/{sessionId}/files/${operation}${url.search}`, "GET");
+      const error = forwarded.body && typeof forwarded.body === "object" ? (forwarded.body as { error?: unknown }).error : undefined;
+      if ([405, 501].includes(forwarded.status) || forwarded.status === 404 && error === "not found") {
+        throw new PeerUnavailable("Peer does not support session file browsing. Upgrade the peer hub.", 501);
+      }
+      const peerBody = forwarded.body && typeof forwarded.body === "object" && !Array.isArray(forwarded.body)
+        ? { ...forwarded.body as Record<string, unknown>, openAllowed: false } : forwarded.body;
+      this.writePeerResponse(res, { ...forwarded, body: peerBody });
+      return true;
+    }
+    const session = this.store.sessions.get(id);
+    if (!session) throw new ControlError("not_found", "Session not found");
+    const cwd = session.cwd ?? "";
+    if (operation === "list") {
+      json(res, { ...await this.fileBrowser.list(cwd, path), openAllowed: !lan && isLoopback(req.socket.remoteAddress) });
+      return true;
+    }
+    const rawOffset = url.searchParams.get("offset");
+    const offset = rawOffset === null ? 0 : Number(rawOffset);
+    json(res, await this.fileBrowser.content(cwd, path, offset));
+    return true;
+  }
+
   private async composerRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
     const upload = /^\/api\/uploads(?:\/([^/]+))?$/.exec(url.pathname);
     const image = /^\/api\/sessions\/([^/]+)\/images\/(\d+)$/.exec(url.pathname);
@@ -862,6 +920,7 @@ export class HubHttpServer {
   async close(): Promise<void> {
     this.closed = true;
     clearInterval(this.peerTimer);
+    await this.subscriptions.stop();
     await this.codexResults.stop();
     if (this.ownsJobs) await this.jobs.stop();
     this.streams.close();

@@ -1,5 +1,5 @@
-import { useContext, useRef, useState, useSyncExternalStore } from "react";
-import type { Job, SessionMeta } from "./model";
+import { createContext, Fragment, useContext, useRef, useState, useSyncExternalStore } from "react";
+import type { Job, SessionMeta, UncollectedCodexResult } from "./model";
 import { catalog, ControlRequestError, controlApi, recordJob } from "./data";
 import { composerDisabledReason, rememberTerminalConsent, staleSessionReason, terminalNeedsConfirmation } from "./controlState";
 import { ComposerVariant, TerminalConfirm } from "./Composer";
@@ -10,6 +10,9 @@ import { Icon } from "./icons";
 interface ResultsProps {
   session: SessionMeta; continueDisabledReason?: string; dismissDisabledReason?: string;
 }
+
+/** Scrolls the session list to a session and flashes its row, like double-clicking a tab. */
+export const RevealSession = createContext<((id: string) => void) | undefined>(undefined);
 
 function busy(session: SessionMeta) {
   return session.status === "running" || session.status === "compacting" || session.status === "waiting_approval";
@@ -35,7 +38,14 @@ export function BoardCodexResults({ session, compact }: { session: SessionMeta; 
 
 function CodexResults({ session, continueDisabledReason, dismissDisabledReason, compact }: ResultsProps & { compact?: boolean }) {
   const results = session.uncollectedCodexResults ?? [];
-  const [pending, setPending] = useState(false);
+  const sessions = useSyncExternalStore(catalog.subscribe, () => catalog.value.sessions);
+  const reveal = useContext(RevealSession);
+  // Results of a peer name its own machine, so they are matched by native id.
+  const locate = (result: UncollectedCodexResult) => {
+    const target = reveal && (sessions.find(item => item.sessionId === result.sessionId)
+      ?? sessions.find(item => item.machine === session.machine && item.nativeId === result.nativeId));
+    return target && { title: `${t.locateSession}\n${target.title || target.nativeId}`, onClick: () => reveal(target.sessionId) };
+  };  const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [confirmJobs, setConfirmJobs] = useState<string[]>();
   const inFlight = useRef(false);
@@ -73,16 +83,25 @@ function CodexResults({ session, continueDisabledReason, dismissDisabledReason, 
     {compact ? <>
       <span className={error ? "sc-line codex-results-error" : "sc-line sc-warning"}
         role={error ? "alert" : undefined} title={error || summary}>{error || summary}</span>
-      {results.map(result => result.nativeId && <CopyButton key={result.job} value={result.nativeId}
-        accessibleLabel={`${text.copySessionId} · ${result.tag || result.job}`}
-        title={`${text.copySessionId}\n${result.nativeId}`} />)}
+      {results.map(result => {
+        const target = locate(result);
+        return <Fragment key={result.job}>
+          {target && <button type="button" className="codex-result-locate" {...target} aria-label={`${t.locateSession} · ${result.tag || result.job}`}><Icon name="list" size={13} /></button>}
+          {result.nativeId && <CopyButton value={result.nativeId}
+            accessibleLabel={`${text.copySessionId} · ${result.tag || result.job}`}
+            title={`${text.copySessionId}\n${result.nativeId}`} />}
+        </Fragment>;
+      })}
     </> :
       <div className="codex-results-summary"><Icon name="alert" size={14} /><strong>{t.uncollectedCodexResults}</strong>
         <ul>{results.map(result => {
-          const label = result.source === "hub" && result.state === "completed" ? t.jobResultCompleted
-            : result.source === "hub" && result.state === "cancelled" ? t.jobResultCancelled
+          const target = locate(result);
+          const label = result.state === "completed" ? t.jobResultCompleted
+            : result.state === "cancelled" ? t.jobResultCancelled
               : result.code === 0 ? t.codexResultSucceeded : t.codexResultFailed.replace("{code}", String(result.code));
-          return <li key={result.job}><span className="codex-result-name" title={result.job}>{result.tag || result.job}</span>
+          return <li key={result.job}>{target
+            ? <button type="button" className="codex-result-name codex-result-locate" {...target}>{result.tag || result.job}</button>
+            : <span className="codex-result-name" title={result.job}>{result.tag || result.job}</span>}
           <span className={result.state === "completed" || result.code === 0 ? "codex-result-success" : "codex-result-failure"}>{label}</span>
           {result.nativeId && <CopyButton value={result.nativeId} accessibleLabel={`${text.copySessionId} · ${result.tag || result.job}`}
             title={`${text.copySessionId}\n${result.nativeId}`} />}

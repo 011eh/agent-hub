@@ -749,6 +749,7 @@ export class SessionCache extends Observable<SessionData> {
   private confirmedSeq = 0;
   private generation = 0;
   private filling?: Promise<void>;
+  private refillRequested = false;
   private olderCursor = 0;
   private olderRequest?: object;
   private olderFlight?: Promise<void>;
@@ -810,9 +811,15 @@ export class SessionCache extends Observable<SessionData> {
             .filter((event) => event.sessionId === this.id);
           // A later frame can be rendered even when an earlier one was lost.
           // Only advance across gaps after a REST page has confirmed them.
-          for (const event of events)
+          let gap = false;
+          for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
             if (event.seq === this.confirmedSeq + 1) this.confirmedSeq = event.seq;
+            else if (event.seq > this.confirmedSeq + 1) gap = true;
+          }
           this.merge(events);
+          if (gap) void this.fillGap(true).catch(error => {
+            if (generation === this.generation) this.update({ ...this.value, error: String(error) });
+          });
         },
         (connection) => { if (generation === this.generation) this.update({ ...this.value, connection }); },
         () => this.fillGap(),
@@ -918,12 +925,19 @@ export class SessionCache extends Observable<SessionData> {
     }
   }
 
-  fillGap(): Promise<void> {
+  fillGap(refreshAfterCurrent = false): Promise<void> {
     if (!this.filling) {
-      const filling = this.fetchGap().finally(() => {
+      const filling = (async () => {
+        do {
+          this.refillRequested = false;
+          await this.fetchGap();
+        } while (this.refillRequested);
+      })().finally(() => {
         if (this.filling === filling) this.filling = undefined;
       });
       this.filling = filling;
+    } else if (refreshAfterCurrent) {
+      this.refillRequested = true;
     }
     return this.filling;
   }

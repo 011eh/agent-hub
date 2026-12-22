@@ -9,6 +9,7 @@ import { validCodexJobId } from "./session-links.ts";
 export const defaultCodexJobsDirectory = () => join(homedir(), ".agent-state", "codex-run", "jobs");
 export const defaultCodexResultCommand = 'node "$HOME/.claude/skills/cli-agents/scripts/codex-run.mjs" --wait';
 const GRACE_MS = 30_000;
+const wrapperIds = (results: UncollectedCodexResult[]) => results.filter(result => !result.source || result.source === "wrapper").map(result => result.job);
 
 /** Reads only wrapper jobs identified by explicit local session links. */
 export class CodexResultNotices {
@@ -79,6 +80,16 @@ export class CodexResultNotices {
           ...(job.tag ? { tag: job.tag } : {}) });
         results.set(job.parentSessionId, parentResults);
       }
+      for (const item of this.store.subscriptions("reminder")) {
+        if (!this.localHubParent(this.store.sessions.get(item.subscriberId))) continue;
+        const sessionId = item.targetKind === "session" ? item.targetId : this.store.getJob(item.targetId)?.sessionId;
+        const target = sessionId ? this.store.sessions.get(sessionId) : undefined;
+        const tag = target?.title ?? this.store.getJob(item.targetId)?.tag;
+        const entries = results.get(item.subscriberId) ?? [];
+        entries.push({ job: item.id, code: item.code ?? 1, finished: Date.parse(item.endedAt!), source: "subscription", state: item.outcome,
+          ...(sessionId ? { sessionId } : {}), ...(target ? { nativeId: target.nativeId } : {}), ...(tag ? { tag } : {}) });
+        results.set(item.subscriberId, entries);
+      }
       const parentIds = new Set([...this.results.keys(), ...results.keys()]);
       this.results = results;
       for (const id of parentIds) this.publish(id);
@@ -97,6 +108,7 @@ export class CodexResultNotices {
 
   private eligible(meta: SessionMeta, result: UncollectedCodexResult): boolean {
     if (result.source === "hub") return this.localHubParent(meta) && this.store.getJob(result.job)?.parentReportState === "reminder";
+    if (result.source === "subscription") return this.localHubParent(meta) && this.store.getSubscription(result.job)?.state === "reminder";
     return this.localParent(meta) && !["running", "compacting", "waiting_approval"].includes(meta.status)
       && this.now() - result.finished > GRACE_MS
       && ![meta.lastTurnStartedAt, meta.lastPromptAt].some(at => at && Date.parse(at) > result.finished)
@@ -123,12 +135,23 @@ export class CodexResultNotices {
   private publish(sessionId: string): void {
     const meta = this.store.sessions.get(sessionId);
     if (!meta) return;
-    const hubResult = [...this.results.get(sessionId) ?? [], ...meta?.uncollectedCodexResults ?? []].some(result => result.source === "hub");
+    const hubResult = [...this.results.get(sessionId) ?? [], ...meta?.uncollectedCodexResults ?? []].some(result => result.source === "hub" || result.source === "subscription");
     if (hubResult ? !this.localHubParent(meta) : !this.localParent(meta)) return;
     if (!this.results.has(sessionId) && !meta.uncollectedCodexResults) return;
     const eligible = (this.results.get(sessionId) ?? []).filter(result => this.eligible(meta, result));
     eligible.sort((a, b) => a.finished - b.finished || a.job.localeCompare(b.job));
     this.store.setUncollectedCodexResults(sessionId, eligible);
+  }
+
+  private subscriptionLine(result: UncollectedCodexResult): string {
+    const { targetKind, targetId } = this.store.getSubscription(result.job)!;
+    return `- Subscribed ${targetKind} ${targetId} (${result.state}): call AgentHub ${targetKind === "job" ? "get_job" : "get_resume_context"} with id "${targetId}" to collect its result.`;
+  }
+
+  private mark(result: UncollectedCodexResult, state: "handled" | "dismissed", reportJobId?: string): void {
+    if (result.source === "hub") this.store.markJobReport(result.job, state, reportJobId);
+    const subscription = result.source === "subscription" ? this.store.getSubscription(result.job) : undefined;
+    if (subscription) this.store.saveSubscription({ ...subscription, state, ...(reportJobId ? { reportJobId } : {}) });
   }
 
   act(sessionId: string, action: "continue" | "dismiss", input: unknown,
@@ -147,12 +170,11 @@ export class CodexResultNotices {
       if (!results.length) return { handled: true } as const;
       let dispatched: Job | undefined;
       if (action === "continue") {
-        const lines = results.map(result => result.source === "hub"
-          ? `- AgentHub child job ${result.job} (${result.state ?? (result.code === 0 ? "completed" : "failed")}, exit code ${result.code}, child session ${result.sessionId ?? "unknown"}): call AgentHub get_job with id "${result.job}" to collect its result.`
+        const lines = results.map(result => result.source === "subscription" ? this.subscriptionLine(result) : result.source === "hub"          ? `- AgentHub child job ${result.job} (${result.state ?? (result.code === 0 ? "completed" : "failed")}, exit code ${result.code}, child session ${result.sessionId ?? "unknown"}): call AgentHub get_job with id "${result.job}" to collect its result.`
           : `- Wrapper Codex job ${result.job} (${result.code === 0 ? "success" : `failure, exit code ${result.code}`}): ${this.codexResultCommand()} ${result.job}`);
         try {
           const input = { sessionId, prompt: `The following delegated jobs finished and their results remain uncollected. Collect each result as instructed, then continue the original task.\n${lines.join("\n")}`, ...(body.confirmTerminal === true ? { confirmTerminal: true } : {}) };
-          const wrapperJobs = results.filter(result => result.source !== "hub").map(result => result.job);
+          const wrapperJobs = wrapperIds(results);
           if (wrapperJobs.length) dispatched = await runner.dispatchCodexResultContinuation(input, wrapperJobs);
           else if (runner.dispatchChecked) dispatched = await runner.dispatchChecked(input);
           else throw new ControlError("unavailable", "Hub job continuation is unavailable");
@@ -160,12 +182,12 @@ export class CodexResultNotices {
           await this.refresh();
           throw error;
         }
-        for (const result of results) if (result.source === "hub") this.store.markJobReport(result.job, "handled", dispatched.id);
+        for (const result of results) this.mark(result, "handled", dispatched.id);
       }
       if (action === "dismiss") {
-        const wrapperJobs = results.filter(result => result.source !== "hub").map(result => result.job);
+        const wrapperJobs = wrapperIds(results);
         if (wrapperJobs.length) this.store.dismissCodexResults(wrapperJobs);
-        for (const result of results) if (result.source === "hub") this.store.markJobReport(result.job, "dismissed");
+        for (const result of results) this.mark(result, "dismissed");
       }
       this.publish(sessionId);
       return dispatched ?? { handled: true } as const;

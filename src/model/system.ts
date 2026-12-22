@@ -56,6 +56,8 @@ export interface EditableSettings extends ClientSettings {
   contextWindows: Record<string, number>;
   codexStalledMinutes: number;
   codexSpinAction: "flag" | "interrupt";
+  /** Absent in settings returned by older hubs. */
+  dispatch?: { directReportMinutes: number };
   /** Present in settings returned by older hubs with a separate LAN control switch. */
   control?: { lan: boolean };
 }

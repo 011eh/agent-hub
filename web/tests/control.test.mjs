@@ -10,6 +10,7 @@ import { applyEvents, emptyTimeline, withoutFileMentions } from "../src/timeline
 import { pendingUserMessages } from "../src/sessionSends.ts";
 import { codexInput } from "../../src/core/inputs.ts";
 import { mapItem, MAX_TEXT } from "../../src/sources/codex/mapping.ts";
+import { transcriptEvents } from "../../src/sources/claude/mapping.ts";
 import { absolutePath, filterCommands, fuzzyPositions, hubActionText, slashTrigger, sortSuggestions } from "../src/composerSuggestions.ts";
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aS1sAAAAASUVORK5CYII=", "base64");
 const webDist = fileURLToPath(new URL("../dist", import.meta.url));
@@ -205,6 +206,27 @@ test("Claude queued inputs flushed into one transcript entry all leave the queue
   assert.deepEqual([...delivery.delivered].sort(), ["first", "second"]);
   // Until the flush appears the follow-ups remain queued.
   assert.equal(pendingUserMessages([], [second, first], []).queued.length, 2);
+});
+
+test("Claude queued inputs merged into one text block all leave the queue", () => {
+  const sessionId = "local:claude:one", ts = "2026-12-22T13:13:50.685Z";
+  const base = { kind: "claude", sessionId, state: "running", mergedInto: "leader", createdAt: "2026-12-22T13:05:08Z" };
+  const first = { ...base, id: "first", prompt: "First queued", queueOrder: 2, forwardedInput: { uuid: "uuid-first", priority: "later" } };
+  const second = { ...base, id: "second", prompt: "Second queued", queueOrder: 3, forwardedInput: { uuid: "uuid-second", priority: "later" } };
+  const third = { ...base, id: "third", prompt: "Third queued", queueOrder: 4, forwardedInput: { uuid: "uuid-third", priority: "later" } };
+  const [event] = transcriptEvents({ type: "user", uuid: "uuid-second", timestamp: ts, mergedSendUuids: ["uuid-first"], message: { role: "user", content: "First queued\nSecond queued" } });
+  const { blocks } = applyEvents(emptyTimeline(), [{ ...event.body, seq: 10, ts, sessionId }]);
+  const delivery = pendingUserMessages([], [third, second, first], blocks);
+  assert.deepEqual([...delivery.delivered].sort(), ["first", "second"]);
+  assert.deepEqual(delivery.queued.map(({ job }) => job.id), ["third"], "a message that was not merged stays queued");
+  // The tab that sent them must not repeat the first text below the merged message.
+  const sends = [first, second].map(job => ({ id: `send-${job.id}`, jobId: job.id, job, baseSeq: 4, queued: true, tokens: [] }));
+  const consumed = [first, second].map(job => ({ ...job, forwardedInput: { ...job.forwardedInput, consumed: true } }));
+  const sent = pendingUserMessages(sends, consumed, blocks);
+  assert.deepEqual([sent.queued, sent.echoes], [[], []]);
+  // Consumption is reported before the transcript arrives: the texts move from the queue into the conversation.
+  const early = pendingUserMessages(sends, consumed, []);
+  assert.deepEqual([early.queued.length, early.echoes.length], [0, 2]);
 });
 
 test("forwarded Codex batches use one native echo per submission after reload", () => {
@@ -2803,6 +2825,86 @@ test("docked approvals hold the actions, the timeline records state and result, 
     state.controlAllowed = true; await hub.go(); state.failure = { status: 403, body: { error: "denied" } };
     await input.fill("denied text"); await input.press("Control+Enter"); await page.locator(".control-access-error").waitFor();
     await expect(page.locator(".composer")).toHaveCount(0); await expect(page.getByRole("button", { name: "新建对话", exact: true })).toBeDisabled();
+    assert.deepEqual(hub.errors, []);
+  } finally { await hub.close(); }
+});
+
+test("approval and question buttons stay visible while long content scrolls", { timeout: 60000 }, async () => {
+  const hub = await fixture(); const { page, state } = hub;
+  const at = new Date().toISOString();
+  const long = { requestId: "long", text: "Run a long script", details: Array.from({ length: 120 }, (_, i) => `line ${i}`).join("\n"), options: ["accept", "accept_session", "decline", "cancel"], at };
+  const questions = Array.from({ length: 4 }, (_, i) => ({ question: `Question ${i}?`, multiSelect: false, options: ["A", "B", "C"].map(label => ({ label, description: "Description of this option" })) }));
+  const ask = { requestId: "ask", text: "Questions", options: ["accept", "decline"], questions, at };
+  state.sessions[0] = { ...state.sessions[0], status: "waiting_approval", pendingApprovals: [long] };
+  const panel = page.locator(".pending-approvals");
+  const checkVisible = async () => {
+    for (const end of [false, true]) {
+      await panel.evaluate((element, bottom) => { element.scrollTop = bottom ? element.scrollHeight : 0; }, end);
+      const result = await panel.evaluate(element => {
+        const box = element.getBoundingClientRect();
+        return { scrolls: element.scrollHeight > element.clientHeight, buttons: [...element.querySelectorAll(".approval-actions button")].map(button => {
+          const rect = button.getBoundingClientRect();
+          return rect.top >= box.top && rect.bottom <= box.bottom && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        }) };
+      });
+      assert.equal(result.scrolls, true);
+      assert.ok(result.buttons.length && result.buttons.every(Boolean), JSON.stringify(result));
+    }
+  };
+  try {
+    await hub.go();
+    await panel.getByRole("button", { name: "查看更多", exact: true }).click();
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 420, height: 860 }]) { await page.setViewportSize(viewport); await checkVisible(); }
+    // Collapse shares the sticky footer, so it is reachable from either end of the request.
+    await panel.getByRole("button", { name: "收起", exact: true }).click();
+    await expect(panel.locator(".approval-details-content")).toHaveCount(0);
+    await panel.getByRole("button", { name: "查看更多", exact: true }).click();
+    if (process.env.APPROVAL_SHOTS) await page.screenshot({ path: join(process.env.APPROVAL_SHOTS, "approval-420.png") });
+    hub.update({ status: "waiting_approval", pendingApprovals: [ask] });
+    await panel.locator(".approval-questions").waitFor();
+    await checkVisible();
+    await page.setViewportSize({ width: 1440, height: 900 }); await checkVisible();
+    await panel.evaluate(element => { element.scrollTop = 0; });
+    if (process.env.APPROVAL_SHOTS) await page.screenshot({ path: join(process.env.APPROVAL_SHOTS, "questions-1440.png") });
+    assert.deepEqual(hub.errors, []);
+  } finally { await hub.close(); }
+});
+
+test("long approval details stay in place when opened and collapse from below", { timeout: 60000 }, async () => {
+  const hub = await fixture(); const { page, state } = hub;
+  const sessionId = state.sessions[0].sessionId;
+  const request = { requestId: "done", text: "Run a long script", details: Array.from({ length: 120 }, (_, i) => `line ${i}`).join("\n"), options: ["accept"] };
+  const chat = label => { for (let i = 0; i < 30; i++) hub.event(sessionId, { type: "message", role: "assistant", itemId: `${label}-${i}`, text: `${label} ${i}\n\nmore text` }); };
+  chat("before");
+  hub.event(sessionId, { type: "approval_request", ...request });
+  hub.event(sessionId, { type: "approval_resolved", requestId: "done", decision: "accept" });
+  try {
+    await hub.go();
+    const details = page.locator(".approval-record .approval-details"), summary = details.locator("summary");
+    const top = () => summary.evaluate(element => element.getBoundingClientRect().top - element.closest(".timeline-scroll").getBoundingClientRect().top);
+    await summary.waitFor();
+    const before = await top();
+    await summary.click();
+    const collapse = details.getByRole("button", { name: "收起", exact: true });
+    await collapse.waitFor(); await page.waitForTimeout(200);
+    assert.ok(Math.abs(await top() - before) < 3, `opened at ${await top()}, was ${before}`);
+    await collapse.scrollIntoViewIfNeeded(); await page.waitForTimeout(100);
+    assert.ok(await top() < 0);
+    await collapse.click(); await page.waitForTimeout(200);
+    assert.equal(await details.evaluate(element => element.open), false);
+    const after = await top(), height = await page.locator(".timeline-scroll").evaluate(element => element.clientHeight);
+    assert.ok(after >= 0 && after < height, `summary at ${after}`);
+    assert.equal(await summary.evaluate(element => element === document.activeElement), true);
+    await expect(collapse).toHaveCount(0);
+    // The same holds with a conversation below the block.
+    chat("after");
+    await expect(page.locator(".timeline-scroll")).toContainText("after 0");
+    await summary.click(); await collapse.waitFor();
+    await collapse.scrollIntoViewIfNeeded(); await page.waitForTimeout(100);
+    assert.ok(await top() < 0);
+    await collapse.click(); await page.waitForTimeout(200);
+    assert.ok(await top() >= 0 && await top() < 60, `summary at ${await top()}`);
+    assert.equal(await summary.evaluate(element => element === document.activeElement), true);
     assert.deepEqual(hub.errors, []);
   } finally { await hub.close(); }
 });

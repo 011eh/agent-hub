@@ -16,6 +16,7 @@ const paths = {
   chevronDown: "m6 9 6 6 6-6",
   copy: "M8 8h12v12H8zM16 8V4H4v12h4",
   export: "M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
+  externalOpen: "M14 3h7v7m0-7L10 14M19 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h6",
   download: "M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
   terminal: "m4 17 6-6-6-6m8 14h8",
   wrench:

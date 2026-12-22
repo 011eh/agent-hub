@@ -20,6 +20,7 @@ type Draft = {
   hide: string;
   windows: WindowRow[];
   codexStalledMinutes: string;
+  directReportMinutes?: string;
   recentWindowHours: string;
   olderAfterDays: string;
   directorySessionLimit: string;
@@ -40,6 +41,7 @@ function toDraft(view: SettingsView): Draft {
     hide: value.directoryFilters.hide.join("\n"),
     windows: Object.entries(value.contextWindows).map(([key, tokens]) => ({ id: ++rowId, key, value: String(tokens) })),
     codexStalledMinutes: String(value.codexStalledMinutes),
+    directReportMinutes: value.dispatch && String(value.dispatch.directReportMinutes),
     recentWindowHours: String(value.recentWindowHours),
     olderAfterDays: String(value.olderAfterDays),
     directorySessionLimit: String(value.directorySessionLimit),
@@ -56,6 +58,7 @@ function toBody(draft: Draft) {
     directoryFilters: { collapse: lines(draft.collapse), hide: lines(draft.hide) },
     contextWindows: Object.fromEntries(draft.windows.filter(row => row.key.trim() || row.value.trim()).map(row => [row.key.trim(), numeric(row.value)])),
     codexStalledMinutes: numeric(draft.codexStalledMinutes),
+    ...(draft.directReportMinutes !== undefined ? { dispatch: { directReportMinutes: numeric(draft.directReportMinutes) } } : {}),
     recentWindowHours: numeric(draft.recentWindowHours),
     olderAfterDays: numeric(draft.olderAfterDays),
     directorySessionLimit: numeric(draft.directorySessionLimit),
@@ -69,6 +72,7 @@ const format = (template: string, values: Record<string, string | number>) => te
 /** Localized message for a field error returned by the server. */
 function fieldMessage(field: string, message: string): string {
   if (field === "codexStalledMinutes") return format(t.errInteger, { min: 1, max: 1440 });
+  if (field === "dispatch.directReportMinutes") return t.errPositive;
   if (field === "recentWindowHours") return format(t.errInteger, { min: 1, max: 720 });
   if (field === "olderAfterDays") return format(t.errInteger, { min: 1, max: 365 });
   if (field === "directorySessionLimit") return format(t.errInteger, { min: 1, max: 50 });
@@ -97,6 +101,7 @@ const pickerColors: readonly string[] = ["blue", "teal", "purple", "orange", "pi
 const sections = [
   { id: "settings-section-appearance", label: t.machineAppearance },
   { id: "settings-section-session-list", label: t.sessionList },
+  { id: "settings-section-reports", label: t.taskReports },
   { id: "settings-section-security", label: t.securityNodes },
   { id: "settings-section-readonly", label: t.readOnlyInfo },
   // Not a setting of the selected machine, so it comes last and is set apart in the list.
@@ -487,7 +492,7 @@ export function SettingsPanel({ paths, view, shownAs, onSaved }: { paths: Settin
       setSave({ kind: "error", message: error instanceof Error ? error.message : t.saveFailed });
     }
   };
-  const fieldIds: Record<string, true> = { machineLabel: true, machineColor: true, machineIcon: true, contextWindows: true, codexStalledMinutes: true, recentWindowHours: true, olderAfterDays: true, directorySessionLimit: true, collapseInactiveDirectories: true, "directoryFilters.collapse": true, "directoryFilters.hide": true, "control.lan": true };
+  const fieldIds: Record<string, true> = { machineLabel: true, machineColor: true, machineIcon: true, contextWindows: true, codexStalledMinutes: true, "dispatch.directReportMinutes": true, recentWindowHours: true, olderAfterDays: true, directorySessionLimit: true, collapseInactiveDirectories: true, "directoryFilters.collapse": true, "directoryFilters.hide": true, "control.lan": true };
   const describedBy = (id: string, field: string) => errors[field] ? `${id}-error` : `${id}-hint`;
   const navigateToSection = (id: SectionId) => {
     const root = scrollport.current;
@@ -506,7 +511,7 @@ export function SettingsPanel({ paths, view, shownAs, onSaved }: { paths: Settin
   const localMachineDisplayName = machineDisplayName(localMachine);
   return <div className="settings-layout settings-panel">
     <nav className="settings-sections-nav" aria-label={t.machineSettings}>
-      {sections.map(({ id, label }) => <button key={id} type="button" aria-controls={id} aria-current={activeSection === id ? "location" : undefined} onClick={() => navigateToSection(id)}>{label}</button>)}
+      {sections.filter(({ id }) => id !== "settings-section-reports" || draft.directReportMinutes !== undefined).map(({ id, label }) => <button key={id} type="button" aria-controls={id} aria-current={activeSection === id ? "location" : undefined} onClick={() => navigateToSection(id)}>{label}</button>)}
     </nav>
     <div className="settings-scrollport" ref={scrollport}>
     <form id="settings-runtime-form" className="settings-form system-stack" noValidate onSubmit={event => { event.preventDefault(); if (dirty && editable && save.kind !== "saving") void submit(); }}>
@@ -557,6 +562,14 @@ export function SettingsPanel({ paths, view, shownAs, onSaved }: { paths: Settin
           </div>
         </fieldset>
       </section>
+      {draft.directReportMinutes !== undefined && <section id="settings-section-reports" className="system-section" aria-labelledby="settings-reports">
+        <div className="system-section-heading"><h2 id="settings-reports">{t.taskReports}</h2></div>
+        <fieldset disabled={!editable || save.kind === "saving"}>
+          <Field id="settings-direct-report" label={t.directReport} hint={t.directReportHint} error={errors["dispatch.directReportMinutes"]}>
+            <span className="settings-number"><input id="settings-direct-report" className="settings-input" type="number" inputMode="numeric" min={1} step={1} value={draft.directReportMinutes} aria-invalid={Boolean(errors["dispatch.directReportMinutes"])} aria-describedby={describedBy("settings-direct-report", "dispatch.directReportMinutes")} onChange={event => update({ directReportMinutes: event.target.value })} /><span>{t.minutesSuffix}</span></span>
+          </Field>
+        </fieldset>
+      </section>}
     </form>
     <section id="settings-section-security" className="system-section settings-security" aria-labelledby="settings-security">
       <div className="system-section-heading"><h2 id="settings-security">{t.securityNodes}</h2></div>

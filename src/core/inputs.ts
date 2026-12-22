@@ -1,6 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { extname, isAbsolute } from "node:path";
 import { ControlError, type ControlSettings, type InputItem } from "../model/index.ts";
+import { prefixedPrompt } from "../model/session.ts";
 
 export const controlSettingKeys = ["approvalPolicy", "sandbox", "model", "effort", "permissionMode", "profile"] as const;
 export function controlSettings(value: ControlSettings): ControlSettings {
@@ -26,11 +27,7 @@ export function validateItems(value: unknown): InputItem[] | undefined {
   return structuredClone(value) as InputItem[];
 }
 
-export function prefixedPrompt(text: string, items: InputItem[] = [], claude = false): string {
-  const prefixes = items.filter(item => item.type === "command" || claude && item.type === "skill").map(item => `/${"name" in item ? item.name.replace(/^\//, "") : ""}`);
-  const files = claude ? items.filter(item => item.type === "file").map(item => `@${"path" in item ? item.path : ""}`) : [];
-  return [...prefixes, text, ...files].filter(Boolean).join("\n");
-}
+export { prefixedPrompt };
 
 export async function claudeInput(text: string, items: InputItem[] = []): Promise<string | unknown[]> {
   let prompt = prefixedPrompt(text, items, true);

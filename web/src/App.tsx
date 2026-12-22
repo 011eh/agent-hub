@@ -25,6 +25,8 @@ import { KindIcon } from "./brandIcons";
 import { ContextRing } from "./components";
 import { SessionDetailsPanel } from "./SessionDetails";
 import { TimelineView } from "./TimelineView";
+import { FilePanel, requestFileAction, useFileOpenAllowed } from "./FilePanel";
+import type { FileOpenRequest } from "./FilePanel";
 import { TaskProvider } from "./TaskContext";
 import { TaskStrip } from "./TaskStrip";
 import { Icon, Spinner } from "./icons";
@@ -46,6 +48,7 @@ import { dismissErrors, errorTimestamp } from "./errorAcknowledgment";
 import { useAcknowledgeCompletion, useUnseenCompletion } from "./completionAcknowledgment";
 import { delegationChildren, isDelegating, type ChildrenMap } from "./delegatedActivity";
 import { SessionControlFooter, SessionControlProvider } from "./ControlUI";
+import { RevealSession } from "./CodexResultsNotice";
 import { MachineIcon, machineColorProps, machineDisplayName } from "./MachineBadge";
 import { machineTabLayout } from "./machineTabLayout";
 import { copyText } from "./clipboard";
@@ -1245,8 +1248,22 @@ function SessionList({
   </>;
 }
 
+/** Above 720px the session actions move into the top bar; below it they form a row under the tabs. */
+function useWideHeader() {
+  const query = useMemo(() => window.matchMedia("(width > 720px)"), []);
+  const [wide, setWide] = useState(query.matches);
+  useEffect(() => {
+    const update = () => setWide(query.matches);
+    query.addEventListener("change", update);
+    update();
+    return () => query.removeEventListener("change", update);
+  }, [query]);
+  return wide;
+}
+
 function SessionHeader({
   session,
+  fileToggle,
   actionsSlot,
   showReasoning,
   onReasoning,
@@ -1258,6 +1275,8 @@ function SessionHeader({
   onToggleFavorite,
 }: {
   session: SessionMeta;
+  /** Set on narrow screens, where a button beside the tabs would take their space. */
+  fileToggle?: ReactNode;
   actionsSlot: HTMLDivElement | null;
   showReasoning: boolean;
   onReasoning: (value: boolean) => void;
@@ -1277,14 +1296,7 @@ function SessionHeader({
   const [details, setDetails] = useState<"details" | "context">();
   const toolbar = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
-  const desktopQuery = useMemo(() => window.matchMedia("(width > 720px)"), []);
-  const [desktop, setDesktop] = useState(desktopQuery.matches);
-  useEffect(() => {
-    const update = () => setDesktop(desktopQuery.matches);
-    desktopQuery.addEventListener("change", update);
-    update();
-    return () => desktopQuery.removeEventListener("change", update);
-  }, [desktopQuery]);
+  const desktop = useWideHeader();
   const portal = desktop ? actionsSlot : null;
   const activeTrigger = useCallback(() => toolbar.current?.querySelector<HTMLButtonElement>(
     '[aria-controls="session-details"][aria-expanded="true"]',
@@ -1347,6 +1359,7 @@ function SessionHeader({
   const resumeCopy = command ? { value: command, label: text.copyResume, title: text.copyResume + "\n" + command, icon: "terminal" as const } : null;
   const parentLabel = parent ? text.delegatedBy.replace("{title}", parent.title || parent.nativeId) : "";
   const actions = <div className="header-actions" ref={toolbar}>
+    {fileToggle}
     {machine ? <span className="header-machine" title={machineDisplayName(machine)}><MachineIcon machine={machine} /></span> : null}
     {pathCopy ? <div className="header-cwd">
       <span className="header-cwd-label" title={pathCopy.value}>
@@ -1498,6 +1511,11 @@ export default function App() {
   const [selected, setSelected] = useState<string | undefined>(
     selectedFromHash,
   );
+  const filePanelToggle = useRef<HTMLButtonElement>(null);
+  const fileRequestSerial = useRef(0);
+  const [filePanelOpen, setFilePanelOpen] = useState(false);
+  const wideHeader = useWideHeader();
+  const [fileRequest, setFileRequest] = useState<FileOpenRequest>();
   const [board, setBoard] = useState(() => location.hash === "#/board" || !location.hash && readPreference<string>("view", "list") === "board");
   const [boardSidebar, setBoardSidebar] = useState(false);
   const [boardStatus, setBoardStatus] = useState<CardInput["status"]>("all");
@@ -1920,10 +1938,34 @@ export default function App() {
   };
   const revealSession = (id: string) => {
     if (matchMedia("(max-width: 900px)").matches) back();
+    else if (board) setBoardSidebar(true);
     setRevealRequest({ sessionId: id });
   };
   const session = state.sessions.find((item) => item.sessionId === selected);
   const visibleSession = systemOpen || newConversation ? undefined : session;
+  const fileOpenAllowed = useFileOpenAllowed(visibleSession?.sessionId);
+  const openDefaultFile = useCallback((path: string) => {
+    const id = visibleSession?.sessionId;
+    if (!id) return Promise.reject(new Error(text.fileOpenFailed));
+    return requestFileAction(id, path);
+  }, [visibleSession?.sessionId]);
+  const closeFilePanel = useCallback(() => {
+    setFilePanelOpen(false);
+    setFileRequest(undefined);
+    requestAnimationFrame(() => filePanelToggle.current?.focus({ preventScroll: true }));
+  }, []);
+  const fileToggle = <button ref={filePanelToggle} type="button" className="header-icon-button file-panel-toggle"
+    aria-label={text.files} title={text.files} aria-pressed={filePanelOpen} aria-controls="session-file-panel"
+    onClick={() => filePanelOpen ? closeFilePanel() : setFilePanelOpen(true)}><Icon name="folder" size={15} /></button>;
+  const openFilePreview = useCallback((path: string, line?: number) => {
+    if (!visibleSession) return;
+    setFileRequest({ sessionId: visibleSession.sessionId, path, line, serial: ++fileRequestSerial.current });
+    setFilePanelOpen(true);
+  }, [visibleSession?.sessionId]);
+  const sessionFileRequest = visibleSession && fileRequest?.sessionId === visibleSession.sessionId ? fileRequest : undefined;
+  useEffect(() => {
+    if (fileRequest && fileRequest.sessionId !== visibleSession?.sessionId) setFileRequest(undefined);
+  }, [fileRequest, visibleSession?.sessionId]);
   useAcknowledgeCompletion(visibleSession, state.jobs);
   const trackedActive = useRef(new Map<string, boolean>());
   const finished = useMemo(() => retainFinished(trackedActive.current, state.sessions, visibleSession?.sessionId),
@@ -2170,6 +2212,7 @@ export default function App() {
             }}
           />
         </aside>
+        <RevealSession value={revealSession}>
         <main className={`main-pane ${systemOpen ? "show-system" : ""}`}>
           {board ? <SessionBoard status={boardStatus} onStatus={setBoardStatus} onOpen={open} now={now}
             sidebar={boardSidebar} toggleSidebar={() => setBoardSidebar(value => !value)} onNew={() => openNew(undefined, undefined, sidebarMachine?.name)}
@@ -2181,10 +2224,12 @@ export default function App() {
                 <Icon name="arrowLeft" size={16} />
               </button> : null}
               {tabBar ?? <h1 title={visibleSession?.title || visibleSession?.nativeId}>{visibleSession?.title || visibleSession?.nativeId}</h1>}
+              {visibleSession && wideHeader ? fileToggle : null}
             </div>
             {visibleSession ? <SessionHeader
               key={visibleSession.sessionId}
               session={visibleSession}
+              fileToggle={wideHeader ? undefined : fileToggle}
               onToggleFavorite={id => void toggleFavorite(id)}
               actionsSlot={actionsSlot}
               showReasoning={showReasoning}
@@ -2208,8 +2253,9 @@ export default function App() {
           newConversation ? <NewConversation key={`${newConversationVersion}:${newConversation.machine ?? ""}`} cwd={newConversation.cwd} kind={newConversation.kind} profile={newConversation.profile} directories={recentDirectories(state.sessions, conversationMachines)}
             target={newConversation.machine} machine={targetMachine} sessionChildren={sessionChildren} sessions={state.sessions.filter(session => conversationMachines.includes(session.machine))}
             onLocation={(cwd, kind, profile) => openNew(cwd, kind, newConversation.machine, profile)} onSelect={open} onBack={back}
-            onCreated={(job: Job, prompt, tokens) => setOpeningJob({ id: job.id, prompt, tokens })} /> : session ? (
-            session.sourceMissing ? <div className="empty-state session-pending" role="status">{text.sourceMissing}</div> : <>
+          onCreated={(job: Job, prompt, tokens) => setOpeningJob({ id: job.id, prompt, tokens })} /> : session ? (
+            <div className="conversation-pane">
+            {session.sourceMissing ? <div className="empty-state session-pending" role="status">{text.sourceMissing}</div> : <>
               {machine?.online === false ? (
                 <div
                   className="offline-banner"
@@ -2229,6 +2275,9 @@ export default function App() {
                 key={session.sessionId}
                 id={session.sessionId}
                 cwd={session.cwd}
+                onOpenFile={openFilePreview}
+                onOpenDefaultFile={openDefaultFile}
+                fileOpenAllowed={fileOpenAllowed}
                 running={session.status === "running" && !session.stale && machine?.online !== false}
                 showReasoning={showReasoning}
                 showInjected={showInjected}
@@ -2241,7 +2290,8 @@ export default function App() {
               </TaskProvider>
               <SessionControlFooter />
               </SessionControlProvider>
-            </>
+            </>}
+            </div>
           ) : selected ? (
             <div className="empty-state">
               {state.loading ? text.loading : labels.missingSession}
@@ -2256,9 +2306,13 @@ export default function App() {
               <p>{text.selectSession}</p>
               {!state.controlAllowed ? <p className="muted">{text.readOnly}</p> : null}
             </div>
-          )}</div>
+          )}
+          {session && visibleSession && filePanelOpen ? <FilePanel key={visibleSession.sessionId} sessionId={visibleSession.sessionId} cwd={visibleSession.cwd}
+            request={sessionFileRequest} openAllowed={fileOpenAllowed} onOpenDefaultFile={openDefaultFile} onClose={closeFilePanel} /> : null}
+          </div>
           </>}
         </main>
+        </RevealSession>
       </div>
     </div>
   );
