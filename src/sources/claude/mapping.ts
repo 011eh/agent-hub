@@ -60,9 +60,9 @@ export function compactionMetadata(record: RecordValue): ContextCompaction {
     ...(afterTokens !== undefined ? { afterTokens } : {}), ...(durationMs !== undefined ? { durationMs } : {}) };
 }
 
-/** Records written for one compaction, linked by parentUuid from its boundary. */
+/** 为一次压缩写入的记录，通过 parentUuid 从边界链接起来。 */
 export interface CompactionChain { boundary: string; ids: string[] }
-/** Newer Claude versions put attachments between the boundary and its summary, so the direct parent is not enough. */
+/** 较新的 Claude 版本会在边界和其摘要之间放入附件，因此仅靠直接父级不够。 */
 export function followCompaction(chain: CompactionChain | undefined, record: RecordValue): CompactionChain | undefined {
   if (record.isSidechain === true) return chain;
   const uuid = string(record.uuid);
@@ -75,7 +75,7 @@ export function inCompaction(chain: CompactionChain | undefined, record: RecordV
   return !!chain && (record.type === "attachment" || record.isCompactSummary === true) && chain.ids.includes(string(record.parentUuid));
 }
 
-/** Names and paths only; restored file and skill contents stay in the transcript. */
+/** 只保留名称和路径；恢复的文件和技能内容留在转录中。 */
 export function compactionReferences(record: RecordValue): CompactionReference[] {
   const attachment = object(record.attachment);
   if (attachment.type === "compact_file_reference" || attachment.type === "file") {
@@ -270,7 +270,7 @@ export function transcriptEvents(record: RecordValue, launches?: ReadonlyMap<str
     return [];
   });
   if (type === "user") {
-    // Claude writes queued messages it merged as one record named after the last of them and lists the others here.
+    // Claude 将合并的排队消息写成一条以最后一条命名的记录，并在其中列出其他消息。
     const merged = Array.isArray(record.mergedSendUuids) ? record.mergedSendUuids.filter((id): id is string => typeof id === "string") : [];
     if (merged.length) for (const { body } of events) if (body.type === "message" && !body.injected) body.mergedInputs = merged;
     const media = attachments(content, full);

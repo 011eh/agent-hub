@@ -88,7 +88,7 @@ function hookState(record: JsonObject, previous?: CodexHookState): CodexHookStat
   if (event === "PreCompact") status = "compacting";
   if (event === "SessionEnd" || event === "Interrupt") status = "idle";
   // Stop and SubagentStop are advisory. Other hooks may ask Codex to continue.
-  // PermissionRequest remains running here; CodexSource delays its approval status.
+  // PermissionRequest 在此处保持 running；CodexSource 会延迟其审批状态。
   if (status) {
     state.status = status;
     state.statusAt = at;

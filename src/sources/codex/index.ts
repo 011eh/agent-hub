@@ -55,9 +55,9 @@ export interface CodexSourceOptions {
   spinAction?: "flag" | "interrupt";
   /** Hours an unanswered question keeps a session waiting once no turn is active. */
   recentWindowHours?: number;
-  /** Delay before exposing a Codex hook approval so sibling auto-approvers can finish first. */
+  /** 暴露 Codex hook 审批之前的延迟，以便同级自动审批器先完成。 */
   hookApprovalDelayMs?: number;
-  /** Maximum time a hook-derived approval may stay pending. */
+  /** hook 派生审批可保持待处理的最长时间。 */
   hookApprovalMaxLifetimeMs?: number;
   debug?: (message: string) => void;
 }
@@ -431,8 +431,8 @@ export class CodexSource implements AgentSource {
   }
 
   private queueHookApproval(record: JsonObject, nativeId: string, at: string, turnId?: string, callId?: string): void {
-    // Hub-owned turns use the app-server request/response path. A hook request on
-    // those turns must not introduce a second, read-only approval card.
+    // hub 拥有的回合使用 app-server 请求/响应路径。这些回合上的 hook
+    // 请求不得再引入第二张只读审批卡片。
     if (this.control?.owns(nativeId) || this.control?.loaded(nativeId)) return;
     const age = Date.now() - Date.parse(at);
     if (age < 0 || age >= this.hookApprovalMaxLifetimeMs) return;

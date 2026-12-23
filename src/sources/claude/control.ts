@@ -15,7 +15,7 @@ import { compactionMetadata, object, promptHookReply, string, taskLaunch, taskNo
 
 interface Approval { meta: PendingApproval; input: unknown }
 
-/** Card title when Claude sends no description: "<tool>: <first line of the command or target>". */
+/** Claude 未发送描述时的卡片标题："<工具>: <命令或目标的第一行>"。 */
 function approvalSummary(request: Record<string, unknown>): string {
   const name = string(request.display_name) || string(request.tool_name) || "Claude tool permission";
   const input = object(request.input);
@@ -85,7 +85,7 @@ export interface CompactionChange {
 export interface ClaudeControlOptions {
   command?: string;
   idleMinutes?: number;
-  /** Alternate DeepSeek settings file. Defaults to ~/.claude/delegate/deepseek-settings.json. */
+  /** 备选的 DeepSeek 设置文件。默认 ~/.claude/delegate/deepseek-settings.json。 */
   deepseekSettingsFile?: string;
   /** Alternate process launcher for embedding and deterministic protocol tests. */
   launch?: (args: string[], cwd: string, env: Record<string, string>) => ChildProcessWithoutNullStreams;
@@ -101,7 +101,7 @@ export interface ClaudeControlOptions {
   limits?: (rateLimits: Record<string, unknown>) => void;
   lookup?: (nativeId: string) => { cwd?: string; status?: SessionStatus; transcriptPath?: string; controlSettings?: ControlSettings } | undefined;
   refreshTerminal?: (nativeId: string) => Promise<TerminalState | undefined>;
-  /** `settings` are the rewound session's model, effort, permission mode and profile; the fork keeps running with them. */
+  /** `settings` 是回退后会话的模型、effort、权限模式和配置；分叉会话继续使用这些设置运行。 */
   forked?: (nativeId: string, transcriptPath: string, cwd: string, settings: ControlSettings) => Promise<void> | void;
 }
 
@@ -270,7 +270,7 @@ export class ClaudeControl implements SourceControl {
       if (!pending.size && session.pendingResult && session.turnId === turnId) this.finish(session, session.pendingResult);
       throw error;
     }
-    // Claude can start the input before the caller has recorded its UUID, so a late listener is called at once.
+    // Claude 可能在调用方记录其 UUID 之前就启动输入，因此迟到的监听器会被立即调用。
     const onConsumed = (listener: () => void) => { if (input.consumed) listener(); else input.notify = listener; };
     return { uuid, onConsumed, ...(done ? { turnId, done } : {}) };
   }
@@ -339,7 +339,7 @@ export class ClaudeControl implements SourceControl {
     if (matching.length === 1) return { uuid: matching[0]![0], content: matching[0]![1].content };
   }
 
-  /** Claude took the input out of its queue. Several inputs can be merged into one turn, each with its own signal. */
+  /** Claude 已将该输入从队列中取出。多条输入可以合并到一个回合，每条都有自己的信号。 */
   private consumeInput(session: Session, id: string): void {
     const input = session.pendingInputs?.get(id);
     if (!input || input.consumed) return;
@@ -744,7 +744,7 @@ export class ClaudeControl implements SourceControl {
       const request = object(message.request), requestId = string(message.request_id);
       if (request.subtype !== "can_use_tool" || !requestId) return;
       const questions = request.tool_name === "AskUserQuestion" ? askQuestions(request.input) : undefined;
-      // A hook that asks (e.g. the guard) supplies decision_reason; show it first so the card says why approval is needed.
+      // 发起询问的 hook（如 guard）会提供 decision_reason；优先显示它，让卡片说明为什么需要审批。
       const reason = string(request.decision_reason).trim();
       const subject = string(request.description) || approvalSummary(request);
       const text = questions ? questions.map(value => value.question).join("\n") : reason ? `${reason} | ${subject}` : subject;
@@ -772,7 +772,7 @@ export class ClaudeControl implements SourceControl {
       const answersInput = !!session.pendingInputs && (ids?.some(id => session.pendingInputs!.has(id)) || session.pendingInputs.has(lastId));
       const autonomous = !answersInput && (session.autonomous || object(message.origin).kind === "task-notification");
       if (!session.interrupted && !(autonomous && session.busy) && session.pendingInputs?.size) {
-        // Older CLIs send no lifecycle messages, so the result is their first sign of consumption.
+        // 较旧的 CLI 不发送生命周期消息，因此结果就是输入被消费的第一个信号。
         if (ids) for (const id of ids) { this.consumeInput(session, id); session.pendingInputs.delete(id); }
         else if (lastId && session.pendingInputs.has(lastId)) {
           // Older CLIs report only the last message when several inputs share a response.

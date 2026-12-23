@@ -66,7 +66,7 @@ interface SessionState extends TaskTracking {
   contextText?: ContextText;
   contextOffset?: number;
   compactionChain?: CompactionChain;
-  /** Compactions indexed before summaries and references were linked have been completed from the transcript. */
+  /** 在摘要与引用关联之前已索引的压缩记录，已根据转录补全。 */
   compactionsLinked?: boolean;
 }
 interface TailState { path: string; identity: string; offset: number; size: number; mtime: number; head: string; headBytes: number; generation: number; retiredAt?: number; lazy?: boolean; nativeId?: string }
@@ -185,7 +185,7 @@ export class ClaudeSource implements AgentSource {
       await this.tail(path, false, id);
       const state = this.session(id);
       state.meta.cwd ||= cwd;
-      // Without these the fork's next turn starts without the DeepSeek profile and falls back to the default model.
+      // 没有这些设置，分叉会话的下一个回合会丢失 DeepSeek 配置并回退到默认模型。
       state.meta.controlSettings = settings;
       state.meta.status = "idle";
       this.save(state);
@@ -733,7 +733,7 @@ export class ClaudeSource implements AgentSource {
     await this.hydrateCompactions(nativeSessionId);
   }
 
-  /** Complete cached compactions in place, so their cursors and position stay unchanged. */
+  /** 就地补全缓存的压缩记录，以保持其游标和位置不变。 */
   private async hydrateCompactions(nativeSessionId: string): Promise<void> {
     const state = this.sessions.get(nativeSessionId);
     const path = state?.transcriptPath;

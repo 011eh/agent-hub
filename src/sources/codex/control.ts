@@ -98,7 +98,7 @@ export class CodexControl implements SourceControl {
   private readonly startingActions = new Set<string>();
   private readonly turnIds = new Map<string, string>();
   private readonly approvals = new Map<string, Map<string, Approval>>();
-  /** Approvals raised by local hooks rather than the app-server; the waiting HTTP request owns each one. */
+  /** 由本地 hook 而非 app-server 发起的审批；每个审批由等待中的 HTTP 请求持有。 */
   private readonly hookApprovals = new Map<string, Map<string, { meta: PendingApproval; done: (decision: ApprovalDecision) => void }>>();
   private readonly threadPolicies = new Map<string, TurnPolicy>();
   private readonly owned = new Set<string>();
@@ -292,7 +292,7 @@ export class CodexControl implements SourceControl {
   }
   pendingApprovals(nativeId: string): PendingApproval[] { return [...(this.approvals.get(nativeId)?.values() ?? []), ...(this.hookApprovals.get(nativeId)?.values() ?? [])].map(value => structuredClone(value.meta)); }
 
-  /** Shows an approval card for a hook and resolves with the answer. Timeout and abort never accept. */
+  /** 为 hook 显示审批卡片并以答案兑现。超时和中止绝不接受。 */
   requestHookApproval(nativeId: string, text: string, details: string, timeoutMs: number, signal: AbortSignal): Promise<"accept" | "decline" | "timeout"> {
     if (signal.aborted) return Promise.resolve("timeout");
     const requestId = `hook:${randomUUID()}`;
