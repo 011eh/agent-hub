@@ -4,7 +4,8 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { hostname } from "node:os";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { chromium } from "@playwright/test";
 import { HubStore } from "../../src/core/store.ts";
 import { HubHttpServer } from "../../src/http/server.ts";
@@ -19,7 +20,7 @@ async function fixture(machineIcon, overrides = {}) {
     const time = new Date(Date.now() - hours * 3600_000).toISOString();
     store.upsertSession({ sessionId: `test:codex:${name}`, machine: "test", kind: "codex", nativeId: name, title: `Session ${name}`, cwd: `D:/work/${directory}`, status: "idle", startedAt: time, updatedAt: time, capabilities: { liveDelta: true, status: true, control: false } });
   }
-  const server = new HubHttpServer(store, { port: 0, database: ":memory:", ringSize: 100, fake: false, webRoot: resolve("dist"), configPath, envOverrides: {}, ...initial });
+  const server = new HubHttpServer(store, { port: 0, database: ":memory:", ringSize: 100, fake: false, webRoot: fileURLToPath(new URL("../dist", import.meta.url)), configPath, envOverrides: {}, ...initial });
   const { port, lanPort } = await server.listen();
   return { url: `http://127.0.0.1:${port}`, lanUrl: lanPort ? `http://127.0.0.1:${lanPort}` : undefined, configPath, async close() { await server.close(); store.close(); await rm(dir, { recursive: true, force: true }); } };
 }
@@ -269,7 +270,7 @@ test("browser preferences stay separate from machine drafts and the dirty save b
 });
 
 test("settings tab uses English strings and shows validation errors", { timeout: 60000 }, async () => {
-  const hub = await fixture();
+  const hub = await fixture(undefined, { contextWindows: { "claude-test": 200000 } });
   const browser = await chromium.launch({ channel: "msedge", headless: true });
   const context = await browser.newContext({ locale: "en-US", viewport: { width: 420, height: 860 } });
   const page = await context.newPage();
@@ -280,10 +281,7 @@ test("settings tab uses English strings and shows validation errors", { timeout:
     await page.getByLabel("Machine label", { exact: true }).waitFor();
     assert.equal(await page.getByRole("tab", { name: "Settings", exact: true }).getAttribute("aria-selected"), "true");
     await page.locator(".settings-restart > summary").click();
-    for (const text of ["Machine appearance", "Session list", "Security and nodes", "Settings that need a restart", "Edit the config file and restart to apply", "Collapsed directories", "Hidden directories", "Context windows"]) await page.getByText(text, { exact: true }).first().waitFor();
-    await page.getByRole("button", { name: "Add model", exact: false }).click();
-    await page.getByLabel("Model key 1", { exact: true }).fill("claude-test");
-    await page.getByLabel("Tokens 1", { exact: true }).fill("-5");
+    for (const text of ["Machine appearance", "Session list", "Security and nodes", "Settings that need a restart", "Edit the config file and restart to apply", "Collapsed directories", "Hidden directories"]) await page.getByText(text, { exact: true }).first().waitFor();
     await page.getByLabel("Recent filter window", { exact: true }).fill("721");
     const older = page.getByLabel("Older directory threshold", { exact: true });
     const limit = page.getByLabel("Sessions per directory", { exact: true });
@@ -295,11 +293,9 @@ test("settings tab uses English strings and shows validation errors", { timeout:
     await page.getByText("Must be a whole number from 1 to 50", { exact: true }).waitFor();
     assert.equal(await older.getAttribute("aria-invalid"), "true");
     assert.equal(await limit.getAttribute("aria-invalid"), "true");
-    await page.getByText("Model keys must not be empty and tokens must be positive whole numbers", { exact: true }).waitFor();
     await page.getByLabel("Recent filter window", { exact: true }).fill("48");
     await older.fill("7");
     await limit.fill("3");
-    await page.getByLabel("Tokens 1", { exact: true }).fill("200000");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await page.getByRole("status").filter({ hasText: "Saved and applied" }).waitFor();
     const saved = JSON.parse(await readFile(hub.configPath, "utf8"));

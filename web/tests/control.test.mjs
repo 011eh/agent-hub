@@ -477,7 +477,7 @@ test("session close requires loaded control, closes idle immediately and confirm
     await expect(button).toHaveCount(0);
     update({ loaded: true }); await expect(button).toBeVisible();
     assert.equal(await button.getAttribute("title"), "结束 agent 进程，记录保留，再次发送消息即可恢复");
-    assert.equal(await button.evaluate(element => element.nextElementSibling?.getAttribute("aria-haspopup")), "dialog");
+    assert.equal(await button.evaluate(element => element.nextElementSibling?.classList.contains("session-favorite-toggle")), true);
     await button.click();
     await expect(page.getByText("已关闭，发送消息即可恢复", { exact: true })).toBeVisible();
     await expect(button).toHaveCount(0);
