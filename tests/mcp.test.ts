@@ -556,7 +556,7 @@ test("MCP dispatch identifies Claude by tool use id and Codex by thread, and def
   const jobs = { dispatchChecked: async (input: unknown) => { inputs.push(input as Record<string, unknown>); return { id: "job", state: "queued" }; } };
   const hub = Object.assign(Object.create(HubAggregator.prototype), { store, jobs, machine: "local", peers: { owns: () => false } }) as HubAggregator;
   const tools = new HubTools(hub);
-  // Metadata as sent by claude-code 2.1.354 and codex 0.178.0.
+  // claude-code 2.1.354 和 codex 0.178.0 发送的元数据。
   const fromClaude = mcpCaller({ "claudecode/toolUseId": "toolu_1", progressToken: 2 });
   const fromCodex = mcpCaller({ callId: "exec-1", threadId: "thread-1", "x-codex-turn-metadata": { session_id: "root", thread_id: "thread-1" } });
   assert.deepEqual(fromCodex, { codexThreadId: "thread-1", claudeToolUseId: undefined });

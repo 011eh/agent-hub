@@ -397,7 +397,7 @@ test("peers are added, shown on the status tab live, disabled and deleted with c
     assert.deepEqual(saved.peers, []);
     assert.deepEqual(saved.extra, { keep: true });
 
-    // Without a name the URL host is used.
+    // 未提供名称时使用 URL 的主机名。
     await page.getByRole("button", { name: "+ 添加节点", exact: true }).click();
     await page.getByLabel("URL", { exact: true }).fill(peer.url);
     await page.getByLabel("Token", { exact: true }).fill("peer-token-abc123");

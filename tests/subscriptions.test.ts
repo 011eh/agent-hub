@@ -165,7 +165,7 @@ test("a pending subscription survives a restart without a duplicate report", asy
   const { subscription } = f.subscriptions.subscribe(subscriber, "job-1");
   f.finish();
   await f.subscriptions.refresh();
-  // The report was queued, but the hub stopped before the subscription was marked.
+  // 报告已入队，但 hub 在订阅被标记之前停止了。
   f.store.saveSubscription(subscription!);
   await f.close();
   const store = new HubStore(database);

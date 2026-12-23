@@ -101,7 +101,7 @@ test("Claude links summaries and kept references across attachments and complete
   assert.ok(!JSON.stringify(first).includes("private"));
   await source.stop();
 
-  // Recreate a cache written before the records were linked.
+  // 重建在记录建立链接之前写入的缓存。
   const { DatabaseSync } = await import("node:sqlite");
   const { readdir } = await import("node:fs/promises");
   const name = (await readdir(options.dataDir)).find(file => /\.(db|sqlite)$/.test(file))!;

@@ -200,7 +200,7 @@ test("get_session shows one line per tool call, keeps failures and expands one r
     { seq: 8, type: "tool_call_update", status: "completed", summary: "undefined" },
   ]);
   assert.equal(String(digest.events.find(entry => entry.seq === 7)!.summary).length, 160);
-  // Any seq of an interleaved call expands that call, not its neighbours.
+  // 交错调用的任意 seq 都会展开该调用，而不是其相邻事件。
   for (const seq of [1, 5, 6]) {
     const { event: record } = await get(tools, { seq }) as unknown as { event: Record<string, unknown> };
     assert.equal(record.name, "PowerShell");

@@ -210,7 +210,7 @@ test("a slash command typed across lines reconciles with its single-line transcr
   const sessionId = "local:claude:one";
   const job = { id: "command", kind: "claude", state: "running", sessionId, clientRequestId: "send-a", prompt: "/aistudio\n安排 搜索\n第二行", createdAt: "2026-12-10T10:00:00Z" };
   const sends = [{ id: "send-a", jobId: job.id, job, baseSeq: 4, queued: false, tokens: [] }];
-  // The transcript keeps the line breaks inside the arguments; only the separator after the name is lost.
+  // 转录会保留参数内部的换行；只有名称后的分隔符会丢失。
   const message = { key: "m:5", seq: 5, k: "msg", role: "user", text: "/aistudio 安排 搜索\n第二行" };
 
   const delivery = pendingUserMessages(sends, [job], [message]);
@@ -244,12 +244,12 @@ test("Claude queued inputs merged into one text block all leave the queue", () =
   const delivery = pendingUserMessages([], [third, second, first], blocks);
   assert.deepEqual([...delivery.delivered].sort(), ["first", "second"]);
   assert.deepEqual(delivery.queued.map(({ job }) => job.id), ["third"], "a message that was not merged stays queued");
-  // The tab that sent them must not repeat the first text below the merged message.
+  // 发送这些消息的标签页不得在合并后的消息下方重复第一条文本。
   const sends = [first, second].map(job => ({ id: `send-${job.id}`, jobId: job.id, job, baseSeq: 4, queued: true, tokens: [] }));
   const consumed = [first, second].map(job => ({ ...job, forwardedInput: { ...job.forwardedInput, consumed: true } }));
   const sent = pendingUserMessages(sends, consumed, blocks);
   assert.deepEqual([sent.queued, sent.echoes], [[], []]);
-  // Consumption is reported before the transcript arrives: the texts move from the queue into the conversation.
+  // 消费会在转录到达之前报告：文本从队列移入对话中。
   const early = pendingUserMessages(sends, consumed, []);
   assert.deepEqual([early.queued.length, early.echoes.length], [0, 2]);
 });
@@ -2560,7 +2560,7 @@ test("shared composer keys, presets, model menus, drafts and new-conversation en
     await page.getByRole("button", { name: "新建对话", exact: true }).click();
     await page.getByRole("button", { name: "代理", exact: true }).click();
     await page.getByRole("menuitemradio", { name: "Claude", exact: true }).click();
-    // The picked agent survives leaving the page before anything is sent.
+    // 选中的 agent 在发送任何内容前离开页面后仍然保留。
     await page.locator('[data-session="local:codex:one"]').click();
     await page.getByRole("button", { name: "新建对话", exact: true }).click();
     await page.waitForURL("**#/new?**kind=claude");
@@ -2942,7 +2942,7 @@ test("approval and question buttons stay visible while long content scrolls", { 
     await hub.go();
     await panel.getByRole("button", { name: "查看更多", exact: true }).click();
     for (const viewport of [{ width: 1440, height: 900 }, { width: 420, height: 860 }]) { await page.setViewportSize(viewport); await checkVisible(); }
-    // Collapse shares the sticky footer, so it is reachable from either end of the request.
+    // 收起按钮与粘性页脚共用，因此从请求的任一端都能触达。
     await panel.getByRole("button", { name: "收起", exact: true }).click();
     await expect(panel.locator(".approval-details-content")).toHaveCount(0);
     await panel.getByRole("button", { name: "查看更多", exact: true }).click();
@@ -2983,7 +2983,7 @@ test("long approval details stay in place when opened and collapse from below", 
     assert.ok(after >= 0 && after < height, `summary at ${after}`);
     assert.equal(await summary.evaluate(element => element === document.activeElement), true);
     await expect(collapse).toHaveCount(0);
-    // The same holds with a conversation below the block.
+    // 下方有对话时同样如此。
     chat("after");
     await expect(page.locator(".timeline-scroll")).toContainText("after 0");
     await summary.click(); await collapse.waitFor();
