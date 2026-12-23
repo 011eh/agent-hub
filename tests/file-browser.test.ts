@@ -51,6 +51,25 @@ test("file listing is one level, directory first, bounded, and includes hidden a
   assert.equal(limited.truncated, true);
 });
 
+test("relative references resolve against the repository root, subdirectories and bare file names", async t => {
+  const root = await mkdtemp(join(tmpdir(), "agenthub-file-locate-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, "web");
+  for (const directory of [".git", "web/src", "web/node_modules/pkg", "server/core", "web/nested/core"]) await mkdir(join(root, directory), { recursive: true });
+  for (const [file, content] of [["README.md", "root"], ["web/src/app.ts", "app"], ["server/core/jobs.ts", "server"],
+    ["web/nested/core/jobs.ts", "web"], ["web/node_modules/pkg/hidden.ts", "dependency"]] as const) await writeFile(join(root, file), content);
+  const browser = new FileBrowser();
+  const read = async (path: string) => (await browser.content(cwd, path)).content;
+  assert.equal(await read("src/app.ts"), "app");
+  assert.equal(await read("web/src/app.ts"), "app");
+  assert.equal(await read("README.md"), "root");
+  assert.equal(await read("app.ts"), "app");
+  assert.equal(await read("core/jobs.ts"), "web");
+  assert.equal(await read("server/core/jobs.ts"), "server");
+  await assert.rejects(read("hidden.ts"), { code: "not_found" });
+  await assert.rejects(read("missing.ts"), { code: "not_found" });
+});
+
 test("file content chunks preserve UTF-8 boundaries and detect UTF-8 BOM, UTF-16, GB18030, and binary", async t => {
   const hub = await testHub(t);
   const session = encodeURIComponent(hub.id);

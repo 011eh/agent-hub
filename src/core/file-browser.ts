@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { open, readdir, realpath, stat } from "node:fs/promises";
-import { dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { platform } from "node:os";
 import { ControlError } from "../model/index.ts";
 
@@ -55,6 +55,54 @@ function requestPath(cwd: string, requested = ""): string {
   if (!cwd || !isAbsolute(cwd)) throw new ControlError("not_found", "Session working directory is unavailable");
   if (requested.includes("\0")) throw new ControlError("invalid", "Invalid file path");
   return resolve(cwd, requested || ".");
+}
+
+const searchSkipped = new Set([".git", "node_modules", "dist", "build", "target", "out", ".idea"]);
+const searchLimit = 50_000;
+const exists = (path: string) => stat(path).then(() => true, () => false);
+
+/**
+ * agent 给出的相对路径常常相对于仓库根或某个子目录，或者只有文件名。cwd 下不存在时，
+ * 先逐级向上查到仓库根，再在仓库内按路径后缀查找；同名时优先 cwd 内、层级浅的文件。
+ */
+async function locatePath(cwd: string, requested: string): Promise<string> {
+  const direct = requestPath(cwd, requested);
+  if (!requested || isAbsolute(requested) || await exists(direct)) return direct;
+  const segments = requested.split(/[\\/]+/).filter(part => part && part !== ".");
+  if (!segments.length || segments.includes("..")) return direct;
+
+  const ancestors = [resolve(cwd)];
+  while (!await exists(join(ancestors.at(-1)!, ".git"))) {
+    const parent = dirname(ancestors.at(-1)!);
+    // 不在仓库内时只搜索 cwd，避免扫描整个磁盘。
+    if (parent === ancestors.at(-1)) { ancestors.length = 1; break; }
+    ancestors.push(parent);
+  }
+  for (const directory of ancestors.slice(1)) {
+    const candidate = join(directory, ...segments);
+    if (await exists(candidate)) return candidate;
+  }
+
+  const fold = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+  const suffix = fold(sep + segments.join(sep));
+  let scanned = 0;
+  // 依次扩大范围：先 cwd，再各级父目录；广度优先，所以先命中的层级最浅。
+  for (const [index, root] of ancestors.entries()) {
+    const queue = [root];
+    for (let position = 0; position < queue.length && scanned < searchLimit; position++) {
+      let entries;
+      try { entries = await readdir(queue[position]!, { withFileTypes: true }); } catch { continue; }
+      scanned += entries.length;
+      entries.sort((a, b) => cmpNames(a.name, b.name));
+      for (const entry of entries) {
+        const path = join(queue[position]!, entry.name);
+        if (entry.isFile() && fold(path).endsWith(suffix)) return path;
+        // 上一轮搜过的子目录不再重复。
+        if (entry.isDirectory() && !searchSkipped.has(entry.name.toLowerCase()) && path !== ancestors[index - 1]) queue.push(path);
+      }
+    }
+  }
+  return direct;
 }
 
 function asFileBrowserError(error: unknown, target: string): never {
@@ -155,7 +203,7 @@ function safeChunkEnd(buffer: Buffer, encoding: Decoding): number {
 
 export async function readFileContent(cwd: string, requested = "", offset = 0): Promise<FileContentResult> {
   if (!Number.isSafeInteger(offset) || offset < 0) throw new ControlError("invalid", "Invalid file offset");
-  const path = requestPath(cwd, requested);
+  const path = await locatePath(cwd, requested);
   let actual: string;
   try { actual = await realpath(path); }
   catch (error) { return asFileBrowserError(error, path); }
@@ -262,7 +310,7 @@ export class FileBrowser {
   content(cwd: string, path = "", offset = 0): Promise<FileContentResult> { return readFileContent(cwd, path, offset); }
 
   async open(cwd: string, requested: string, action: "open" | "reveal"): Promise<FileOpenResult> {
-    const path = requestPath(cwd, requested);
+    const path = await locatePath(cwd, requested);
     let actual: string;
     let info;
     try { actual = await realpath(path); info = await stat(actual); }
