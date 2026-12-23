@@ -4,7 +4,7 @@ import { sessionBusy, type JobRunner } from "./jobs.ts";
 import type { HubStore } from "./store.ts";
 
 const POLL_MS = 5000;
-/** A session between two turns looks idle for a moment, so it must stay quiet this long to count as finished. */
+/** 会话在回合之间可能短暂看起来空闲，因此必须保持安静这么久才算结束。 */
 const QUIET_MS = 5000;
 const REPORT_TEXT = 1600;
 const ended = (state: JobState) => state === "completed" || state === "failed" || state === "cancelled";
@@ -13,8 +13,8 @@ type Outcome = { state: JobState; code: number; endedAt: string; job?: Job };
 type Runner = Pick<JobRunner, "dispatch" | "directReportMinutes">;
 
 /**
- * Tells a session about work it did not start. A subscription is separate from the parent link: it neither moves the
- * target nor changes how the parent hears about it, and it reports once.
+ * 向会话告知并非由它启动的工作。订阅独立于父子链接：它既不移动目标，
+ * 也不改变父会话获知该工作的方式，并且只报告一次。
  */
 export class TaskSubscriptions {
   private store: HubStore;
@@ -45,7 +45,7 @@ export class TaskSubscriptions {
     await this.pending;
   }
 
-  /** `id` is a hub job id or a full local session id. Work that already ended is reported back instead of recorded. */
+  /** `id` 是 hub 任务 id 或完整的本地会话 id。已经结束的工作会直接回报结果，而不是创建记录。 */
   subscribe(subscriberId: string, id: string): { subscription?: TaskSubscription; targetKind: "job" | "session"; state: JobState } {
     if (!this.reachable(this.store.sessions.get(subscriberId))) throw new ControlError("invalid", "The subscriber must be a local Claude or Codex session");
     const job = this.store.getJob(id);
@@ -54,7 +54,7 @@ export class TaskSubscriptions {
     if ((job?.sessionId ?? session?.sessionId) === subscriberId) throw new ControlError("invalid", "A session cannot subscribe to itself");
     const targetKind = job ? "job" : "session";
     if (job ? ended(job.state) : !this.working(session!)) return { targetKind, state: job?.state ?? this.sessionOutcome(session!) };
-    // Subscribing again restarts the window instead of adding a second report.
+    // 再次订阅会重新开始计时窗口，而不是增加第二条报告。
     const previous = this.store.subscriptions("pending").find(item => item.subscriberId === subscriberId && item.targetId === id);
     const subscription: TaskSubscription = { id: previous?.id ?? `sub-${randomUUID()}`, subscriberId, targetKind, targetId: id,
       createdAt: new Date(this.now()).toISOString(), state: "pending" };
@@ -84,7 +84,7 @@ export class TaskSubscriptions {
     return !!meta && meta.machine === this.machine && meta.staleReason !== "cached" && ["claude", "codex"].includes(meta.kind);
   }
 
-  /** Background shells are ignored: a development server would keep the session "working" forever. */
+  /** 忽略后台 shell：开发服务器会让会话永远处于“工作中”状态。 */
   private working(meta: SessionMeta): boolean {
     const active = (job: Job) => !ended(job.state);
     return sessionBusy(meta) || !!meta.tasks?.some(task => task.status === "running" && task.kind !== "shell")
@@ -102,7 +102,7 @@ export class TaskSubscriptions {
       return { state: job.state, code: job.exitCode ?? 1, endedAt: job.endedAt, job };
     }
     const meta = this.store.sessions.get(subscription.targetId);
-    // After a hub restart the source first has to confirm the session.
+    // hub 重启后，来源必须先确认该会话。
     if (!meta || meta.staleReason === "cached" || this.working(meta)) { this.quietSince.delete(subscription.id); return; }
     const since = this.quietSince.get(subscription.id) ?? this.now();
     this.quietSince.set(subscription.id, since);
@@ -118,12 +118,12 @@ export class TaskSubscriptions {
   private async report(subscription: TaskSubscription, { state, code, endedAt, job }: Outcome): Promise<void> {
     const { id, subscriberId } = subscription;
     const text = await this.finalText(subscription);
-    // The result may have been read or dismissed, or the subscription renewed, while the text was loaded.
+    // 加载文本期间，结果可能已被读取或忽略，或者订阅已被续订。
     const current = this.store.getSubscription(id);
     if (!current || current.state !== subscription.state || current.createdAt !== subscription.createdAt) return;
     const save = (changes: Partial<TaskSubscription>) => this.store.saveSubscription({ ...current, outcome: state, code, endedAt, waitForTerminalClose: undefined, ...changes });
 
-    // A parent that subscribed to its own child must not hear about it twice.
+    // 订阅了自己子会话的父会话不能收到两次通知。
     const own = job?.parentSessionId === subscriberId ? job.parentReportState : undefined;
     if (own && own !== "pending" && own !== "reminder") { save({ state: "handled" }); return; }
     const remind = (waitForTerminalClose?: boolean) => save(own === "reminder" ? { state: "handled" } : { state: "reminder", waitForTerminalClose });
@@ -131,10 +131,10 @@ export class TaskSubscriptions {
     if (Date.parse(endedAt) - Date.parse(current.createdAt) > this.runner.directReportMinutes * 60_000) { remind(); return; }
     const subscriber = this.store.sessions.get(subscriberId);
     if (!this.reachable(subscriber)) { remind(); return; }
-    // Never inject automatically into a session still held by an interactive terminal.
+    // 绝不自动向仍被交互式终端持有的会话注入内容。
     if (subscriber.terminal?.state === "open") { remind(true); return; }
 
-    // The id is stored with the queued report, so a restart between the two writes does not send it twice.
+    // id 与排队中的报告一起存储，因此两次写入之间即使重启也不会发送两次。
     const clientRequestId = `subscription-${id}-${Date.parse(current.createdAt)}`;
     let report = this.store.jobByClientRequestId(clientRequestId);
     if (!report) {

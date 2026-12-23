@@ -191,8 +191,8 @@ const textScriptExtensions = new Set([
 const revealExtensions = new Set([".exe", ".com", ".lnk", ".url", ".msi", ".jar", ".desktop", ".app", ".msc"]);
 
 /**
- * `windowsApp` is for Explorer and Notepad: their window must not be hidden, Explorer exits with code 1 even on
- * success, and Notepad runs until the user closes it, so a started process is the only usable sign of success.
+ * `windowsApp` 用于资源管理器和记事本：不能隐藏它们的窗口；资源管理器即使成功退出码也是 1；
+ * 记事本会一直运行到用户将其关闭，因此进程已启动是唯一可用的成功标志。
  */
 export async function launchDetached(command: string, args: string[], windowsApp = false): Promise<void> {
   await new Promise<void>((resolveLaunch, rejectLaunch) => {
@@ -204,7 +204,7 @@ export async function launchDetached(command: string, args: string[], windowsApp
       started = true;
       child.unref();
       if (windowsApp) resolveLaunch();
-      // Some launchers stay in the foreground with the application they opened.
+      // 有些启动器会与所打开的应用一起停留在前台。
       else running = setTimeout(resolveLaunch, 2_000);
     });
     child.once("close", (code, signal) => {

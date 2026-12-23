@@ -112,7 +112,7 @@ export class HubStore {
       const key = `${event.sessionId}:${event.callId}`;
       if (this.dispatchCalls.has(key) && ["completed", "failed"].includes(event.status ?? "")) {
         this.dispatchCalls.delete(key);
-        // The result may be plain JSON or JSON escaped inside an MCP content block.
+        // 结果可能是纯 JSON，也可能是转义在 MCP 内容块中的 JSON。
         const jobId = event.status === "completed" ? /\\?"id\\?"\s*:\s*\\?"([0-9a-f-]{36})\\?"/i.exec(event.output ?? "")?.[1] : undefined;
         if (jobId) this.linkDispatchedJob(jobId, event.sessionId);
         return;
@@ -159,20 +159,20 @@ export class HubStore {
     if (job.parentSessionId === event.sessionId) this.markJobReport(id, "read", undefined, event.ts);
   }
   /**
-   * Records the session whose dispatch call returned this job as its parent. The prompt match made before the
-   * job is created can miss a caller whose events arrive late; the returned job id identifies it exactly.
+   * 记录其 dispatch 调用返回了此任务的会话作为父会话。任务创建前进行的提示词匹配可能会漏掉
+   * 事件迟到到达的调用方；返回的任务 id 可以精确识别它。
    */
   private linkDispatchedJob(id: string, parentSessionId: string): void {
     const job = this.getJob(id);
     if (!job || job.parentSessionId || job.reportForJobId || job.sessionId === parentSessionId) return;
-    // A follow-up does not move a session that already has a parent.
+    // 后续跟进不会移动已有父会话的会话。
     if (job.sessionId && this.sessionParents.has(job.sessionId)) return;
     this.lateParents.set(id, parentSessionId);
     this.saveJob(job);
     for (const listener of this.lateParentListeners) listener(this.getJob(id)!);
   }
 
-  /** Applies a parent found after dispatch to a job object read before that. */
+  /** 将 dispatch 之后才找到的父会话应用到更早读取的任务对象上。 */
   adoptParent(job: Job): void {
     const parentSessionId = this.lateParents.get(job.id);
     if (!parentSessionId) return;

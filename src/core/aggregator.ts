@@ -8,7 +8,7 @@ import type { DeviceInfo } from "./device.ts";
 import { publicSession } from "../model/tasks.ts";
 import type { ExportContent } from "./session-export.ts";
 
-/** What an MCP client says about the session behind a tool call. */
+/** MCP 客户端对工具调用背后会话的描述。 */
 export interface McpCaller { codexThreadId?: string; claudeToolUseId?: string }
 
 // HTTP and MCP use the same local/peer lookup and paging rules.
@@ -84,7 +84,7 @@ export class HubAggregator {
     if (found.length === 1) return found[0];
   }
 
-  /** Local session behind an MCP request. Codex names its thread; Claude only names the tool call, matched through its events. */
+  /** MCP 请求对应的本地会话。Codex 会指明其线程；Claude 只指明工具调用，需通过其事件匹配。 */
   async callerSession(caller: McpCaller): Promise<string | undefined> {
     const id = caller.codexThreadId ? `${this.machine}:codex:${caller.codexThreadId}`
       : caller.claudeToolUseId ? await this.store.mcpUsage.waitForCaller(caller.claudeToolUseId) : undefined;

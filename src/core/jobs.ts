@@ -177,10 +177,10 @@ export class JobRunner {
     });
     this.unsubscribeLateParents = this.store.subscribeLateParents(job => {
       if (!["completed", "failed", "cancelled"].includes(job.state) || job.parentReportState || !job.endedAt) return;
-      // Replayed history also links old jobs; only a recent completion is still news to the parent.
+      // 重放的历史也会关联旧任务；只有最近完成的任务对父会话来说仍算新消息。
       if (Date.now() - Date.parse(job.endedAt) > this.settings.directReportMinutes * 60_000) return;
       this.store.markJobReport(job.id, "pending");
-      // Let the source finish publishing the caller's events first.
+      // 先让来源发布完调用方的事件。
       queueMicrotask(() => { if (!this.stopped) this.reportFinishedJob(job); });
     });
     for (const job of this.recoveredRetries.values()) {
@@ -322,10 +322,10 @@ export class JobRunner {
     this.immediateJobs.add(job);
     try {
       await this.withdrawDeferredInputs(target);
-      // Codex's native queue starts one queued submission per turn.  Promoting
-      // the head here would leave the remaining native submissions behind the
-      // new immediate job.  Withdraw the still-pending native inputs first so
-      // the hub can merge them with the new job in queue order.
+      // Codex 的原生队列每轮只启动一个排队中的提交。如果在这里提升
+      // 队首，其余原生提交就会排到新的立即任务后面。因此先撤回
+      // 仍处于待处理状态的原生输入，使 hub 能按队列顺序将它们与
+      // 新任务合并。
       const withdrewNativeInputs = await this.withdrawNativeQueuedInputs(target);
       if (withdrewNativeInputs) {
         const meta = this.store.sessions.get(target);
@@ -649,7 +649,7 @@ export class JobRunner {
     finally { active.recalling = undefined; }
   }
 
-  /** Return pending Codex native inputs to the hub queue for an immediate batch. */
+  /** 将待处理的 Codex 原生输入退回 hub 队列，以便立即批量处理。 */
   private async withdrawNativeQueuedInputs(sessionId: string): Promise<boolean> {
     const meta = this.store.sessions.get(sessionId);
     if (!meta || meta.kind !== "codex") return false;
@@ -683,9 +683,9 @@ export class JobRunner {
         continue;
       }
       this.pendingNativeCompletions.delete(job.id);
-      // The admission's done promise resolves after cancelInput.  Set the
-      // state before removing the native record so its completion callback
-      // cannot turn this withdrawn input into a cancelled job.
+      // 准入的 done Promise 在 cancelInput 之后才会兑现。在移除原生记录
+      // 之前先设置状态，这样其完成回调就不会把这条已撤回的输入
+      // 变成已取消的任务。
       delete job.forwardedInput;
       delete job.nativeAdmission;
       job.state = "queued";
@@ -1005,8 +1005,8 @@ export class JobRunner {
       this.pump();
       if (admitted) {
         const result = await done!.catch((error): TurnResult => ({ outcome: "failed", error: error instanceof Error ? error.message : String(error) }));
-        // cancelInput may resolve the native result before it confirms whether
-        // the item was withdrawn or consumed. Let the withdrawal settle first.
+        // cancelInput 可能在确认该项是被撤回还是已被消费之前先兑现原生结果。
+        // 先等待撤回流程结束。
         if (this.withdrawingNativeInputs.has(job.id)) this.pendingNativeCompletions.set(job.id, result);
         else this.finishNativeInput(job, result);
       }
@@ -1263,11 +1263,11 @@ export class JobRunner {
     }
   }
 
-  /** The agent took these inputs out of its own queue, so clients stop listing them as queued. */
+  /** agent 已将这些输入从自己的队列中取出，因此客户端不再将它们列为排队中。 */
   private markConsumed(jobs: Job[], uuid?: string): void {
     if (this.stopped) return;
     for (const job of jobs) {
-      // A recalled or promoted input no longer carries this UUID.
+      // 被召回或提升的输入不再携带此 UUID。
       const current = this.get(job.id);
       if (current.state !== "running" || current.forwardedInput?.uuid !== uuid || current.forwardedInput?.consumed) continue;
       current.forwardedInput!.consumed = true;

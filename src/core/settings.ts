@@ -188,7 +188,7 @@ function validPeerUrl(value: string): boolean {
   } catch { return false; }
 }
 
-/** The URL host as a peer name (IPv6 colons become dashes), suffixed until unused. */
+/** 将 URL 主机名作为 peer 名称（IPv6 的冒号变为短横线），冲突时追加后缀直到未被使用。 */
 function hostPeerName(url: string, used: Set<string>): string {
   const host = new URL(url).hostname.replace(/^\[|\]$/g, "").replace(/:+/g, "-").slice(0, 96);
   let name = host;
@@ -232,7 +232,7 @@ function merge(file: Record<string, unknown>, patch: Partial<EditableSettings>, 
         // Every problem of the new peer is reported at once, keyed by its field.
         const before = issues.length;
         const url = typeof peer.url === "string" ? peer.url.trim() : "";
-        // An empty name is derived from the URL; an invalid URL is reported on its own.
+        // 空名称由 URL 推导；无效 URL 会单独报告。
         if (name === "") { if (validPeerUrl(url)) name = hostPeerName(url, usedNames); }
         else if (!name.trim() || name !== name.trim() || name.length > 100 || /[:\r\n\0]/.test(name)) issues.push({ field: `${field}.name`, message: "peer name must be a nonempty single line without colons" });
         else if (name === machineName) issues.push({ field: `${field}.name`, message: "peer name must differ from this machine" });

@@ -99,7 +99,7 @@ export class McpSessionUsage {
   private readonly callListeners = new Set<() => void>();
   constructor(max = 20000) { this.max = max; }
 
-  /** Session that made the hub tool call with this id. Its event can trail the MCP request, so wait briefly. */
+  /** 发起该 id 对应 hub 工具调用的会话。其事件可能晚于 MCP 请求到达，因此稍等片刻。 */
   waitForCaller(callId: string, timeoutMs = 5_000): Promise<string | undefined> {
     const known = this.callOwners.get(callId);
     if (known) return Promise.resolve(known);
@@ -111,7 +111,7 @@ export class McpSessionUsage {
     });
   }
 
-  /** Sessions whose recent hub `dispatch` tool call carried this prompt, for clients that do not identify the call. */
+  /** 最近的 hub `dispatch` 工具调用携带该提示词的会话，供不标识调用方的客户端使用。 */
   findDispatchers(prompt: string, now = Date.now(), windowMs = 120_000): string[] {
     const found = new Set<string>();
     for (const call of this.dispatches) {
@@ -121,7 +121,7 @@ export class McpSessionUsage {
     return [...found];
   }
 
-  /** Wait for delayed source ingestion of a dispatch event, then allow nearby matches to settle. */
+  /** 等待延迟的来源摄取 dispatch 事件，然后让邻近的匹配稳定下来。 */
   waitForDispatchers(prompt: string, timeoutMs = 5_000, settleMs = 150): Promise<string[]> {
     const existing = this.findDispatchers(prompt);
     if (existing.length > 1) return Promise.resolve(existing);
@@ -176,7 +176,7 @@ export class McpSessionUsage {
     this.recordDispatch(event);
     const changed = new Set([event.sessionId]);
     this.calls.set(key, { sessionId: event.sessionId, call: event.callId, seq: event.seq, ts: event.ts });
-    // A forked session replays its original's calls; the first owner is the real caller.
+    // 分叉会话会重放原始会话的调用；第一个拥有者才是真正的调用方。
     if (!this.callOwners.has(event.callId)) this.callOwners.set(event.callId, event.sessionId);
     for (const listener of this.callListeners) listener();
     const entry = this.sessions.get(event.sessionId) ?? { sessionId: event.sessionId, lastCall: event.ts, count: 0 };
