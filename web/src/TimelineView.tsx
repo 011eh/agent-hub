@@ -28,6 +28,7 @@ import { compactionBlocks } from "./compaction";
 import { hasVisibleText } from "../../src/model/session.ts";
 import { timelineMotionStateFor, unseenTimelineRowKeys } from "./timelineMotion";
 import { composerImages } from "./sessionSends";
+import { prefixedPrompt } from "../../src/model/session.ts";
 import type { FileOpenResult } from "./FilePanel";
 import { insertEchoesAtSendBoundary } from "./echoOrder";
 
@@ -336,7 +337,9 @@ export function TimelineView({
         return images?.length || files?.length ? { ...block, images, files } : block;
       });
       if (pendingPrompt) blocks.unshift({ k: "msg", role: "user", streaming: false, key: initialKey, seq: 0, ts: tasks.session?.startedAt ?? tasks.session?.updatedAt ?? new Date().toISOString(),
-        text: initialPrompt, images: composerImages(initialTokens, { sessionId: id }),
+        // Claude 的技能和命令以 `/名称` 前缀进入转录，回显保持一致。
+        text: tasks.session?.kind === "claude" ? prefixedPrompt(initialPrompt, initialTokens.flatMap(token => token.item?.type === "skill" || token.item?.type === "command" ? [token.item] : []), true) : initialPrompt,
+        images: composerImages(initialTokens, { sessionId: id }),
         files: initialTokens.flatMap(token => token.item?.type === "file" ? [{ name: token.item.name, path: token.item.path }] : []) });
       if (delivery?.echoes.length) blocks = insertEchoesAtSendBoundary(blocks, delivery.echoes);
       const failure = tasks.session?.lastError;

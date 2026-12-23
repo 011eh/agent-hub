@@ -1761,6 +1761,7 @@ button.context-indicator:hover { background: var(--hover); }
 .message-system .message-main { max-width: var(--reading-width); }
 
 .message-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.message-invocation { display: inline-flex; align-items: center; gap: var(--space-1); max-width: 100%; margin-right: var(--space-2); padding: 0 var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-sm); font-family: var(--font-mono); vertical-align: bottom; }
 
 .subagent-message { max-width: var(--reading-width); border-left: 2px solid var(--border); padding: var(--space-2) var(--space-3); background: var(--surface); overflow-wrap: anywhere; }
 .subagent-message-heading { display: flex; align-items: center; gap: var(--space-1); margin-bottom: var(--space-2); color: var(--muted); font-size: var(--font-small); }

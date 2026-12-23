@@ -18,6 +18,7 @@ import { shortenPath, type PathRoots } from "./toolPaths";
 import { ApprovalRequest, RewindFilesButton } from "./ControlUI";
 import { messageAttachments, MessageFiles, MessageImages, useFileChips } from "./MessageAttachments";
 import { TaskContext } from "./TaskContext";
+import { leadingInvocations } from "./sessionSends";
 import { TaskRow } from "./TaskUI";
 import type { ActivityDetail } from "./activityDetail";
 import { CollapseBelow } from "./CollapseBelow";
@@ -440,12 +441,13 @@ const MessageBlock = memo(function MessageBlock({ block, views, onLayoutChange, 
     </>;
   }
   if (!hasVisibleText(shown) && !attachments.images?.length && !attachments.files?.length) return null;
+  const invocation = user && session?.kind === "claude" && !hookFeedback ? leadingInvocations(shown) : { names: [], rest: shown };
   return (
     <article className={`timeline-block message message-${block.role}${hookFeedback ? " hook-feedback" : ""}`} aria-label={hookFeedback ? labels.hookFeedback : undefined}>
       <div ref={bubble} className={`message-main ${user && long && !expanded ? "message-collapsed" : ""}`}>
         {hookFeedback ? <div className="hook-feedback-heading">{labels.hookFeedback}</div> : null}
         <MessageImages images={attachments.images} onFailure={onImageFailure} />
-        {block.role === "assistant" ? <Markdown value={block.text} onOpenFile={onOpenFile} onOpenDefaultFile={onOpenDefaultFile} fileOpenAllowed={fileOpenAllowed} /> : <p ref={body} className="message-text">{shown}</p>}
+        {block.role === "assistant" ? <Markdown value={block.text} onOpenFile={onOpenFile} onOpenDefaultFile={onOpenDefaultFile} fileOpenAllowed={fileOpenAllowed} /> : <p ref={body} className="message-text">{invocation.names.map((name, index) => <span key={index} className="message-invocation" title={`/${name}`}><Icon name="sparkles" size={13} />{name}</span>)}{invocation.rest}</p>}
         {user && long ? <button className="message-expand text-button" aria-expanded={expanded} onClick={toggle}>{expanded ? text.collapse : text.more}</button> : null}
         {user ? <MessageFiles files={chips} onOpenFile={onOpenFile} onOpenDefaultFile={onOpenDefaultFile} openAllowed={fileOpenAllowed} /> : null}
       </div>

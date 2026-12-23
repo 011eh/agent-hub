@@ -163,6 +163,21 @@ function inputFiles(input: Input, includeSkills = false) {
   return items.flatMap(item => item.type === "file" || includeSkills && item.type === "skill" ? [{ name: item.name, path: item.path }] : []);
 }
 
+/** 拆出消息开头的 `/名称`，页面把它们显示为标签；`/home/x` 这类路径不算。 */
+export function leadingInvocations(text: string) {
+  const names: string[] = [];
+  let rest = text;
+  for (let match; (match = /^\/([^\s/]+)(?=\s|$)\s*/.exec(rest)); rest = rest.slice(match[0].length)) names.push(match[1]!);
+  return { names, rest };
+}
+
+/** 本地回显的 Claude 消息与转录一样带 `/名称` 前缀，两个阶段显示一致。 */
+export function echoContent(input: Input) {
+  const prompt = clip(input.job.prompt).trim();
+  if (input.job.kind !== "claude") return { text: prompt, files: inputFiles(input, true) };
+  return { text: prefixedPrompt(prompt, inputItems(input).filter(item => item.type !== "file"), true), files: inputFiles(input) };
+}
+
 // 转录会记录键入的提示词不携带的命令和技能前缀。
 // 文件提及被排除在外：matchesInputText 会单独比较文件。
 function sentText(members: Input[]) {
@@ -236,7 +251,7 @@ export function pendingUserMessages(sends: PendingSend[], jobs: Job[], blocks: B
     const images = members.flatMap(member => composerImages(member.send?.tokens ?? [], { ...member.job,
       jobId: member.send?.jobId ?? (member.send ? undefined : member.job.id), clientRequestId: member.job.clientRequestId ?? member.send?.id }));
     if (images.length) rowImages.set(message.key, [...rowImages.get(message.key) ?? [], ...images]);
-    // Claude 的转录正文已带 /skill 前缀，再补技能标签会重复；Codex 正文不带。
+    // Claude 的转录正文已带 /skill 前缀（显示时渲染为标签），不再另补；Codex 正文不带。
     const files = members.flatMap(member => inputFiles(member, member.job.kind !== "claude"));
     if (files.length) rowFiles.set(message.key, [...rowFiles.get(message.key) ?? [], ...files]);
   }
@@ -316,7 +331,7 @@ export function pendingUserMessages(sends: PendingSend[], jobs: Job[], blocks: B
     if (!send || isCompactionJob(job) || !activeJob(job) && !settling) continue;
     echoes.push({
       k: "msg", role: "user", streaming: false, key: `send:${send.id}`, seq: send.baseSeq, ts: job.startedAt ?? send.job.createdAt,
-      text: clip(job.prompt).trim(), files: inputFiles({ job, send }, true),
+      ...echoContent({ job, send }),
       images: composerImages(send.tokens, { ...job, jobId: send.jobId, clientRequestId: job.clientRequestId ?? send.id }),
     });
   }

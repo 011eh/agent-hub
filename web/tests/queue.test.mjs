@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { activeJob, queuedSessionJobs } from "../src/controlState.ts";
-import { awaitingNativeInputConfirmation, canPromoteInput, canRecallInput, nativeQueuedInput, pendingNativeCodexInput, pendingUserMessages, restoreSessionSends } from "../src/sessionSends.ts";
+import { awaitingNativeInputConfirmation, canPromoteInput, canRecallInput, leadingInvocations, nativeQueuedInput, pendingNativeCodexInput, pendingUserMessages, restoreSessionSends } from "../src/sessionSends.ts";
 
 test("busy Enter survives reload and a late identical echo, then hands off to the transcript once", () => {
   const job = { id: "job", clientRequestId: "request", kind: "claude", sessionId: "local:claude:thread",
@@ -38,6 +38,12 @@ test("a send with a Claude skill hands off to the slash-prefixed transcript row"
     assert.deepEqual(delivery.echoes, []);
     assert.equal(delivery.rowKeys.get(transcript.key), "send:request");
   }
+  // 转录到达前的回显与转录使用同一前缀形式，渲染出同样的标签。
+  const [echo] = pendingUserMessages([send], [job], []).echoes;
+  assert.deepEqual(leadingInvocations(echo.text), leadingInvocations("/edge-browser\ncheck the page"));
+  assert.deepEqual(leadingInvocations(transcript.text), { names: ["edge-browser"], rest: "check the page" });
+  assert.deepEqual(echo.files, []);
+  assert.deepEqual(leadingInvocations("/home/user/file is missing").names, []);
 });
 
 test("automatic report jobs do not reappear as queued sends or timeline echoes", () => {
