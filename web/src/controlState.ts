@@ -136,14 +136,14 @@ export function requestSettings(kind: string, settings: ComposerSettings): Compo
   };
 }
 
-type ComposerDefaults = { kind?: JobKind } & Partial<Record<JobKind, ComposerSettings>>;
+type ComposerDefaults = { kind?: JobKind; profile?: ClaudeProfile } & Partial<Record<JobKind, ComposerSettings>>;
 
 export function defaultSettings(kind: JobKind): ComposerSettings {
   return {};
 }
 
 export function rememberSettings(kind: JobKind, settings: ComposerSettings) {
-  savePreference("composerDefaults", { kind });
+  savePreference("composerDefaults", { kind, ...(kind === "claude" && settings.profile === "deepseek" ? { profile: "deepseek" } : {}) });
 }
 
 export function effectiveComposerSettings(settings: ComposerSettings, configuration?: ComposerConfiguration, session?: SessionMeta): ComposerSettings {
@@ -167,8 +167,15 @@ export function lastAgent(): JobKind {
   return kind === "claude" ? kind : "codex";
 }
 
-export function newConversationHash(cwd = "", kind = lastAgent(), machine?: string, profile?: ClaudeProfile): string {
-  const query = `#/new?cwd=${encodeURIComponent(cwd)}&kind=${kind}${kind === "claude" && profile === "deepseek" ? "&profile=deepseek" : ""}`;
+function lastAgentProfile(): ClaudeProfile | undefined {
+  const defaults = readPreference<ComposerDefaults>("composerDefaults", {});
+  return defaults.kind === "claude" && defaults.profile === "deepseek" ? "deepseek" : undefined;
+}
+
+export function newConversationHash(cwd = "", kind?: JobKind, machine?: string, profile?: ClaudeProfile): string {
+  const resolvedKind = kind ?? lastAgent();
+  const resolvedProfile = profile ?? (kind === undefined ? lastAgentProfile() : undefined);
+  const query = `#/new?cwd=${encodeURIComponent(cwd)}&kind=${resolvedKind}${resolvedKind === "claude" && resolvedProfile === "deepseek" ? "&profile=deepseek" : ""}`;
   return withMachineQuery(query, machine);
 }
 

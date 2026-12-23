@@ -434,7 +434,7 @@ export function Composer({ variant: variantProp, session, kind, profile, cwd, di
     const localCommand = /^\/(model|permission|new)\s*$/i.exec(draftRef.current.text.trim())?.[1]?.toLowerCase();
     if (localCommand) {
       updateDraft(""); setSlash(undefined);
-      if (localCommand === "new") location.hash = newConversationHash(cwd, kind, machine?.local ? undefined : machine?.name, session?.controlSettings?.profile ?? undefined);
+      if (localCommand === "new") location.hash = newConversationHash(cwd, kind, machine?.local ? undefined : machine?.name, session?.controlSettings?.profile ?? profile);
       else {
         const chip = localCommand === "model" ? modelChip.current : permissionChip.current;
         if (chip) toggle(localCommand as "model" | "permission", chip);
@@ -709,7 +709,7 @@ export function Composer({ variant: variantProp, session, kind, profile, cwd, di
         const nextKind = value === "deepseek" ? "claude" : value;
         const nextProfile = value === "deepseek" ? "deepseek" : undefined;
         return <RadioItem key={value} icon={<KindIcon kind={nextKind} />} checked={value === "deepseek" ? deepseek : !deepseek && value === kind} onClick={() => {
-          rememberSettings(nextKind, {});
+          rememberSettings(nextKind, nextProfile ? { profile: nextProfile } : {});
           if (nextKind !== kind || nextProfile !== profile) onLocation?.(cwd, nextKind, nextProfile);
           close();
         }}>{agentDisplayNames[value] ?? value}</RadioItem>;

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, expect } from "@playwright/test";
@@ -13,7 +13,32 @@ import { mapItem, MAX_TEXT } from "../../src/sources/codex/mapping.ts";
 import { transcriptEvents } from "../../src/sources/claude/mapping.ts";
 import { absolutePath, filterCommands, fuzzyPositions, hubActionText, slashTrigger, sortSuggestions } from "../src/composerSuggestions.ts";
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aS1sAAAAASUVORK5CYII=", "base64");
-const webDist = fileURLToPath(new URL("../dist", import.meta.url));
+const webDist = resolve(process.env.AGENTHUB_TEST_WEB_DIST ?? fileURLToPath(new URL("../dist", import.meta.url)));
+
+async function captureSidebarScreenshots(page, url, directory, phase) {
+  await mkdir(directory, { recursive: true });
+  await page.goto(url);
+  await page.locator(".session-sidebar .directory-header").first().waitFor();
+  const measurements = [];
+  for (const width of [1440, 390]) for (const theme of ["light", "dark"]) {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    const label = theme === "light" ? "浅色" : "深色";
+    await page.getByRole("radio", { name: label, exact: true }).evaluate(button => button.click());
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.locator(".session-sidebar").screenshot({ path: join(directory, `${phase}-${width}-${theme}.png`) });
+    measurements.push(await page.evaluate(({ width, theme }) => {
+      const box = selector => {
+        const element = document.querySelector(selector);
+        if (!element) return undefined;
+        const rect = element.getBoundingClientRect(), style = getComputedStyle(element);
+        return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, fontSize: style.fontSize, lineHeight: style.lineHeight, padding: style.padding, gap: style.gap };
+      };
+      return { viewport: width, theme, sidebar: box(".session-sidebar"), heading: box(".sidebar-heading"), row: box(".sidebar-title"), title: box(".sidebar-title h2"), button: box(".sidebar-title .new-conversation-button"), filters: box(".sidebar-heading .segmented"), search: box(".sidebar-search"), firstDirectory: box(".directory-header") };
+    }, { width, theme }));
+  }
+  await writeFile(join(directory, `${phase}-measurements.json`), JSON.stringify(measurements, null, 2));
+  await page.setViewportSize({ width: 1440, height: 900 });
+}
 
 test("failed job errors hide once dismissed or superseded by a later prompt", () => {
   const job = { id: "j1", kind: "claude", state: "failed", prompt: "x", createdAt: "2026-01-01T00:00:00Z", endedAt: "2026-01-01T00:00:02Z", error: "boom" };
@@ -837,6 +862,68 @@ test("new conversations can start with Claude on DeepSeek and choose an effort",
     assert.deepEqual(state.requests[0], { kind: "claude", cwd: "D:/work/composer", prompt: "Use the DeepSeek profile", effort: "high", profile: "deepseek" });
     assert.equal("model" in state.requests[0], false);
     assert.deepEqual(hub.errors, []);
+  } finally { await hub.close(); }
+});
+
+test("new conversations remember the selected DeepSeek profile", { timeout: 60000 }, async () => {
+  const hub = await fixture(); const { page, state } = hub;
+  try {
+    if (process.env.AGENTHUB_SIDEBAR_SCREENSHOTS && process.env.AGENTHUB_SIDEBAR_PHASE)
+      await captureSidebarScreenshots(page, hub.url, process.env.AGENTHUB_SIDEBAR_SCREENSHOTS, process.env.AGENTHUB_SIDEBAR_PHASE);
+    await hub.go();
+    await page.keyboard.press("n");
+    await page.waitForURL("**#/new?**kind=codex");
+    await page.getByRole("button", { name: "代理", exact: true }).click();
+    await page.getByRole("menuitemradio", { name: "DeepSeek", exact: true }).click();
+    await page.waitForURL("**#/new?**kind=claude&profile=deepseek");
+    const agentLabel = () => page.locator('.composer-toolbar .composer-chip[aria-label="代理"]').evaluate(element => element.lastChild?.textContent?.trim());
+    assert.equal(await agentLabel(), "DeepSeek");
+
+    await page.locator(".sidebar-title .new-conversation-button").click({ timeout: 5000 });
+    assert.match(new URL(page.url()).hash, /kind=claude&profile=deepseek/);
+    assert.equal(await agentLabel(), "DeepSeek");
+    await page.reload();
+    assert.equal(await agentLabel(), "DeepSeek");
+
+    const deepseekSession = { ...state.sessions[0], kind: "claude", controlSettings: { profile: "deepseek" } };
+    state.sessions[0] = deepseekSession; hub.broadcast("session", deepseekSession);
+    await page.locator('[data-session="local:codex:one"]').click();
+    await page.waitForURL(`**#/s/${encodeURIComponent(deepseekSession.sessionId)}`);
+    const followUp = page.getByRole("textbox", { name: "发送后续消息", exact: true });
+    await followUp.fill("/new"); await followUp.press("Enter");
+    await page.waitForURL("**#/new?**kind=claude&profile=deepseek");
+
+    await page.locator(".machine-tabs").getByRole("button", { name: "peer", exact: true }).click();
+    const remoteDirectory = page.getByRole("button", { name: "在此目录新建对话 · D:/work/composer · peer", exact: true });
+    await remoteDirectory.click();
+    assert.match(new URL(page.url()).hash, /kind=claude&profile=deepseek&machine=peer/);
+    await page.reload();
+    assert.equal(await agentLabel(), "DeepSeek");
+
+    await page.getByRole("button", { name: "代理", exact: true }).click();
+    await page.getByRole("menuitemradio", { name: "Claude", exact: true }).click();
+    assert.doesNotMatch(new URL(page.url()).hash, /profile=deepseek/);
+    assert.equal(await agentLabel(), "Claude");
+    await page.locator(".sidebar-title .new-conversation-button").click();
+    assert.doesNotMatch(new URL(page.url()).hash, /profile=deepseek/);
+
+    await page.getByRole("button", { name: "代理", exact: true }).click();
+    await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
+    assert.match(new URL(page.url()).hash, /kind=codex/);
+    await page.getByRole("button", { name: "代理", exact: true }).click();
+    await page.getByRole("menuitemradio", { name: "DeepSeek", exact: true }).click();
+    assert.match(new URL(page.url()).hash, /kind=claude&profile=deepseek/);
+    await page.getByRole("button", { name: "代理", exact: true }).click();
+    await page.getByRole("menuitemradio", { name: "Claude", exact: true }).click();
+    assert.doesNotMatch(new URL(page.url()).hash, /profile=deepseek/);
+
+    await page.evaluate(() => localStorage.setItem("hub.composerDefaults", JSON.stringify({ kind: "claude" })));
+    await page.evaluate(() => { location.hash = "#/s/local%3Acodex%3Aone"; });
+    await page.waitForURL(`**#/s/${encodeURIComponent("local:codex:one")}`);
+    await page.locator(".sidebar-title .new-conversation-button").click();
+    assert.match(new URL(page.url()).hash, /kind=claude/);
+    assert.doesNotMatch(new URL(page.url()).hash, /profile=deepseek/);
+    assert.equal(await agentLabel(), "Claude");
   } finally { await hub.close(); }
 });
 
