@@ -11,7 +11,7 @@ interface ResultsProps {
   session: SessionMeta; continueDisabledReason?: string; dismissDisabledReason?: string;
 }
 
-/** Scrolls the session list to a session and flashes its row, like double-clicking a tab. */
+/** 将会话列表滚动到某个会话并闪烁其行，效果类似双击标签页。 */
 export const RevealSession = createContext<((id: string) => void) | undefined>(undefined);
 
 function busy(session: SessionMeta) {
@@ -40,7 +40,7 @@ function CodexResults({ session, continueDisabledReason, dismissDisabledReason, 
   const results = session.uncollectedCodexResults ?? [];
   const sessions = useSyncExternalStore(catalog.subscribe, () => catalog.value.sessions);
   const reveal = useContext(RevealSession);
-  // Results of a peer name its own machine, so they are matched by native id.
+  // 对端的结果带有其所在机器的名称，因此按原生 id 匹配。
   const locate = (result: UncollectedCodexResult) => {
     const target = reveal && (sessions.find(item => item.sessionId === result.sessionId)
       ?? sessions.find(item => item.machine === session.machine && item.nativeId === result.nativeId));

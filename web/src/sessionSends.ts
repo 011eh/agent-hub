@@ -99,7 +99,7 @@ function fileImageSrc(path: string, context: MessageAttachmentContext): string |
   return params.size > 1 ? `/api/files/image?${params}` : undefined;
 }
 
-// `file` is the path of the file reference a preview stands for.
+// `file` 是预览所代表的文件引用的路径。
 export function composerImages(tokens: ComposerToken[], context: MessageAttachmentContext = {}): { src: string; alt?: string; file?: string }[] {
   return tokens.flatMap(token => {
     const item = token.item;
@@ -163,15 +163,15 @@ function inputFiles(input: Input, includeSkills = false) {
   return items.flatMap(item => item.type === "file" || includeSkills && item.type === "skill" ? [{ name: item.name, path: item.path }] : []);
 }
 
-// The transcript records command and skill prefixes that the typed prompt does not carry.
-// File mentions are left out: matchesInputText compares files separately.
+// 转录会记录键入的提示词不携带的命令和技能前缀。
+// 文件提及被排除在外：matchesInputText 会单独比较文件。
 function sentText(members: Input[]) {
   return prefixedPrompt(members.map(({ job }) => job.prompt).join("\n\n"),
     members.flatMap(inputItems).filter(item => item.type !== "file"), members[0]!.job.kind === "claude").trim();
 }
 
-// Claude stores a slash command's name and arguments apart, so the whitespace typed between them
-// (often a newline) comes back from the transcript as a single space.
+// Claude 会分别存储斜杠命令的名称和参数，因此键入在它们之间的空白
+// （通常是换行）在从转录返回时会变成单个空格。
 const commandText = (text: string) => text.trim().replace(/^(\/[^\s/]+)\s+/, "$1 ");
 
 function matchesInputText(block: UserMessage, prompt: string, files: NonNullable<UserMessage["files"]>) {
@@ -252,7 +252,7 @@ export function pendingUserMessages(sends: PendingSend[], jobs: Job[], blocks: B
     const files = members.flatMap(input => inputFiles(input));
     const message = entry.find(block => matchesInputText(block, prompt, files)) ?? entry[0];
     if (message) { record(members, message); continue; }
-    // The merged entry lists its other inputs. Their text can be part of a single block, which its own input claims.
+    // 合并条目会列出它的其他输入。它们的文本可能属于同一个块，而该块会由其自身的输入认领。
     const merged = messages.filter(block => block.mergedInputs?.includes(uuid));
     const own = merged.find(block => !claimed.has(block.key) && matchesInputText(block, prompt, files));
     if (own) record(members, own);

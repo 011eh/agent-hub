@@ -480,7 +480,7 @@ export function Composer({ variant: variantProp, session, kind, profile, cwd, di
         effort: deepseekEffortWasSet && (session || typeof deepseekEffort === "string") ? deepseekEffort : undefined,
       } : {};
       const body: ComposerJobRequest = { ...(session ? { sessionId: session.sessionId } : { kind, cwd }), ...(session || filePreview ? { clientRequestId: requestId } : {}), prompt,
-        // A DeepSeek session keeps its profile server-side, while explicit effort changes are carried forward.
+        // DeepSeek 会话在服务端保留其配置，而显式的 effort 更改会继续传递。
         ...(items.length ? { items } : {}), ...(session ? (({ profile: _profile, ...rest }) => rest)(requestSettings(kind, deepseek ? deepseekRequestSettings : { ...requestSettingsSource, profile: undefined }))
           : requestSettings(kind, deepseek ? deepseekRequestSettings : requestSettingsSource)),
         // Codex follow-ups resolve permissions from the global config unless the user picked them here.
@@ -496,7 +496,7 @@ export function Composer({ variant: variantProp, session, kind, profile, cwd, di
       pendingDraft = undefined;
       if (session && (!command || command.action === "compact")) onSettled?.(requestId, job,
         shortcutAfterAck.current.get(submittedKey) === "queue" && mounted.current && currentKey.current === submittedKey);
-      // A follow-up in an existing session must not replace the agent picked for new conversations.
+      // 已有会话中的后续跟进不得替换为新对话选择的 agent。
       if (!session) rememberSettings(kind, settings);
       if (mounted.current && currentKey.current === submittedKey) {
         setServerTerminalOpen(false); onCreated?.(job);

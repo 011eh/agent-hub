@@ -27,7 +27,7 @@ export type Block = Base &
         files?: { name: string; path: string }[];
         questions?: ApprovalQuestion[];
         delivery?: "async";
-        /** UUIDs of other queued inputs Claude merged into this message. */
+        /** Claude 合并到该消息中的其他排队输入的 UUID。 */
         mergedInputs?: string[];
         answers?: ApprovalAnswers;
         questionRequestId?: string;

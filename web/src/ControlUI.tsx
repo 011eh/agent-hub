@@ -489,7 +489,7 @@ function DockedApproval({ requestId, value, details, asks }: { requestId: string
     return () => observer.disconnect();
   }, [value]);
   const card = useRef<HTMLElement>(null);
-  // While expanded, Collapse sits in the sticky footer with the decisions. Questions keep it above their form.
+  // 展开时，收起按钮与决策按钮一起位于粘性页脚中。问题卡片则将收起按钮保留在表单上方。
   const toggle = expanded && !asks ? null : <button type="button" className="text-button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? text.collapse : text.more}</button>;
   const collapse = expanded && !asks ? <button type="button" className="text-button approval-collapse" aria-expanded onClick={() => { setExpanded(false); card.current?.focus({ preventScroll: true }); }}>{text.collapse}</button> : null;
   return <article ref={card} className="control-approval" tabIndex={0}>
@@ -547,7 +547,7 @@ export function QueuedMessages({ onSendNow, sendNowDisabled }: { onSendNow?: () 
     style={!visible && exitHeight !== undefined ? { height: exitHeight } : undefined}>
     {visible ? rows.map(({ key, job, optimistic }, index) =>
       <QueuedMessage key={key} job={job} writable={!optimistic && writable}
-        // The send-queued endpoint promotes the head of the queue, so only the first message offers it.
+        // send-queued 端点会提升队首，因此只有第一条消息提供此操作。
         onSendNow={index === 0 && !optimistic ? onSendNow : undefined} sendNowDisabled={sendNowDisabled} />)
       : exitHeight !== undefined ? <li className="queued-message-exit" aria-hidden="true" /> : null}
   </ul>;

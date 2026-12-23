@@ -104,7 +104,7 @@ const sections = [
   { id: "settings-section-reports", label: t.taskReports },
   { id: "settings-section-security", label: t.securityNodes },
   { id: "settings-section-readonly", label: t.readOnlyInfo },
-  // Not a setting of the selected machine, so it comes last and is set apart in the list.
+  // 它不是所选机器的设置，因此排在最后并在列表中单独区分。
   { id: "settings-section-browser", label: t.thisBrowser },
 ] as const;
 type SectionId = typeof sections[number]["id"];
@@ -260,7 +260,7 @@ function TestButton({ path, url, token, name }: { path: string; url: string; tok
   </span>;
 }
 
-/** The name the hub gives a peer added without one (barring a suffix for duplicates). */
+/** hub 为未提供名称的 peer 指定的名称（重复时可能带有后缀）。 */
 function urlHost(url: string): string {
   try { return new URL(url.trim()).hostname.replace(/^\[|\]$/g, "").replace(/:+/g, "-"); } catch { return ""; }
 }

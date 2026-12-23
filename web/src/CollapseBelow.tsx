@@ -1,10 +1,10 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { text } from "./strings";
 
-/** Content taller than this pushes its own toggle far enough away to need a second one below. */
+/** 内容高于此值时，会把自身的切换按钮推得过远，因此需要在下方再放一个。 */
 const MIN_HEIGHT = 320;
 
-/** Collapse control placed right after expanded content. It activates the block's own toggle, so state and scroll anchoring stay in one place. */
+/** 紧跟在展开内容之后的收起控件。它激活该块自己的切换按钮，因此状态和滚动锚定都保留在一处。 */
 export function CollapseBelow() {
   const root = useRef<HTMLDivElement>(null);
   const [tall, setTall] = useState(false);

@@ -2927,7 +2927,7 @@ details > summary::-webkit-details-marker {
 .composer-error-dismiss:hover, .composer-error-dismiss:focus-visible { color: var(--text); background: var(--hover); }
 .pending-approvals { display: grid; gap: var(--space-2); max-height: 28dvh; overflow: auto; margin-bottom: var(--space-2); }
 .control-approval { padding: var(--space-3); border: 1px solid var(--border); border-left: 3px solid var(--warning); border-radius: var(--radius); background: var(--surface); }
-/* Expanded requests and question forms get more room; their buttons stay visible while the content scrolls. */
+/* 展开的请求和问题表单获得更多空间；内容滚动时，其按钮保持可见。 */
 .session-view .pending-approvals:has(.approval-questions, [aria-expanded="true"]) { max-height: 50dvh; }
 .pending-approvals { scroll-padding-bottom: 56px; }
 .approval-footer { display: contents; }

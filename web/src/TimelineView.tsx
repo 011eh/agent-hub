@@ -523,8 +523,8 @@ export function TimelineView({
     const element = scrollRef.current;
     if (!element) return;
     const offset = target.getBoundingClientRect().top - element.getBoundingClientRect().top;
-    // Collapsing from below: move to the block before it shrinks, or the old scroll position would
-    // put its row outside the virtual window and unmount the anchor.
+    // 从下方收起时，要在该块缩小之前移动到它上面，否则旧滚动位置会让它的行
+    // 落在虚拟窗口之外，导致锚点被卸载。
     if (reveal && offset < 8) {
       element.scrollTop += offset - 8;
       expectedTop.current = element.scrollTop;
@@ -873,7 +873,7 @@ export function TimelineView({
           ref={contentRef}
           className="virtual-content"
           onClick={event => {
-            // Native disclosures resize without reporting it; keep them in place instead of following to the end.
+            // 原生展开元素调整大小时不会报告，因此保持它们的位置，而不是跟随到底部。
             const summary = event.defaultPrevented ? null : (event.target as HTMLElement).closest("summary");
             if (summary?.parentElement instanceof HTMLDetailsElement) onLayoutChange(summary.parentElement, summary.parentElement.open);
           }}

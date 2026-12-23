@@ -1248,7 +1248,7 @@ function SessionList({
   </>;
 }
 
-/** Above 720px the session actions move into the top bar; below it they form a row under the tabs. */
+/** 宽度大于 720px 时，会话操作移入顶栏；小于该宽度时，它们在标签页下方排成一行。 */
 function useWideHeader() {
   const query = useMemo(() => window.matchMedia("(width > 720px)"), []);
   const [wide, setWide] = useState(query.matches);
@@ -1275,7 +1275,7 @@ function SessionHeader({
   onToggleFavorite,
 }: {
   session: SessionMeta;
-  /** Set on narrow screens, where a button beside the tabs would take their space. */
+  /** 在窄屏上设置，因为标签页旁的按钮会占用它们的空间。 */
   fileToggle?: ReactNode;
   actionsSlot: HTMLDivElement | null;
   showReasoning: boolean;

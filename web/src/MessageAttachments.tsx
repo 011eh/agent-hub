@@ -12,7 +12,7 @@ export { messageAttachments } from "./sessionSends";
 export interface MessageImage { src: string; alt?: string; file?: string }
 export interface MessageFile { name: string; path: string }
 
-// A file shown as a thumbnail needs no name chip; the chip returns if the thumbnail fails to load.
+// 显示为缩略图的文件不需要名称标签；如果缩略图加载失败，标签会重新出现。
 export function useFileChips(files: MessageFile[] = [], images: MessageImage[] = []) {
   const [failed, setFailed] = useState<Set<string>>(() => new Set());
   return {
