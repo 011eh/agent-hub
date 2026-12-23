@@ -182,7 +182,7 @@ export interface ContextCompaction {
   afterTokens?: number;
   durationMs?: number;
   summary?: string;
-  /** Files and skills the agent carried into the compacted context. */
+  /** agent 带入压缩上下文的文件和技能。 */
   references?: CompactionReference[];
 }
 
@@ -190,7 +190,7 @@ export interface CompactionReference {
   kind: "file" | "skill";
   name: string;
   path?: string;
-  /** Lines restored with the file. Absent when only its path was kept. */
+  /** 随文件恢复的行数。仅保留路径时缺省。 */
   lines?: number;
 }
 
@@ -208,7 +208,7 @@ export type HubEvent = {
   | { type: "tool_call_update"; callId: string; status?: TaskStatus; outputDelta?: string; output?: string; exitCode?: number; taskId?: string; background?: boolean; compaction?: ContextCompaction; questionResponse?: QuestionResponse }
   | { type: "plan"; entries: { text: string; status: "pending" | "in_progress" | "completed" }[] }
   | { type: "approval_request"; callId?: string; text: string; details?: string; requestId?: string; options?: ApprovalDecision[]; questions?: ApprovalQuestion[]; readOnly?: boolean }
-  /** An approval left the pending state. Decision is absent when its outcome was handled elsewhere or is unknown. */
+  /** 审批已离开待处理状态。若结果在其他地方处理或未知，则 Decision 缺省。 */
   | ({ type: "approval_resolved"; requestId: string } & QuestionResponse)
   | { type: "async_question_resolved"; requestId: string; decision: "cancel" }
   | { type: "status_changed"; status: SessionStatus; marker?: TurnMarker; error?: string; turnId?: string }
@@ -229,9 +229,9 @@ export interface UncollectedCodexResult {
 
 export interface SessionMeta {
   sessionId: string;
-  /** Hub-level favorite flag. Persisted separately from source-owned session metadata. */
+  /** hub 级收藏标记。与来源拥有的会话元数据分开持久化。 */
   favorite?: boolean;
-  /** This favorite has no corresponding source session on its owning hub. */
+  /** 该收藏项在其所属 hub 上没有对应的来源会话。 */
   sourceMissing?: boolean;
   /** Previous local identity when a persisted adapter cache moves to a renamed machine. */
   previousSessionId?: string;
@@ -338,7 +338,7 @@ export interface PendingApproval {
 }
 
 export type PermissionMode = "default" | "acceptEdits" | "plan" | "bypassPermissions";
-/** Optional hub-managed Claude connection profile. "deepseek" loads the DeepSeek settings file into `--settings`. */
+/** 可选的 hub 托管 Claude 连接配置。"deepseek" 会将 DeepSeek 设置文件加载到 `--settings`。 */
 export type ClaudeProfile = "deepseek";
 export interface TerminalState {
   state: "open" | "closed" | "unknown";
@@ -437,8 +437,8 @@ export interface SourceControl {
   /** The driver checks terminal ownership inside steer, including direct calls without a job. */
   readonly checksTerminalOnSteer?: boolean;
   /**
-   * Appends input to the active turn. trackTurn requests the result of the exact turn accepting the input.
-   * onConsumed reports when the agent takes a deferred input out of its own queue.
+   * 将输入追加到当前活动回合。trackTurn 请求接收该输入的那个确切回合的结果。
+   * onConsumed 在 agent 从自己的队列中取出延迟输入时报告。
    */
   steer?(nativeId: string, text: string, items?: InputItem[], expectedTurnId?: string, priority?: "next" | "now" | "later", trackTurn?: boolean): Promise<void | { uuid?: string; turnId?: string; done?: Promise<TurnResult>; onConsumed?: (listener: () => void) => void }>;
   /** Durable follow-up input whose result can belong to a subsequent native turn. */
@@ -454,9 +454,9 @@ export interface SourceControl {
   interrupt(nativeId: string): Promise<void>;
   close?(nativeId: string): Promise<void>;
   respond(nativeId: string, requestId: string, decision: ApprovalDecision, answers?: ApprovalAnswers, notes?: ApprovalAnswers): Promise<void>;
-  /** Raises a hub-answerable approval for a local hook. Never resolves "accept" without an explicit answer. */
+  /** 为本地 hook 发起可由 hub 回答的审批。没有明确回答时绝不兑现为 "accept"。 */
   requestHookApproval?(nativeId: string, text: string, details: string, timeoutMs: number, signal: AbortSignal): Promise<"accept" | "decline" | "timeout">;
-  /** Cancels a retained Codex question after its turn has ended. */
+  /** 在回合结束后取消保留的 Codex 问题。 */
   cancelAsyncQuestion?(nativeId: string, requestId: string): Promise<void>;
   controllable(nativeId: string): boolean;
   /** Waits for a (re)connecting backend for a short grace period; resolves either way, callers recheck controllable. */
@@ -536,13 +536,13 @@ export interface Job extends ControlSettings {
   exitCode?: number;
 }
 
-/** A session's one-time request to hear about work it did not dispatch. Independent of the target's parent link. */
+/** 会话发出的一次性请求，用于获知并非由它 dispatch 的工作。独立于目标的父子链接。 */
 export interface TaskSubscription {
   id: string;
   subscriberId: string;
   targetKind: "job" | "session";
   targetId: string;
-  /** Start of the direct report window. */
+  /** 直接报告窗口的起点。 */
   createdAt: string;
   state: "pending" | "direct" | "reminder" | "read" | "dismissed" | "handled";
   outcome?: JobState;

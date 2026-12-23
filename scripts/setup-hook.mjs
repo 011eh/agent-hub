@@ -22,7 +22,7 @@ function agenthubHome() {
 const source = fileURLToPath(new URL("./claude-hook.mjs", import.meta.url));
 const codexSource = fileURLToPath(new URL("./codex-hook.mjs", import.meta.url));
 const dispatchSource = fileURLToPath(new URL("./hub-dispatch.mjs", import.meta.url));
-// The Claude status line imports this module from the bin directory as well.
+// Claude 状态栏也会从 bin 目录导入此模块。
 const statuslineSource = fileURLToPath(new URL("./claude-statusline-report.mjs", import.meta.url));
 const targetDir = join(agenthubHome(), "bin");
 const target = join(targetDir, "claude-hook.mjs");

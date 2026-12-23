@@ -2,7 +2,7 @@ import type { HubEvent, InputItem } from "./index.ts";
 
 type EventBody = HubEvent extends infer Event ? Event extends HubEvent ? Omit<Event, "sessionId" | "seq" | "ts"> : never : never;
 
-/** The text the agent receives, and therefore records, for a message with command or skill items. */
+/** 对于带有命令或技能项的消息，agent 实际收到并因此记录下来的文本。 */
 export function prefixedPrompt(text: string, items: InputItem[] = [], claude = false): string {
   const prefixes = items.filter(item => item.type === "command" || claude && item.type === "skill").map(item => `/${"name" in item ? item.name.replace(/^\//, "") : ""}`);
   const files = claude ? items.filter(item => item.type === "file").map(item => `@${"path" in item ? item.path : ""}`) : [];

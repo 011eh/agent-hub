@@ -26,7 +26,7 @@ export const mcpInstructions = [
   "To block in a shell, run node ~/.agenthub/bin/hub-dispatch.mjs run --kind <codex|claude> --cwd <dir> --tag <name> --prompt-file <file> (Codex parents add --parent <sessionId>); its send, wait and wait-session commands handle follow-ups and status. Without a shell, use get_job or wait_for after the report window.",
 ].join("\n\n");
 
-/** Caller identity from request metadata: Codex sends its thread id, Claude Code only the tool use id. */
+/** 来自请求元数据的调用方身份：Codex 发送其线程 id，Claude Code 只发送工具使用 id。 */
 export function mcpCaller(meta: Record<string, unknown> | undefined): McpCaller {
   const text = (value: unknown) => typeof value === "string" && value ? value : undefined;
   let turn = meta?.["x-codex-turn-metadata"];

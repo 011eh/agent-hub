@@ -7,7 +7,7 @@ const MAX_FIELD = 1500;
 // Tool inputs and outputs dominate session pages, so they are cut shorter unless the caller asks for more.
 const MAX_TOOL_FIELD = 400;
 const TOOL_SUMMARY = 160;
-// One expanded record can afford more than a page of them.
+// 单条展开记录可以容纳比一页更多的字段。
 const EXPANDED_FIELD = 4000;
 export const MAX_REQUESTED_FIELD = 8000;
 const RESUME_DEFAULT_EVENTS = 12;
@@ -108,7 +108,7 @@ function groupToolEvents(events: HubEvent[], sinceSeq?: number) {
   const groups = new Map<string, ToolEvent[]>();
   for (const event of events) {
     if (event.type !== "tool_call" && event.type !== "tool_call_update") continue;
-    // A new update can refer to a call made before the refresh cursor.
+    // 新的更新可能引用刷新游标之前的调用。
     if (event.type === "tool_call_update" && sinceSeq !== undefined && event.seq <= sinceSeq) continue;
     const group = groups.get(event.callId) ?? [];
     group.push(event);
@@ -337,18 +337,18 @@ function digestMessage(group: DeltaGroup, complete: Extract<HubEvent, { type: "m
   return { summary, firstSeq: first.seq, seq: last.seq };
 }
 
-/** One line saying what a tool call did: the agent's own description when present, otherwise its main argument. */
+/** 用一行说明工具调用做了什么：有 agent 自己的描述时用描述，否则用其主要参数。 */
 function toolSummary(call: Extract<HubEvent, { type: "tool_call" }>): string | undefined {
   const input = call.input && typeof call.input === "object" ? call.input as Record<string, unknown> : {};
   const text = [input.description, input.command, input.file_path, input.path, input.pattern, input.query, input.tag, call.title]
     .find((value): value is string => typeof value === "string" && !!value.trim() && value !== call.name)
     ?? (typeof call.input === "string" ? call.input : call.input === undefined || !Object.keys(input).length ? "" : JSON.stringify(call.input));
-  // Codex records the shell executable and its flags before the actual command.
+  // Codex 会在实际命令之前记录 shell 可执行文件及其参数。
   const line = text.replace(/^"?[^\n"]*?\b(?:pwsh|powershell|bash|zsh|sh|cmd)(?:\.exe)?"?\s+(?:-\w+\s+)*?(?:-Command|-l?c|\/c)\s+/i, "").replace(/\s+/g, " ").trim();
   return line.length > TOOL_SUMMARY ? `${line.slice(0, TOOL_SUMMARY - 1)}…` : line || undefined;
 }
 
-/** Replaces tool input and output with one line; a failure keeps its output because that is the reason. */
+/** 将工具输入和输出替换为一行；失败时保留输出，因为输出就是原因。 */
 function compactTool(summary: Record<string, unknown>, call?: Extract<HubEvent, { type: "tool_call" }>): void {
   const failed = summary.status === "failed" || summary.status === "killed" || !!summary.exitCode;
   if (call) summary.summary = toolSummary(call);
@@ -383,7 +383,7 @@ function digestCandidates(events: HubEvent[], fieldLimit: number | undefined, re
     const lastDelta = group.deltas.at(-1)!;
     const edge = !complete && (lastDelta.seq === rawMax || blockedEdgeItems.has(group.itemId));
     if (edge && !tail) {
-      // The caller can retry from this boundary once the final message exists.
+      // 最终消息出现后，调用方可以从这个边界重试。
       continue;
     }
     records.push(digestMessage(group, complete, fieldLimit, !complete));
@@ -447,7 +447,7 @@ export class HubTools {
       const request = input as { prompt: string; sessionId?: unknown; parentSessionId?: unknown; cwd?: unknown };
       const target = typeof request.sessionId === "string" ? request.sessionId : undefined;
       const identified = !!(caller.codexThreadId || caller.claudeToolUseId);
-      // A follow-up never moves a session that already has a parent.
+      // 后续跟进不会移动已有父会话的会话。
       const needsParent = !request.parentSessionId && !(target && this.hub.sessionParent(target));
       const needsCwd = !target && !request.cwd;
       const callerId = needsParent || needsCwd
@@ -459,7 +459,7 @@ export class HubTools {
         input = { ...input as object, cwd: defaultCwd };
       }
     }
-    // Echo a filled-in directory so the caller can notice a wrong one.
+    // 回显填入的目录，以便调用方发现选错了目录。
     return boundedText({ ...jobSummary(await this.hub.jobs.dispatchChecked(input)), ...(defaultCwd ? { cwd: defaultCwd } : {}) });
   }
 
@@ -658,7 +658,7 @@ export class HubTools {
     return boundedText(result);
   }
 
-  /** The full digest record that contains event `seq`, with its tool call and updates joined. */
+  /** 包含事件 `seq` 的完整摘要记录，并已合并其工具调用与更新。 */
   private async expandRecord(id: string, seq: number, fieldLimit = EXPANDED_FIELD): Promise<string> {
     const [before, after] = await Promise.all([
       this.hub.events(id, new URLSearchParams({ before: String(seq + 1), limit: "500" })),
@@ -757,8 +757,8 @@ export class HubTools {
           }
         }
 
-        // Backward pages must not split a delta group at the oldest raw boundary. Pull a bounded prefix
-        // until the first event before the window belongs to another group.
+        // 向后翻页时不能在最旧的原始边界处拆分 delta 组。拉取一段有上限的前缀，
+        // 直到窗口之前的第一条事件属于另一个组。
         if (!forward && raw.length && rawReadCount < DIGEST_RAW_CAP) {
           for (;;) {
             const minSeq = raw[0]!.seq;
@@ -853,7 +853,7 @@ export class HubTools {
     const page = await this.hub.events(id, new URLSearchParams({ tail: "1", limit: String(RESUME_SCAN_LIMIT) }));
     let lastUser: MessageEvent | undefined;
     let lastAssistant: MessageEvent | undefined;
-    // Brief mode scans only for the two message records and skips event summaries and grouping.
+    // 简要模式只扫描两条消息记录，跳过事件摘要和分组。
     for (let index = page.items.length - 1; index >= 0 && (!lastUser || !lastAssistant); index--) {
       const event = page.items[index]!;
       if (event.type !== "message" || !event.text.trim()) continue;
@@ -870,7 +870,7 @@ export class HubTools {
       questionCount: meta.pendingAsyncQuestion.questions.length,
     };
 
-    // The aggregator has no parent filter. Keep only direct children and explicit task links.
+    // 聚合器没有父会话过滤。只保留直接子会话和显式任务链接。
     const children = new Map<string, SessionMeta | undefined>();
     for (const task of meta.tasks ?? []) if (task.childSessionId) children.set(task.childSessionId, undefined);
     for (const other of allSessions) {
@@ -882,7 +882,7 @@ export class HubTools {
     if (children.size > childSessions.length) childSessions.push(`+${children.size - childSessions.length} more`);
 
     const since = options.sinceSeq ?? -1;
-    // Reserve half the budget for recent events when the message text needs heavy JSON escaping.
+    // 当消息文本需要大量 JSON 转义时，为最近事件预留一半预算。
     const header = boundedText({
       session,
       lastUserMessage: lastUser && lastUser.seq > since ? resumeMessage(lastUser, options) : undefined,

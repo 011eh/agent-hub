@@ -411,7 +411,7 @@ export class HubHttpServer {
     json(res, result, 202);
   }
 
-  /** Long poll used by the local guard hook: shows an approval card on a Codex session and returns the answer. */
+  /** 本地 guard hook 使用的长轮询：在 Codex 会话上显示审批卡片并返回答案。 */
   private async guardApproval(req: IncomingMessage, res: ServerResponse, lan: boolean): Promise<void> {
     if (lan) { json(res, { error: "forbidden" }, 403); return; }
     if (req.method !== "POST") { res.setHeader("Allow", "POST"); json(res, { error: "POST required" }, 405); return; }
