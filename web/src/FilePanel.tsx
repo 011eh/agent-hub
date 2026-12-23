@@ -5,6 +5,8 @@ import { copyText } from "./clipboard";
 import { Icon } from "./icons";
 import { text } from "./strings";
 import { useAttachmentSrc } from "./MessageAttachments";
+import { Markdown } from "./components";
+import { highlightSource } from "./fileSyntax";
 import "./filePanel.css";
 
 export interface FileOpenRequest {
@@ -28,6 +30,7 @@ interface FileContentResponse {
   content?: string;
 }
 interface PreviewData { path: string; size: number; nextOffset: number | null; encoding?: string; binary: boolean; content: string }
+interface PreviewTab { id: number; path: string; resolvedPath?: string; line?: number; serial: number; data?: PreviewData; loading: boolean; error: string; markdownSource: boolean; wrapLines: boolean }
 interface FilteredFileEntry extends FileEntry { visibleChildren: FilteredFileEntry[] }
 
 class FilePanelRequestError extends Error {
@@ -149,6 +152,18 @@ function fileName(path: string): string {
   return path.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || path;
 }
 
+function samePath(left: string | undefined, right: string | undefined): boolean {
+  if (!left || !right) return false;
+  const normalize = (value: string) => value.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/$/, "");
+  const a = normalize(left), b = normalize(right);
+  const windowsPath = /^[a-z]:\//i.test(a) || a.startsWith("//") || left.includes("\\") || right.includes("\\");
+  return windowsPath ? a.toLocaleLowerCase() === b.toLocaleLowerCase() : a === b;
+}
+
+function markdownPath(path: string): boolean {
+  return /\.(?:md|markdown)$/i.test(path);
+}
+
 function CompactPath({ path, className, title = path }: { path: string; className: string; title?: string }) {
   const container = useRef<HTMLSpanElement>(null);
   const [displayPath, setDisplayPath] = useState(path);
@@ -213,13 +228,11 @@ export function FilePanel({ sessionId, cwd, request, openAllowed, onOpenDefaultF
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
   const [listErrors, setListErrors] = useState<Record<string, string>>({});
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  const [preview, setPreview] = useState<{ path: string; line?: number; serial: number }>();
-  const [previewData, setPreviewData] = useState<PreviewData>();
-  const [previewLoading, setPreviewLoading] = useState(false);
+  const [tabs, setTabs] = useState<PreviewTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<number>();
+  const activeTabIdRef = useRef<number | undefined>(activeTabId);
   const [filterQuery, setFilterQuery] = useState("");
-  const [wrapLines, setWrapLines] = useState(false);
   const [activeTreePath, setActiveTreePath] = useState("");
-  const [previewError, setPreviewError] = useState("");
   const [openError, setOpenError] = useState("");
   const [actionStatus, setActionStatus] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
@@ -239,13 +252,26 @@ export function FilePanel({ sessionId, cwd, request, openAllowed, onOpenDefaultF
   const scroll = useRef<HTMLDivElement>(null);
   const previewScroll = useRef<HTMLDivElement>(null);
   const previewPane = useRef<HTMLElement>(null);
-  const previewBack = useRef<HTMLButtonElement>(null);
+  const tabRefs = useRef(new Map<number, HTMLElement>());
   const treeRefs = useRef(new Map<string, HTMLElement>());
   const controllers = useRef(new Set<AbortController>());
+  const tabControllers = useRef(new Map<number, AbortController>());
+  const startedTabs = useRef(new Set<number>());
+  const resolvedOwners = useRef(new Map<string, number>());
+  const scrollPositions = useRef(new Map<number, number>());
+  const pendingLineLoads = useRef(new Set<number>());
+  const tabsRef = useRef<PreviewTab[]>([]);
   const serial = useRef(0);
   const handledRequest = useRef(0);
-  const pendingLine = useRef<{ serial: number; line: number } | undefined>(undefined);
+  const pendingLines = useRef(new Map<number, { serial: number; line: number }>());
   const [rootOpen, setRootOpen] = useState(true);
+
+  tabsRef.current = tabs;
+  activeTabIdRef.current = activeTabId;
+  const preview = tabs.find(tab => tab.id === activeTabId);
+  const previewData = preview?.data;
+  const previewLoading = preview?.loading ?? false;
+  const previewError = preview?.error ?? "";
 
   useLayoutEffect(() => {
     const view = resize.current?.closest<HTMLElement>(".session-view");
@@ -298,16 +324,135 @@ export function FilePanel({ sessionId, cwd, request, openAllowed, onOpenDefaultF
     return () => { for (const controller of controllers.current) controller.abort(); controllers.current.clear(); };
   }, [cwd, loadDirectory]);
 
-  const openPreview = useCallback((path: string, line?: number) => {
-    const next = { path, ...(line && line > 0 ? { line } : {}), serial: ++serial.current };
-    setPreview(next);
-    setPreviewData(undefined);
-    setPreviewError("");
+  const updateTab = useCallback((id: number, update: (tab: PreviewTab) => PreviewTab) => {
+    setTabs(value => value.map(tab => tab.id === id ? update(tab) : tab));
+  }, []);
+
+  const activateTab = useCallback((id: number | undefined) => {
+    setActiveTabId(id);
     setOpenError("");
     setActionStatus("");
-    if (next.line) pendingLine.current = { serial: next.serial, line: next.line };
-    requestAnimationFrame(() => previewPane.current?.focus({ preventScroll: true }));
+    setCopyStatus("");
+    setOpening(false);
   }, []);
+
+  const finishPreviewRead = useCallback((id: number, data: PreviewData) => {
+    const source = tabsRef.current.find(tab => tab.id === id);
+    if (!source) return;
+    const owner = [...resolvedOwners.current].find(([path, ownerId]) => ownerId !== id && samePath(path, data.path))?.[1];
+    const duplicate = tabsRef.current.find(tab => tab.id !== id
+      && (tab.id === owner || samePath(tab.path, data.path) || samePath(tab.resolvedPath, data.path) || samePath(tab.data?.path, data.path)));
+    if (duplicate) {
+      const line = source.line;
+      for (const [path, ownerId] of resolvedOwners.current) if (ownerId === id) resolvedOwners.current.delete(path);
+      resolvedOwners.current.set(data.path, duplicate.id);
+      tabControllers.current.get(duplicate.id)?.abort();
+      tabControllers.current.delete(duplicate.id);
+      setTabs(value => value.filter(tab => tab.id !== id).map(tab => tab.id === duplicate.id
+        ? { ...tab, resolvedPath: data.path, data: tab.data ?? data, loading: false, error: "", ...(line ? { line } : {}) }
+        : tab));
+      if (line) pendingLines.current.set(duplicate.id, { serial: duplicate.serial, line });
+      activateTab(duplicate.id);
+      startedTabs.current.delete(id);
+      tabControllers.current.get(id)?.abort();
+      tabControllers.current.delete(id);
+      return;
+    }
+    resolvedOwners.current.set(data.path, id);
+    updateTab(id, tab => ({ ...tab, resolvedPath: data.path, data, loading: false, error: "" }));
+  }, [activateTab, updateTab]);
+
+  const readPreview = useCallback(async (tab: PreviewTab) => {
+    const controller = new AbortController();
+    controllers.current.add(controller);
+    tabControllers.current.set(tab.id, controller);
+    updateTab(tab.id, value => ({ ...value, loading: true, error: "" }));
+    let offset: number | undefined;
+    let content = "";
+    let result: FileContentResponse | undefined;
+    let requestPath = tab.path;
+    try {
+      do {
+        result = await fileRequest<FileContentResponse>(contentUrl(sessionId, requestPath, offset), controller.signal);
+        requestPath = result.path;
+        if (result.binary) {
+          finishPreviewRead(tab.id, { path: result.path, size: result.size, nextOffset: null, binary: true, content: "" });
+          return;
+        }
+        content += result.content ?? "";
+        offset = result.nextOffset ?? undefined;
+        const line = tabsRef.current.find(value => value.id === tab.id)?.line ?? tab.line;
+        if (offset === undefined || !line || content.split("\n").length >= line) break;
+      } while (!controller.signal.aborted);
+      if (!controller.signal.aborted && result) finishPreviewRead(tab.id, {
+        path: result.path, size: result.size, nextOffset: result.nextOffset, encoding: result.encoding, binary: false, content,
+      });
+    } catch (error) {
+      if (!controller.signal.aborted) updateTab(tab.id, value => ({ ...value, loading: false, error: fileError(error) }));
+    } finally {
+      controllers.current.delete(controller);
+      if (tabControllers.current.get(tab.id) === controller) tabControllers.current.delete(tab.id);
+    }
+  }, [finishPreviewRead, sessionId, updateTab]);
+
+  useEffect(() => {
+    for (const tab of tabs) {
+      if (!startedTabs.current.has(tab.id)) {
+        startedTabs.current.add(tab.id);
+        void readPreview(tab);
+      }
+    }
+  }, [readPreview, tabs]);
+
+  const closeTab = useCallback((id: number) => {
+    const current = tabsRef.current;
+    const index = current.findIndex(tab => tab.id === id);
+    if (index < 0) return;
+    const wasActive = activeTabId === id;
+    const remaining = current.filter(tab => tab.id !== id);
+    setTabs(remaining);
+    pendingLines.current.delete(id);
+    pendingLineLoads.current.delete(id);
+    tabControllers.current.get(id)?.abort();
+    tabControllers.current.delete(id);
+    startedTabs.current.delete(id);
+    for (const [path, ownerId] of resolvedOwners.current) if (ownerId === id) resolvedOwners.current.delete(path);
+    if (wasActive) {
+      const next = remaining[index] ?? remaining[index - 1];
+      activateTab(next?.id);
+      requestAnimationFrame(() => next
+        ? tabRefs.current.get(next.id)?.focus({ preventScroll: true })
+        : treeRefs.current.get(root?.path ?? cwd ?? "")?.focus({ preventScroll: true }));
+    } else requestAnimationFrame(() => {
+      const active = tabsRef.current.find(tab => tab.id === activeTabId);
+      if (active) tabRefs.current.get(active.id)?.focus({ preventScroll: true });
+    });
+    scrollPositions.current.delete(id);
+    scrollPositions.current.delete(-id);
+  }, [activeTabId, activateTab, cwd, root?.path]);
+
+  const openPreview = useCallback((path: string, line?: number) => {
+    const owner = [...resolvedOwners.current].find(([resolvedPath]) => samePath(resolvedPath, path))?.[1];
+    const existing = tabsRef.current.find(tab => tab.id === owner || samePath(tab.path, path) || samePath(tab.resolvedPath, path) || samePath(tab.data?.path, path));
+    if (existing) {
+      if (line && line > 0) {
+        pendingLines.current.set(existing.id, { serial: existing.serial, line });
+        updateTab(existing.id, tab => ({ ...tab, line, markdownSource: markdownPath(tab.resolvedPath ?? tab.path) }));
+      }
+      activateTab(existing.id);
+      requestAnimationFrame(() => previewPane.current?.focus({ preventScroll: true }));
+      return;
+    }
+    const id = ++serial.current;
+    const next: PreviewTab = {
+      id, path, ...(line && line > 0 ? { line } : {}), serial: id, loading: false, error: "", wrapLines: false,
+      markdownSource: markdownPath(path) && Boolean(line && line > 0),
+    };
+    if (next.line) pendingLines.current.set(id, { serial: id, line: next.line });
+    setTabs(value => [...value, next]);
+    activateTab(id);
+    requestAnimationFrame(() => previewPane.current?.focus({ preventScroll: true }));
+  }, [activateTab, updateTab]);
 
   useEffect(() => {
     if (!request || request.sessionId !== sessionId || request.serial === handledRequest.current) return;
@@ -315,67 +460,65 @@ export function FilePanel({ sessionId, cwd, request, openAllowed, onOpenDefaultF
     openPreview(request.path, request.line);
   }, [openPreview, request, sessionId]);
 
-  useEffect(() => {
-    if (!preview) return;
-    const controller = new AbortController();
-    controllers.current.add(controller);
-    setPreviewData(undefined);
-    setPreviewError("");
-    setPreviewLoading(true);
-    async function read() {
-      let offset: number | undefined;
-      let content = "";
-      let result: FileContentResponse | undefined;
-      try {
-        do {
-          result = await fileRequest<FileContentResponse>(contentUrl(sessionId, preview!.path, offset), controller.signal);
-          if (result.binary) {
-            setPreviewData({ path: result.path, size: result.size, nextOffset: null, binary: true, content: "" });
-            return;
-          }
-          content += result.content ?? "";
-          offset = result.nextOffset ?? undefined;
-          if (offset === undefined || !preview!.line || content.split("\n").length >= preview!.line) break;
-        } while (!controller.signal.aborted);
-        if (!controller.signal.aborted && result) setPreviewData({ path: result.path, size: result.size, nextOffset: result.nextOffset, encoding: result.encoding, binary: false, content });
-      } catch (error) {
-        if (!controller.signal.aborted) setPreviewError(fileError(error));
-      } finally {
-        controllers.current.delete(controller);
-        if (!controller.signal.aborted) setPreviewLoading(false);
-      }
-    }
-    void read();
-    return () => { controller.abort(); controllers.current.delete(controller); };
-  }, [preview?.serial, sessionId]);
-
   useLayoutEffect(() => {
     if (!preview || !previewData) return;
-    const target = pendingLine.current;
-    if (!target || target.serial !== preview.serial) return;
-    const lines = previewData.content.split("\n");
-    if (lines.length < target.line && previewData.nextOffset !== null) return;
-    pendingLine.current = undefined;
-    const row = previewScroll.current?.querySelector<HTMLElement>(`[data-file-line="${target.line}"]`);
+    const target = pendingLines.current.get(preview.id);
     const container = previewScroll.current;
-    if (!row || !container) return;
-    const top = row.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
-    container.scrollTop = Math.max(0, top - container.clientHeight / 2 + row.clientHeight / 2);
-  }, [preview, previewData]);
+    if (!container) return;
+    if (target?.serial === preview.serial) {
+      const lines = previewData.content.split("\n");
+      if (lines.length < target.line && previewData.nextOffset !== null) {
+        if (!pendingLineLoads.current.has(preview.id)) {
+          pendingLineLoads.current.add(preview.id);
+          tabControllers.current.get(preview.id)?.abort();
+          const controller = new AbortController();
+          controllers.current.add(controller);
+          tabControllers.current.set(preview.id, controller);
+          updateTab(preview.id, tab => ({ ...tab, loading: true }));
+          void fileRequest<FileContentResponse>(contentUrl(sessionId, previewData.path, previewData.nextOffset), controller.signal)
+            .then(page => {
+              if (controller.signal.aborted || !tabsRef.current.some(tab => tab.id === preview.id)) return;
+              updateTab(preview.id, tab => tab.data && !tab.data.binary
+                ? { ...tab, loading: false, data: { ...tab.data, path: page.path, size: page.size, nextOffset: page.nextOffset, content: tab.data.content + (page.content ?? "") } }
+                : { ...tab, loading: false });
+            })
+            .catch(error => {
+              if (!controller.signal.aborted) {
+                pendingLines.current.delete(preview.id);
+                updateTab(preview.id, tab => ({ ...tab, loading: false, error: fileError(error) }));
+              }
+            })
+            .finally(() => {
+              pendingLineLoads.current.delete(preview.id);
+              controllers.current.delete(controller);
+              if (tabControllers.current.get(preview.id) === controller) tabControllers.current.delete(preview.id);
+            });
+        }
+        return;
+      }
+      pendingLines.current.delete(preview.id);
+      const row = container.querySelector<HTMLElement>(`[data-file-line="${target.line}"]`);
+      if (row) {
+        const top = row.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+        container.scrollTop = Math.max(0, top - container.clientHeight / 2 + row.clientHeight / 2);
+        scrollPositions.current.set(preview.id, container.scrollTop);
+        return;
+      }
+    }
+    container.scrollTop = scrollPositions.current.get(Number(container.dataset.scrollKey)) ?? 0;
+  },[preview, previewData, sessionId, updateTab]);
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
       if (preview) {
-        pendingLine.current = undefined;
-        setPreview(undefined);
-        requestAnimationFrame(() => treeRefs.current.get(root?.path ?? cwd ?? "")?.focus({ preventScroll: true }));
+        closeTab(preview.id);
       } else onClose();
     };
     document.addEventListener("keydown", keydown);
     return () => document.removeEventListener("keydown", keydown);
-  }, [cwd, onClose, preview, root?.path]);
+  }, [closeTab, onClose, preview]);
 
   const toggleDirectory = (entry: FileEntry) => {
     const next = new Set(expanded);
@@ -450,17 +593,20 @@ export function FilePanel({ sessionId, cwd, request, openAllowed, onOpenDefaultF
     if (!preview || !previewData || previewData.nextOffset === null) return;
     const controller = new AbortController();
     controllers.current.add(controller);
-    setPreviewLoading(true);
-    setPreviewError("");
+    tabControllers.current.set(preview.id, controller);
+    updateTab(preview.id, value => ({ ...value, loading: true, error: "" }));
     try {
-      const page = await fileRequest<FileContentResponse>(contentUrl(sessionId, preview.path, previewData.nextOffset), controller.signal);
-      if (preview.serial !== serial.current || controller.signal.aborted) return;
-      setPreviewData(value => value && !value.binary ? { ...value, nextOffset: page.nextOffset, content: value.content + (page.content ?? "") } : value);
+      const page = await fileRequest<FileContentResponse>(contentUrl(sessionId, previewData.path, previewData.nextOffset), controller.signal);
+      if (!tabsRef.current.some(tab => tab.id === preview.id) || controller.signal.aborted) return;
+      updateTab(preview.id, value => value.data && !value.data.binary
+        ? { ...value, loading: false, data: { ...value.data, path: page.path, size: page.size, nextOffset: page.nextOffset, content: value.data.content + (page.content ?? "") } }
+        : { ...value, loading: false });
     } catch (error) {
-      if (!controller.signal.aborted) setPreviewError(fileError(error));
+      if (!controller.signal.aborted) updateTab(preview.id, value => ({ ...value, loading: false, error: fileError(error) }));
     } finally {
       controllers.current.delete(controller);
-      if (!controller.signal.aborted) setPreviewLoading(false);
+      if (tabControllers.current.get(preview.id) === controller) tabControllers.current.delete(preview.id);
+      if (!controller.signal.aborted) updateTab(preview.id, value => ({ ...value, loading: false }));
     }
   };
 
@@ -475,21 +621,27 @@ export function FilePanel({ sessionId, cwd, request, openAllowed, onOpenDefaultF
 
   const performAction = async (action: "open" | "reveal"): Promise<FileOpenResult | undefined> => {
     if (!preview) return;
+    const tabId = preview.id;
     setOpening(true);
     setOpenError("");
     setActionStatus("");
     try {
-      const result = await requestFileAction(sessionId, preview.path, action);
-      setActionStatus(result.openedWith === "text-editor" ? text.fileEditorSuccess : result.action === "reveal" ? text.fileRevealSuccess : text.fileOpenSuccess);
+      const result = await requestFileAction(sessionId, previewData?.path ?? preview.path, action);
+      if (activeTabIdRef.current === tabId) setActionStatus(result.openedWith === "text-editor" ? text.fileEditorSuccess : result.action === "reveal" ? text.fileRevealSuccess : text.fileOpenSuccess);
       return result;
-    } catch (error) { setOpenError(action === "open" && error instanceof FilePanelRequestError && error.status >= 500 ? text.fileOpenFailed : fileError(error)); }
-    finally { setOpening(false); }
+    } catch (error) {
+      if (activeTabIdRef.current === tabId) setOpenError(action === "open" && error instanceof FilePanelRequestError && error.status >= 500 ? text.fileOpenFailed : fileError(error));
+    }
+    finally { if (activeTabIdRef.current === tabId) setOpening(false); }
   };
 
   const copyPath = async () => {
     if (!preview) return;
-    setCopyStatus(await copyText(preview.path) ? text.fileCopied : text.copyFailed);
-    window.setTimeout(() => setCopyStatus(""), 1800);
+    const tabId = preview.id;
+    const status = await copyText(previewData?.path ?? preview.path) ? text.fileCopied : text.copyFailed;
+    if (activeTabIdRef.current !== tabId) return;
+    setCopyStatus(status);
+    window.setTimeout(() => { if (activeTabIdRef.current === tabId) setCopyStatus(""); }, 1800);
   };
 
   const beginResize = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -515,7 +667,7 @@ export function FilePanel({ sessionId, cwd, request, openAllowed, onOpenDefaultF
         className={`file-tree-entry${isDirectory ? " is-directory" : ""}`} role="treeitem" aria-label={entry.name}
         data-file-path={entry.path} tabIndex={activeTreePath === entry.path ? 0 : -1} aria-level={depth + 2}
         onFocus={event => { if ((event.target as Element).closest('[role="treeitem"]') === event.currentTarget) setActiveTreePath(entry.path); }}
-        aria-selected={isDirectory ? undefined : preview?.path === entry.path}
+        aria-selected={isDirectory ? undefined : samePath(previewPath, entry.path)}
         aria-expanded={isDirectory ? isExpanded : undefined} onKeyDown={handleTreeKeyDown} onClick={event => {
           if ((event.target as Element).closest('[role="treeitem"]') !== event.currentTarget) return;
           if ((event.target as Element).closest(".file-open-default")) return;
@@ -524,7 +676,7 @@ export function FilePanel({ sessionId, cwd, request, openAllowed, onOpenDefaultF
           else openPreview(entry.path);
         }}>
         <div className={`file-tree-item${!isDirectory ? " has-default-open" : ""}`}>
-          <div className={`file-tree-row${preview?.path === entry.path ? " is-selected" : ""}`} title={entry.path}>
+          <div className={`file-tree-row${samePath(previewPath, entry.path) ? " is-selected" : ""}`} title={entry.path}>
             {isDirectory ? <Icon name={isExpanded ? "chevronDown" : "chevronRight"} size={13} /> : <span className="file-tree-spacer" />}
             <Icon name={isDirectory ? "folder" : "file"} size={14} /><span className="file-tree-name">{entry.name}</span>
             {!isDirectory && entry.size !== null ? <span className="file-tree-size">{formatSize(entry.size)}</span> : null}
@@ -541,6 +693,11 @@ export function FilePanel({ sessionId, cwd, request, openAllowed, onOpenDefaultF
     });
 
   const lines = previewData?.content.split("\n") ?? [];
+  const highlighted = useMemo(() => previewData && !previewData.binary
+    ? highlightSource(previewData.path, previewData.content) : undefined,
+    [previewData?.binary, previewData?.content, previewData?.path]);
+  const sourceLines = highlighted?.lines ?? lines.map(line => [line || " "]);
+  const isMarkdown = Boolean(previewData && markdownPath(previewData.path));
   const fileStyle = { "--file-panel-width": `${panelWidth}px` } as CSSProperties;
   return <aside id="session-file-panel" className="file-panel" style={fileStyle} aria-label={text.files}>
     <div ref={resize} className="file-panel-resize" role="separator" aria-orientation="vertical" aria-valuemin={360} aria-valuemax={widthLimit} aria-valuenow={panelWidth}
@@ -594,17 +751,46 @@ export function FilePanel({ sessionId, cwd, request, openAllowed, onOpenDefaultF
       </section>
       <section ref={previewPane} tabIndex={-1} className={`file-preview${preview ? " is-active" : ""}`} aria-label={text.filePreview}>
         {preview ? <>
+          <div className="file-preview-tabs" role="tablist" aria-label={text.filePreviewTabs}>
+            {tabs.map(tab => {
+              const label = fileName(tab.data?.path ?? tab.path);
+              return <div key={tab.id} className={`file-preview-tab-item${tab.id === preview.id ? " is-active" : ""}`}>
+                <button ref={element => { if (element) tabRefs.current.set(tab.id, element); else tabRefs.current.delete(tab.id); }}
+                  type="button" className="file-preview-tab" role="tab" tabIndex={tab.id === preview.id ? 0 : -1}
+                  id={`file-preview-tab-${tab.id}`} aria-selected={tab.id === preview.id} aria-controls="file-preview-content"
+                  data-tab-id={tab.id} title={tab.data?.path ?? tab.path} onClick={() => activateTab(tab.id)} onKeyDown={event => {
+                  if (!["ArrowLeft", "ArrowRight", "Home", "End", "Enter", " ", "Delete"].includes(event.key)) return;
+                  if (event.key === "Enter" || event.key === " ") { event.preventDefault(); activateTab(tab.id); return; }
+                  if (event.key === "Delete") { event.preventDefault(); closeTab(tab.id); return; }
+                  event.preventDefault();
+                  const index = tabs.findIndex(value => value.id === tab.id);
+                  const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+                    : (index + (event.key === "ArrowLeft" ? -1 : 1) + tabs.length) % tabs.length;
+                  const next = tabs[nextIndex];
+                  if (next) { activateTab(next.id); requestAnimationFrame(() => tabRefs.current.get(next.id)?.focus()); }
+                }}><span className="file-preview-tab-label">{label}</span></button>
+                <button type="button" className="file-preview-tab-close" aria-label={`${text.fileCloseTab}: ${label}`} title={text.fileCloseTab}
+                  onClick={event => { event.stopPropagation(); closeTab(tab.id); }}><Icon name="x" size={12} /></button>
+              </div>;
+            })}
+          </div>
+          <div id="file-preview-content" className="file-preview-tabpanel" role="tabpanel" aria-labelledby={`file-preview-tab-${preview.id}`}>
           <header className="file-preview-header">
-            <button ref={previewBack} type="button" className="file-preview-back" onClick={() => { pendingLine.current = undefined; setPreview(undefined); requestAnimationFrame(() => focusTreeRow(treeRefs.current.get(preview.path) ?? treeRefs.current.get(root?.path ?? cwd))); }}>
+            <button type="button" className="file-preview-back" onClick={() => closeTab(preview.id)}>
               <Icon name="arrowLeft" size={14} />{text.fileBackToTree}
             </button>
             <div className="file-preview-path">
-              <strong title={preview.path}>{fileName(previewData?.path ?? preview.path)}</strong>
+              <strong title={previewData?.path ?? preview.path}>{fileName(previewData?.path ?? preview.path)}</strong>
               {previewDirectory ? <CompactPath className="file-preview-relative" path={previewDirectory} title={previewPath} /> : null}
             </div>
             <div className="file-preview-actions">
-              <button type="button" className={`header-icon-button file-preview-wrap${wrapLines ? " is-active" : ""}`} aria-label={wrapLines ? text.fileShowUnwrapped : text.fileShowWrapped} title={text.fileWrapLines}
-                aria-pressed={wrapLines} onClick={() => setWrapLines(value => !value)}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="M3 6h18M3 12h15a3 3 0 0 1 0 6h-4m3-3-3 3 3 3M3 18h4" /></svg></button>
+              {isMarkdown ? <button type="button" className="file-markdown-toggle" aria-label={preview.markdownSource ? text.fileRenderMarkdown : text.fileViewSource}
+                title={preview.markdownSource ? text.fileRenderMarkdown : text.fileViewSource}
+                onClick={() => { updateTab(preview.id, tab => ({ ...tab, markdownSource: !tab.markdownSource })); if (!preview.markdownSource && preview.line) pendingLines.current.set(preview.id, { serial: preview.serial, line: preview.line }); }}>
+                {preview.markdownSource ? text.fileRenderMarkdown : text.fileViewSource}
+              </button> : null}
+              <button type="button" className={`header-icon-button file-preview-wrap${preview.wrapLines ? " is-active" : ""}`} aria-label={preview.wrapLines ? text.fileShowUnwrapped : text.fileShowWrapped} title={text.fileWrapLines}
+                aria-pressed={preview.wrapLines} onClick={() => updateTab(preview.id, tab => ({ ...tab, wrapLines: !tab.wrapLines }))}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="M3 6h18M3 12h15a3 3 0 0 1 0 6h-4m3-3-3 3 3 3M3 18h4" /></svg></button>
               <button type="button" className="header-icon-button" aria-label={text.fileCopyPath} title={text.fileCopyPath} onClick={() => void copyPath()}><Icon name="copy" size={14} /></button>
               {openAllowed ? <>
                 <button type="button" className="header-icon-button" disabled={opening} aria-label={text.fileOpen} title={text.fileOpen} onClick={() => void performAction("open")}><Icon name="file" size={14} /></button>
@@ -625,11 +811,14 @@ export function FilePanel({ sessionId, cwd, request, openAllowed, onOpenDefaultF
             {openAllowed ? <button type="button" className="file-open-prominent" disabled={opening} onClick={() => void performAction("open")}><Icon name="externalOpen" size={15} />{text.fileOpen}</button> : null}
           </div> : null}
           {imageSrc && previewData && !imageFailed ? <div className={`file-image-preview${imageReady ? " is-ready" : ""}`}><img src={image.url} alt={fileName(previewData.path)} onLoad={() => setImageReady(true)} onError={() => setImageFailed(true)} /></div> : null}
-          {previewData && !previewData.binary && !imageReady ? <div className="file-preview-scroll" ref={previewScroll}>
-            <pre className={`file-preview-code${wrapLines ? " is-wrapped" : ""}`}>{lines.map((line, index) => <span className="file-preview-line" data-file-line={index + 1} key={index}><b aria-hidden="true">{index + 1}</b><code>{line || " "}</code></span>)}</pre>
-          </div> : null}
+          {previewData && !previewData.binary && !imageReady ? isMarkdown && !preview.markdownSource
+            ? <div key={-preview.id} data-scroll-key={-preview.id} className="file-markdown-preview" ref={previewScroll} onScroll={event => { scrollPositions.current.set(-preview.id, event.currentTarget.scrollTop); }}><Markdown value={previewData.content} onOpenFile={openPreview} /></div>
+            : <div key={preview.id} data-scroll-key={preview.id} className="file-preview-scroll" ref={previewScroll} onScroll={event => { scrollPositions.current.set(preview.id, event.currentTarget.scrollTop); }}>
+              <pre className={`file-preview-code${preview.wrapLines ? " is-wrapped" : ""}`}>{sourceLines.map((line, index) => <span className={`file-preview-line${preview.line === index + 1 ? " is-target" : ""}`} data-file-line={index + 1} key={index}><b aria-hidden="true">{index + 1}</b><code>{line.length ? line : " "}</code></span>)}</pre>
+            </div> : null}
           {previewData && !previewData.binary && previewData.nextOffset !== null ? <div className="file-preview-more"><p role="status">{text.fileContentTruncated}</p><button type="button" className="file-load-more" disabled={previewLoading} onClick={() => void loadMore()}>{previewLoading ? text.loading : text.fileLoadMore}</button></div> : null}
           {!previewLoading && !previewError && previewData && !previewData.binary && !previewData.content && previewData.nextOffset === null ? <p className="file-preview-state">{text.fileEmpty}</p> : null}
+          </div>
         </> : <div className="file-preview-empty"><Icon name="file" size={20} /><p>{text.filePreviewChooseFile}</p></div>}
       </section>
     </div>}

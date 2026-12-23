@@ -78,7 +78,7 @@ const RowContent = memo(
         fileOpenAllowed={fileOpenAllowed}
       />
     ));
-    if (row.kind === "process" && !(row.blocks.length === 1 && row.blocks[0].k === "reasoning")) return <ToolGroup activityDetail={activityDetail} blocks={row.blocks as ActivityBlock[]} showReasoning={showReasoning} groupKey={row.key} expanded={toolOpen ?? false} onToggle={onToolToggle!} views={views} onLayoutChange={onLayoutChange} roots={roots} onOpenFile={onOpenFile} onOpenDefaultFile={onOpenDefaultFile} fileOpenAllowed={fileOpenAllowed} />;
+    if (row.kind === "process" && !(row.blocks.length === 1 && row.blocks[0].k === "reasoning")) return <ToolGroup activityDetail={activityDetail} blocks={row.blocks as ActivityBlock[]} showReasoning={showReasoning} groupKey={row.key} expanded={toolOpen ?? false} onToggle={onToolToggle!} views={views} onLayoutChange={onLayoutChange} roots={roots} />;
     if (row.blocks.length === 1) return content;
     const injected = row.blocks[0].k === "msg" && !!row.blocks[0].injected;
     if (!injected || activityDetail !== "detailed") return content;

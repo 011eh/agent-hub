@@ -7,11 +7,10 @@ import { Icon, Spinner } from "./icons";
 import { attachmentText as a, dateLocale, text } from "./strings";
 import { duration, formatSeconds, readableError } from "./utils";
 
-export const CompactionRow = memo(function CompactionRow({ block, views, onLayoutChange, onOpenFile }: {
+export const CompactionRow = memo(function CompactionRow({ block, views, onLayoutChange }: {
   block: Extract<Block, { k: "tool" }>;
   views: Map<string, BlockViewState>;
   onLayoutChange: LayoutChange;
-  onOpenFile?: (path: string, line?: number) => void;
 }) {
   const [open, setOpen] = useState(() => views.get(block.key)?.open ?? false);
   const [now, setNow] = useState(Date.now);
@@ -68,8 +67,7 @@ export const CompactionRow = memo(function CompactionRow({ block, views, onLayou
       {files.length || skills.length ? <ul className="compaction-references" aria-label={text.compactReferences}>
         {files.map(file => <li key={file.path ?? file.name}>
           <span>{file.lines === undefined ? text.compactFileReferenced : text.compactFileRead}</span>
-          {file.path && onOpenFile ? <button type="button" title={file.path} aria-label={`${text.fileOpenPreview}: ${file.path}`} onClick={() => onOpenFile(file.path!)}>{file.name}</button>
-            : <span title={file.path}>{file.name}</span>}
+          <span title={file.path}>{file.name}</span>
           {file.lines === undefined ? null : <span>({text.compactFileLines.replace("{n}", file.lines.toLocaleString(dateLocale))})</span>}
         </li>)}
         {skills.length ? <li><span>{text.compactSkills}</span><span>{skills.map(skill => skill.name).join(", ")}</span></li> : null}

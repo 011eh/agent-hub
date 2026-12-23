@@ -29,6 +29,8 @@ const rich = [
   "- [x] Preserve raw Markdown when copying",
   "- [ ] Review the next reply",
   "",
+  "The source reference `src/main.ts:2` opens in the file panel.",
+  "",
   "#### Implementation",
   "```ts",
   'const renderer = { markdown: true, html: false };',
@@ -118,6 +120,9 @@ for (const theme of ["light", "dark"]) for (const width of [1440, 420]) test(
         await page.locator(".timeline-scroll").evaluate(element => { element.scrollTop = 0; });
         const content = page.locator(".message-assistant").filter({ has: page.getByRole("heading", { name: "Release verification", exact: true }) });
         await content.locator("table").waitFor();
+        const sourceReference = content.locator(".markdown-file-reference").filter({ hasText: "src/main.ts:2" });
+        assert.equal(await sourceReference.count(), 1, await content.locator(".markdown").innerText());
+        assert.equal(await content.locator(".markdown .file-open-default").count(), 0);
         assert.equal(await content.locator("table").count(), 1);
         assert.deepEqual(await content.locator("thead th").evaluateAll(cells => cells.map(cell => getComputedStyle(cell).textAlign)), ["left", "center", "right", "right"]);
         assert.equal(await content.locator("ol > li > ul > li > ol > li").innerText(), "Nested ordered details");

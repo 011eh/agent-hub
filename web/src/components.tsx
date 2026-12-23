@@ -173,11 +173,11 @@ function markdownComponents(onOpenFile?: (path: string, line?: number) => void,
     const source = String(children).replace(/\n$/, "");
     const inline = node?.position?.start.line === node?.position?.end.line;
     const reference = inline ? parseFileReference(source) : undefined;
-    if (reference && onOpenFile) return <span className="markdown-file-reference-wrap">
-      <button type="button" className="markdown-file-reference" title={reference.path}
-        aria-label={`${text.fileOpenPreview}: ${reference.path}`} onClick={() => onOpenFile(reference.path, reference.line)}><code>{children}</code></button>
-      {onOpenDefaultFile ? <FileOpenButton path={reference.path} openAllowed={fileOpenAllowed} onOpenDefaultFile={onOpenDefaultFile} /> : null}
-    </span>;
+    if (reference && onOpenFile) {
+      const button = <button type="button" className="markdown-file-reference" title={reference.path}
+        aria-label={`${text.fileOpenPreview}: ${reference.path}`} onClick={() => onOpenFile(reference.path, reference.line)}><code>{children}</code></button>;
+      return onOpenDefaultFile ? <span className="markdown-file-reference-wrap">{button}<FileOpenButton path={reference.path} openAllowed={fileOpenAllowed} onOpenDefaultFile={onOpenDefaultFile} /></span> : button;
+    }
     return <code className={className}>{children}</code>;
   },
   };
@@ -289,9 +289,6 @@ export const ToolBlock = memo(function ToolBlock(props: {
   onLayoutChange: LayoutChange;
   roots?: PathRoots;
   defaultOpen?: boolean;
-  onOpenFile?: (path: string, line?: number) => void;
-  onOpenDefaultFile?: (path: string) => Promise<FileOpenResult>;
-  fileOpenAllowed?: boolean;
 }) {
   const { session } = useContext(TaskContext);
   const block = props.block;
@@ -301,15 +298,12 @@ export const ToolBlock = memo(function ToolBlock(props: {
   return <PlainToolBlock {...props} />;
 });
 
-const PlainToolBlock = memo(function PlainToolBlock({ block, views, onLayoutChange, roots, defaultOpen = false, onOpenFile, onOpenDefaultFile, fileOpenAllowed = false }: {
+const PlainToolBlock = memo(function PlainToolBlock({ block, views, onLayoutChange, roots, defaultOpen = false }: {
   block: Extract<Block, { k: "tool" }>;
   views: Map<string, BlockViewState>;
   onLayoutChange: LayoutChange;
   roots?: PathRoots;
   defaultOpen?: boolean;
-  onOpenFile?: (path: string, line?: number) => void;
-  onOpenDefaultFile?: (path: string) => Promise<FileOpenResult>;
-  fileOpenAllowed?: boolean;
 }) {
   const [view, setView] = useState(() => views.get(block.key) ?? {});
   const article = useRef<HTMLElement>(null);
@@ -321,54 +315,24 @@ const PlainToolBlock = memo(function PlainToolBlock({ block, views, onLayoutChan
   const input = commandOnly ? String((block.input as { command: string }).command) : pretty(block.input);
   const command = toolCommand(block) || input.replace(/\s+/g, " ");
   const path = toolKind(block.name) === "command" ? "" : toolPath(block);
-  const lineValue = typeof block.input === "object" && block.input !== null
-    ? (block.input as Record<string, unknown>).offset ?? (block.input as Record<string, unknown>).start_line : undefined;
-  const line = typeof lineValue === "number" && Number.isFinite(lineValue) && lineValue > 0 ? Math.trunc(lineValue)
-    : typeof lineValue === "string" && /^\d+$/.test(lineValue) ? Number(lineValue) : undefined;
-  // 搜索和列目录行展示的是查询条件与范围，不提供点击打开文件。
-  const openPreview = ["search", "list"].includes(toolKind(block.name)) ? undefined : onOpenFile;
-  const fileSummary = useRef<HTMLSpanElement>(null);
-  const [fileActionBounds, setFileActionBounds] = useState<{ left: number; top: number; width: number; height: number }>();
-  useLayoutEffect(() => {
-    if (!path || !openPreview) { setFileActionBounds(undefined); return; }
-    const measure = () => {
-      const summary = fileSummary.current, parent = article.current;
-      if (!summary || !parent) return;
-      const rect = summary.getBoundingClientRect(), parentRect = parent.getBoundingClientRect();
-      const next = { left: rect.left - parentRect.left, top: rect.top - parentRect.top, width: rect.width, height: rect.height };
-      setFileActionBounds(current => current && current.left === next.left && current.top === next.top && current.width === next.width && current.height === next.height ? current : next);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    if (article.current) observer.observe(article.current);
-    if (fileSummary.current) observer.observe(fileSummary.current);
-    window.addEventListener("resize", measure);
-    return () => { observer.disconnect(); window.removeEventListener("resize", measure); };
-  }, [path, openPreview]);
   function update(next: BlockViewState, reveal = false) {
     onLayoutChange(article.current!, reveal);
     views.set(block.key, next);
     setView(next);
   }
   return (
-    <article ref={article} className={`timeline-block tool-block tool-${failed ? "failed" : block.status}${compactTool(block) ? " tool-compact" : ""}${path && openPreview ? " has-file-open" : ""}`}>
+    <article ref={article} className={`timeline-block tool-block tool-${failed ? "failed" : block.status}${compactTool(block) ? " tool-compact" : ""}`}>
       <button className="block-toggle" onClick={() => update({ ...view, open: !expanded }, expanded)} aria-expanded={expanded}>
         <span className="tool-icon" aria-label={failed ? text.failed : block.status === "running" ? statusText.running : labels.completed}>
           {failed ? <Icon name="x" size={13} /> : block.status === "running" ? <Spinner size={13} /> : <Icon name="check" size={13} />}
         </span>
         <code className="tool-name">{block.name}</code>
-        <span ref={fileSummary} className={`tool-summary${path && openPreview ? " tool-summary-hidden" : ""}`} title={path || block.title || command}>{path ? <><ToolPath value={path} roots={roots} />{toolQualifier(block) ? <span className="tool-qualifier">{toolQualifier(block)}</span> : null}</> : block.title || command}</span>
+        <span className="tool-summary" title={path || block.title || command}>{path ? <><ToolPath value={path} roots={roots} />{toolQualifier(block) ? <span className="tool-qualifier">{toolQualifier(block)}</span> : null}</> : block.title || command}</span>
         {failed && block.output ? <span className="tool-failure-preview" title={readableError(block.output)}>{readableError(block.output).split("\n")[0]}</span> : null}
         {block.exitCode !== undefined && failed ? <span className="exit-chip">exit {block.exitCode}</span> : null}
         <span className="tool-duration">{duration(block.ts, block.endTs)}</span>
         <Timestamp ts={block.ts} />
       </button>
-      {path && openPreview && fileActionBounds ? <span className="tool-file-path-actions" style={{ left: fileActionBounds.left, top: fileActionBounds.top, width: fileActionBounds.width, height: fileActionBounds.height }}>
-        <button type="button" className="tool-file-preview-path" aria-label={`${text.fileOpenPreview}: ${path}`} title={path} onClick={() => openPreview(path, line)}>
-          <ToolPath value={path} roots={roots} />{toolQualifier(block) ? <span className="tool-qualifier">{toolQualifier(block)}</span> : null}
-        </button>
-        {onOpenDefaultFile ? <FileOpenButton path={path} openAllowed={fileOpenAllowed} onOpenDefaultFile={onOpenDefaultFile} /> : null}
-      </span> : null}
       {expanded ? <ToolDetails block={block} view={view} onChange={update} /> : null}
     </article>
   );
@@ -447,7 +411,7 @@ const MessageBlock = memo(function MessageBlock({ block, views, onLayoutChange, 
       <div ref={bubble} className={`message-main ${user && long && !expanded ? "message-collapsed" : ""}`}>
         {hookFeedback ? <div className="hook-feedback-heading">{labels.hookFeedback}</div> : null}
         <MessageImages images={attachments.images} onFailure={onImageFailure} />
-        {block.role === "assistant" ? <Markdown value={block.text} onOpenFile={onOpenFile} onOpenDefaultFile={onOpenDefaultFile} fileOpenAllowed={fileOpenAllowed} /> : <p ref={body} className="message-text">{invocation.names.map((name, index) => <span key={index} className="message-invocation" title={`/${name}`}><Icon name="sparkles" size={13} />{name}</span>)}{invocation.rest}</p>}
+        {block.role === "assistant" ? <Markdown value={block.text} onOpenFile={onOpenFile} /> : <p ref={body} className="message-text">{invocation.names.map((name, index) => <span key={index} className="message-invocation" title={`/${name}`}><Icon name="sparkles" size={13} />{name}</span>)}{invocation.rest}</p>}
         {user && long ? <button className="message-expand text-button" aria-expanded={expanded} onClick={toggle}>{expanded ? text.collapse : text.more}</button> : null}
         {user ? <MessageFiles files={chips} onOpenFile={onOpenFile} onOpenDefaultFile={onOpenDefaultFile} openAllowed={fileOpenAllowed} /> : null}
       </div>
@@ -489,7 +453,7 @@ export const TimelineBlock = memo(function TimelineBlock({
     views.set(block.key, { ...views.get(block.key), open: !expanded });
     setOpen(!expanded);
   };
-  if (block.k === "tool") return <ToolBlock block={block} views={views} onLayoutChange={onLayoutChange} roots={roots} onOpenFile={onOpenFile} onOpenDefaultFile={onOpenDefaultFile} fileOpenAllowed={fileOpenAllowed} />;
+  if (block.k === "tool") return <ToolBlock block={block} views={views} onLayoutChange={onLayoutChange} roots={roots} />;
   if (block.k === "msg" && block.injected) {
     const heading = <><Icon name="file" size={13} /> <span className="injected-label">{block.injected.label}</span></>;
     if (!block.text.trim()) return <div className="timeline-block injected-heading">{heading}</div>;
@@ -508,7 +472,7 @@ export const TimelineBlock = memo(function TimelineBlock({
       </article>;
       return <details className="timeline-block subagent-message" aria-label={text.subagentMessage} open={expanded}>
         <summary className="subagent-message-heading" aria-expanded={expanded} onClick={toggleActivity}>{heading}<Icon name="chevronRight" className={`chevron ${expanded ? "open" : ""}`} /></summary>
-        <Markdown value={block.text} onOpenFile={onOpenFile} onOpenDefaultFile={onOpenDefaultFile} fileOpenAllowed={fileOpenAllowed} />
+        <Markdown value={block.text} onOpenFile={onOpenFile} />
         <CollapseBelow />
         <div className="message-meta"><MessageTime ts={block.ts} /><CopyButton value={block.text} /></div>
       </details>;

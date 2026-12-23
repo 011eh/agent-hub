@@ -9,16 +9,12 @@ import type { ActivityDetail } from "./activityDetail";
 import type { PathRoots } from "./toolPaths";
 import { currentToolText, failedTool } from "./toolRows";
 import { duration } from "./utils";
-import type { FileOpenResult } from "./FilePanel";
 
 interface ToolProps {
   views: Map<string, BlockViewState>;
   onLayoutChange: LayoutChange;
   roots: PathRoots;
   activityDetail: ActivityDetail;
-  onOpenFile?: (path: string, line?: number) => void;
-  onOpenDefaultFile?: (path: string) => Promise<FileOpenResult>;
-  fileOpenAllowed?: boolean;
 }
 
 function ReasoningStep({ block, views, onLayoutChange, activityDetail }: Pick<ToolProps, "views" | "onLayoutChange" | "activityDetail"> & {

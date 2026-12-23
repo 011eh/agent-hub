@@ -120,6 +120,13 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(
       assert.equal(await reads.locator(".process-reasoning").count(), 0);
       assert.equal(await readSummary.locator(".process-counts").innerText(), "已完成");
       assert.equal(await reads.locator(".tool-list > .timeline-block").count(), 14);
+      const firstReadRow = reads.locator(".tool-block").first();
+      assert.match(await firstReadRow.locator(".tool-summary").innerText(), /a\.json$/);
+      assert.equal(await firstReadRow.locator(".tool-file-preview-path, .file-open-default").count(), 0);
+      assert.equal(await firstReadRow.locator(".block-toggle").getAttribute("aria-expanded"), "false");
+      await firstReadRow.locator(".block-toggle").click();
+      await firstReadRow.locator(".tool-body").waitFor();
+      await firstReadRow.locator(".block-toggle").click();
       const last = reads.locator(".tool-block .block-toggle").last();
       await last.hover();
       await page.mouse.down();
