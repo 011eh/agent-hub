@@ -8,7 +8,7 @@ import { ControlError } from "../../model/index.ts";
 import type { ApprovalAnswers, ApprovalDecision, ContextCompaction, ControlSettings, ControlStartRequest, InputItem, InputPromotion, PendingApproval, RewindFilesResult, SessionAction, SessionStatus, SourceControl, TerminalState, TurnHandle, TurnPolicy, TurnResult } from "../../model/index.ts";
 import { approvalQuestions as askQuestions } from "../../model/questions.ts";
 import { claudeInput, controlSettings, isPromptHookCommand } from "../../core/inputs.ts";
-import { permissionMode } from "./settings.ts";
+import { claudeEnvironment, permissionMode } from "./settings.ts";
 import { readBatch } from "./tail.ts";
 import { forkTranscript, rewindTranscript } from "./rewind.ts";
 import { compactionMetadata, object, promptHookReply, string, taskLaunch, taskNotifications, textContent } from "./mapping.ts";
@@ -637,7 +637,7 @@ export class ClaudeControl implements SourceControl {
       }
     }
     args.push("--settings", JSON.stringify(settings));
-    const child = this.options.launch ? this.options.launch(args, request.cwd, { ...codeModeEnv, ...checkpointEnv }) : launchClaude(this.options.command ?? "claude", args, request.cwd, { ...process.env, ...codeModeEnv, ...checkpointEnv });
+    const child = this.options.launch ? this.options.launch(args, request.cwd, { ...codeModeEnv, ...checkpointEnv }) : launchClaude(this.options.command ?? "claude", args, request.cwd, { ...claudeEnvironment(), ...codeModeEnv, ...checkpointEnv });
     this.children.add(child);
     session.backgroundTasks.clear(); session.taskCalls.clear();
     session.child = child; session.buffer = ""; session.stderr = "";

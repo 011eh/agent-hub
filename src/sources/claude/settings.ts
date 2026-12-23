@@ -9,6 +9,16 @@ export function permissionMode(value: unknown): PermissionMode | undefined {
   return ["default", "acceptEdits", "plan", "bypassPermissions"].includes(String(value)) ? value as PermissionMode : undefined;
 }
 
+const claudeSessionVariable = /^(?:CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_(?:ENTRYPOINT|SESSION_ID|SESSION_ATTENDED|CHILD_SESSION|CHILD_NOTES_DIR|MESSAGING_SOCKET|MESSAGING_TOKEN|STARTER_READS_FOLDER_SETTINGS|SIMPLE_SYSTEM_PROMPT|USE_POWERSHELL_TOOL|AUTO_CONNECT_IDE))$/;
+const claudeConnectionVariable = /^(?:ANTHROPIC_(?:API_KEY|AUTH_TOKEN|BASE_URL|MODEL|SMALL_FAST_MODEL|CUSTOM_HEADERS)|ANTHROPIC_DEFAULT_[A-Z0-9_]+_MODEL|CLAUDE_CODE_(?:SUBAGENT_MODEL|EFFORT_LEVEL|EXPERIMENTAL_CODE_MODE))$/;
+
+/** Claude Code 会把自身会话和连接配置导出给子进程。hub 由 agent 会话启动时，这些变量不能泄漏给它启动的 Claude 子进程或默认值。 */
+export function claudeEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const nested = Boolean(env.CLAUDECODE || env.CLAUDE_CODE_ENTRYPOINT || env.CLAUDE_CODE_SESSION_ID);
+  return Object.fromEntries(Object.entries(env).filter(([key]) =>
+    !claudeSessionVariable.test(key) && !(nested && claudeConnectionVariable.test(key))));
+}
+
 /** Recognizes the command installed by install-claude-hooks (including legacy markers) and the documented manual registration of the deployed script. */
 export async function claudeHookInstalled(settingsPath: string): Promise<boolean | undefined> {
   try {

@@ -16,7 +16,7 @@ import { readMetadata } from "./metadata.ts";
 import { addContextText, claudeCache, claudeUsage, contextText, estimateContext, contextUsage, contextWindow, record, sameClaudeInput, tokens, type ContextText } from "../context.ts";
 import { accountLimits, claudeDetails, claudeProvider, detailString, mergeDetails, number } from "../details.ts";
 import { ClaudeControl, type ClaudeControlOptions, type CompactionChange } from "./control.ts";
-import { claudeDefaults, claudeHookInstalled, permissionMode } from "./settings.ts";
+import { claudeDefaults, claudeEnvironment, claudeHookInstalled, permissionMode } from "./settings.ts";
 import { ClaudeTerminals, type ClaudeTerminalOptions } from "../terminal.ts";
 import { claudeCommands } from "./commands.ts";
 import { trackTasks, type TaskTracking } from "./tasks.ts";
@@ -164,7 +164,7 @@ export class ClaudeSource implements AgentSource {
       }, refreshTerminal: id => this.refreshTerminal(id), forked: (id, path, cwd, settings) => this.controlForked(id, path, cwd, settings), approval: (id, approval) => this.controlApproval(id, approval), hookReply: (id, reply, input) => this.controlHookReply(id, reply, input), approvalResolved: (id, requestId, decision, answers, notes) => this.controlApprovalResolved(id, requestId, decision, answers, notes), changed: (id, request, status, compactError, result, compaction) => this.controlChanged(id, request, status, compactError, result, compaction), usage: (id, usage) => this.controlUsage(id, usage), limits: value => this.controlLimits(value) });
     this.control.commands = (cwd, id) => claudeCommands(this.options.homeDir, cwd, this.control.slashCommands(id));
     this.control.defaults = async (cwd, id) => {
-      const defaults = await claudeDefaults(this.options.homeDir, this.options.settingsPath, cwd);
+      const defaults = await claudeDefaults(this.options.homeDir, this.options.settingsPath, cwd, claudeEnvironment());
       const state = id ? this.sessions.get(id) : undefined;
       return { ...defaults, ...(state?.model ? { model: state.model } : {}), ...(id ? this.control.effectiveSettings(id) : {}) };
     };

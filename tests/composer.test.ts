@@ -10,7 +10,7 @@ import type { AgentSource, HubEvent, SessionMeta, TerminalState, TurnPolicy } fr
 import { transcriptEvents } from "../src/sources/claude/mapping.ts";
 import { mapItem } from "../src/sources/codex/mapping.ts";
 import { claudeCommands, markdownCommands } from "../src/sources/claude/commands.ts";
-import { claudeDefaults } from "../src/sources/claude/settings.ts";
+import { claudeDefaults, claudeEnvironment } from "../src/sources/claude/settings.ts";
 import { ComposerService } from "../src/core/composer.ts";
 import { config } from "./helpers.ts";
 import { readFrames } from "./helpers.ts";
@@ -414,6 +414,22 @@ test("Claude defaults merge user and project settings and expose only composer f
   await writeFile(join(root, "project", ".claude", "settings.local.json"), JSON.stringify({ model: "sonnet", effortLevel: "medium", permissions: { defaultMode: "acceptEdits" } }));
   assert.deepEqual(await claudeDefaults(home, path, cwd, {}), { model: "sonnet", effort: "medium", permissionMode: "acceptEdits" });
   assert.deepEqual(await claudeDefaults(home, path, cwd, { ANTHROPIC_MODEL: "custom-model", CLAUDE_CODE_EFFORT_LEVEL: "high" }), { model: "custom-model", effort: "high", permissionMode: "acceptEdits" });
+});
+
+test("Claude child environment drops the parent session's connection and model overrides", async t => {
+  const nested = { PATH: "/bin", CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "cli", CLAUDE_CODE_SESSION_ID: "parent", CLAUDE_CODE_CHILD_NOTES_DIR: "/tmp/notes",
+    ANTHROPIC_BASE_URL: "http://127.0.0.1:8317", ANTHROPIC_AUTH_TOKEN: "token", ANTHROPIC_MODEL: "deepseek-v4.1-flash",
+    ANTHROPIC_DEFAULT_OPUS_MODEL: "deepseek-v4.1-flash", CLAUDE_CODE_SUBAGENT_MODEL: "deepseek-v4.1-flash", CLAUDE_CODE_EFFORT_LEVEL: "high",
+    CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1", CLAUDE_CODE_DISABLE_CRON: "1" };
+  assert.deepEqual(claudeEnvironment(nested), { PATH: "/bin", CLAUDE_CODE_DISABLE_CRON: "1" });
+  const standalone = { PATH: "/bin", ANTHROPIC_API_KEY: "user-key" };
+  assert.deepEqual(claudeEnvironment(standalone), standalone);
+  const root = await mkdtemp(join(tmpdir(), "hub-defaults-env-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "home"); await mkdir(home, { recursive: true });
+  const path = join(home, "settings.json");
+  await writeFile(path, JSON.stringify({ model: "opus", permissions: { defaultMode: "acceptEdits" } }));
+  assert.deepEqual(await claudeDefaults(home, path, undefined, claudeEnvironment(nested)), { model: "opus", permissionMode: "acceptEdits" });
 });
 
 test("command discovery merges namespaced commands and installed plugin skills with running commands", async t => {
