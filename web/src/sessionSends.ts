@@ -236,7 +236,8 @@ export function pendingUserMessages(sends: PendingSend[], jobs: Job[], blocks: B
     const images = members.flatMap(member => composerImages(member.send?.tokens ?? [], { ...member.job,
       jobId: member.send?.jobId ?? (member.send ? undefined : member.job.id), clientRequestId: member.job.clientRequestId ?? member.send?.id }));
     if (images.length) rowImages.set(message.key, [...rowImages.get(message.key) ?? [], ...images]);
-    const files = members.flatMap(member => inputFiles(member, true));
+    // Claude 的转录正文已带 /skill 前缀，再补技能标签会重复；Codex 正文不带。
+    const files = members.flatMap(member => inputFiles(member, member.job.kind !== "claude"));
     if (files.length) rowFiles.set(message.key, [...rowFiles.get(message.key) ?? [], ...files]);
   }
   // Claude transcript item IDs have the native input UUID followed by a content-block suffix.
