@@ -324,10 +324,12 @@ const PlainToolBlock = memo(function PlainToolBlock({ block, views, onLayoutChan
     ? (block.input as Record<string, unknown>).offset ?? (block.input as Record<string, unknown>).start_line : undefined;
   const line = typeof lineValue === "number" && Number.isFinite(lineValue) && lineValue > 0 ? Math.trunc(lineValue)
     : typeof lineValue === "string" && /^\d+$/.test(lineValue) ? Number(lineValue) : undefined;
+  // 搜索和列目录行展示的是查询条件与范围，不提供点击打开文件。
+  const openPreview = ["search", "list"].includes(toolKind(block.name)) ? undefined : onOpenFile;
   const fileSummary = useRef<HTMLSpanElement>(null);
   const [fileActionBounds, setFileActionBounds] = useState<{ left: number; top: number; width: number; height: number }>();
   useLayoutEffect(() => {
-    if (!path || !onOpenFile) { setFileActionBounds(undefined); return; }
+    if (!path || !openPreview) { setFileActionBounds(undefined); return; }
     const measure = () => {
       const summary = fileSummary.current, parent = article.current;
       if (!summary || !parent) return;
@@ -341,27 +343,27 @@ const PlainToolBlock = memo(function PlainToolBlock({ block, views, onLayoutChan
     if (fileSummary.current) observer.observe(fileSummary.current);
     window.addEventListener("resize", measure);
     return () => { observer.disconnect(); window.removeEventListener("resize", measure); };
-  }, [path, onOpenFile]);
+  }, [path, openPreview]);
   function update(next: BlockViewState, reveal = false) {
     onLayoutChange(article.current!, reveal);
     views.set(block.key, next);
     setView(next);
   }
   return (
-    <article ref={article} className={`timeline-block tool-block tool-${failed ? "failed" : block.status}${compactTool(block) ? " tool-compact" : ""}${path && onOpenFile ? " has-file-open" : ""}`}>
+    <article ref={article} className={`timeline-block tool-block tool-${failed ? "failed" : block.status}${compactTool(block) ? " tool-compact" : ""}${path && openPreview ? " has-file-open" : ""}`}>
       <button className="block-toggle" onClick={() => update({ ...view, open: !expanded }, expanded)} aria-expanded={expanded}>
         <span className="tool-icon" aria-label={failed ? text.failed : block.status === "running" ? statusText.running : labels.completed}>
           {failed ? <Icon name="x" size={13} /> : block.status === "running" ? <Spinner size={13} /> : <Icon name="check" size={13} />}
         </span>
         <code className="tool-name">{block.name}</code>
-        <span ref={fileSummary} className={`tool-summary${path && onOpenFile ? " tool-summary-hidden" : ""}`} title={path || block.title || command}>{path ? <><ToolPath value={path} roots={roots} />{toolQualifier(block) ? <span className="tool-qualifier">{toolQualifier(block)}</span> : null}</> : block.title || command}</span>
+        <span ref={fileSummary} className={`tool-summary${path && openPreview ? " tool-summary-hidden" : ""}`} title={path || block.title || command}>{path ? <><ToolPath value={path} roots={roots} />{toolQualifier(block) ? <span className="tool-qualifier">{toolQualifier(block)}</span> : null}</> : block.title || command}</span>
         {failed && block.output ? <span className="tool-failure-preview" title={readableError(block.output)}>{readableError(block.output).split("\n")[0]}</span> : null}
         {block.exitCode !== undefined && failed ? <span className="exit-chip">exit {block.exitCode}</span> : null}
         <span className="tool-duration">{duration(block.ts, block.endTs)}</span>
         <Timestamp ts={block.ts} />
       </button>
-      {path && onOpenFile && fileActionBounds ? <span className="tool-file-path-actions" style={{ left: fileActionBounds.left, top: fileActionBounds.top, width: fileActionBounds.width, height: fileActionBounds.height }}>
-        <button type="button" className="tool-file-preview-path" aria-label={`${text.fileOpenPreview}: ${path}`} title={path} onClick={() => onOpenFile(path, line)}>
+      {path && openPreview && fileActionBounds ? <span className="tool-file-path-actions" style={{ left: fileActionBounds.left, top: fileActionBounds.top, width: fileActionBounds.width, height: fileActionBounds.height }}>
+        <button type="button" className="tool-file-preview-path" aria-label={`${text.fileOpenPreview}: ${path}`} title={path} onClick={() => openPreview(path, line)}>
           <ToolPath value={path} roots={roots} />{toolQualifier(block) ? <span className="tool-qualifier">{toolQualifier(block)}</span> : null}
         </button>
         {onOpenDefaultFile ? <FileOpenButton path={path} openAllowed={fileOpenAllowed} onOpenDefaultFile={onOpenDefaultFile} /> : null}
