@@ -1356,10 +1356,8 @@ function SessionHeader({
   }, [activeTrigger, closeDetails, details]);
   const pathCopy = session.cwd ? { value: session.cwd, label: text.copyPath, title: text.copyPath, icon: "folder" as const } : null;
   const idCopy = { value: session.nativeId, label: text.copySessionId, title: text.copySessionId + "\n" + session.nativeId, icon: "file" as const };
-  const resumeCopy = command ? { value: command, label: text.copyResume, title: text.copyResume + "\n" + command, icon: "terminal" as const } : null;
   const parentLabel = parent ? text.delegatedBy.replace("{title}", parent.title || parent.nativeId) : "";
   const actions = <div className="header-actions" ref={toolbar}>
-    {fileToggle}
     {machine ? <span className="header-machine" title={machineDisplayName(machine)}><MachineIcon machine={machine} /></span> : null}
     {pathCopy ? <div className="header-cwd">
       <span className="header-cwd-label" title={pathCopy.value}>
@@ -1368,16 +1366,8 @@ function SessionHeader({
       </span>
       <span className="header-copy-action"><CopyButton {...pathCopy} label={undefined} accessibleLabel={pathCopy.label} /></span>
     </div> : null}
-    {session.status === "error" ? <button type="button" className="text-button clear-error" aria-label={text.clearError} title={text.clearError} onClick={() => dismissErrors([{ sessionId: session.sessionId, ts: session.lastError?.at ?? errorTimestamp(session) }])}><Icon name="check" size={15} /><span>{text.clearError}</span></button> : null}
     {parent ? <button type="button" className="parent-link" aria-label={parentLabel} title={parentLabel} onClick={() => onSelectParent(parent.sessionId)}><Icon name="arrowUp" size={15} /><span>{parentLabel}</span></button> : null}
-    {canClose ? <button type="button" className="header-icon-button header-close-button" aria-label={controlText.closeSession} title={controlText.closeSessionTitle} disabled={closing} onClick={requestClose}><Icon name="power" size={15} /></button> : null}
-    <button type="button" className="header-icon-button session-favorite-toggle" aria-pressed={Boolean(session.favorite)}
-      aria-label={session.favorite ? text.unfavorite : text.favorite} title={session.favorite ? text.unfavorite : text.favorite}
-      onClick={() => onToggleFavorite(session.sessionId)}><Icon name="star" size={15} fill={session.favorite ? "currentColor" : "none"} /></button>
-    <button type="button" className="header-icon-button" aria-expanded={details === "details"} aria-controls="session-details" aria-haspopup="dialog" aria-label={text.details} title={text.details} onClick={() => toggleDetails("details")}><Icon name="more" size={15} /></button>
-    {canExport ? <SessionHeaderExport sessionExport={sessionExport} /> : null}
-    <span className="header-copy-action"><CopyButton {...idCopy} label={undefined} accessibleLabel={idCopy.label} /></span>
-    {resumeCopy ? <span className="header-copy-action"><CopyButton {...resumeCopy} label={undefined} accessibleLabel={resumeCopy.label} /></span> : null}
+    {session.status === "error" ? <button type="button" className="text-button clear-error" aria-label={text.clearError} title={text.clearError} onClick={() => dismissErrors([{ sessionId: session.sessionId, ts: session.lastError?.at ?? errorTimestamp(session) }])}><Icon name="check" size={15} /><span>{text.clearError}</span></button> : null}
     <ContextRing context={session.context} onClick={() => toggleDetails("context")} expanded={details === "context"} />
     <ActivityDetailSelect quick />
     <label className="switch" title={text.showReasoning}>
@@ -1390,6 +1380,14 @@ function SessionHeader({
       <Icon name="layers" size={15} />
       <span className="sr-only">{text.showInjected}</span>
     </label> : null}
+    <button type="button" className="header-icon-button session-favorite-toggle" aria-pressed={Boolean(session.favorite)}
+      aria-label={session.favorite ? text.unfavorite : text.favorite} title={session.favorite ? text.unfavorite : text.favorite}
+      onClick={() => onToggleFavorite(session.sessionId)}><Icon name="star" size={15} fill={session.favorite ? "currentColor" : "none"} /></button>
+    <span className="header-copy-action"><CopyButton {...idCopy} label={undefined} accessibleLabel={idCopy.label} /></span>
+    {canExport ? <SessionHeaderExport sessionExport={sessionExport} /> : null}
+    {canClose ? <button type="button" className="header-icon-button header-close-button" aria-label={controlText.closeSession} title={controlText.closeSessionTitle} disabled={closing} onClick={requestClose}><Icon name="power" size={15} /></button> : null}
+    <button type="button" className="header-icon-button" aria-expanded={details === "details"} aria-controls="session-details" aria-haspopup="dialog" aria-label={text.details} title={text.details} onClick={() => toggleDetails("details")}><Icon name="more" size={15} /></button>
+    {fileToggle}
     {details ? <SessionDetailsPanel session={session} focusContext={details === "context"} onClose={closeDetails} panelRef={panel} resume={command ?? undefined} /> : null}
   </div>;
   return <>
