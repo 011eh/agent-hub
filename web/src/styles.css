@@ -551,8 +551,10 @@ kbd {
   gap: var(--space-2);
   padding: 14px 14px 10px;
 }
-.sidebar-title { display: flex; align-items: center; justify-content: space-between; min-height: var(--control-sm); gap: var(--space-2); }
-.sidebar-title h2 { margin: 0; }
+.sidebar-title { display: flex; align-items: center; justify-content: space-between; min-height: var(--space-6); gap: var(--space-2); }
+.sidebar-title h2 { margin: 0; font-size: var(--font-small); line-height: 1.45; }
+.sidebar-title .new-conversation-button { width: var(--space-6); height: var(--space-6); }
+.sidebar-title .new-conversation-button svg { width: 16px; height: 16px; }
 .new-conversation-button { color: var(--accent-text); background: var(--accent-soft); }
 .new-conversation-button:hover:not(:disabled) { background: var(--hover); }
 .new-conversation-button:disabled { color: var(--muted); background: var(--surface-2); }
