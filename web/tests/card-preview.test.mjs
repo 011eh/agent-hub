@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createCardPreviewStore, derivePreview } from "../src/cardPreview.ts";
+import { createCardPreviewStore, derivePreview, isCollectPrompt, splitActionPath } from "../src/cardPreview.ts";
 
 const ts = n => new Date(Date.UTC(2026, 0, 1, 12, 0, n)).toISOString();
 const event = (seq, type, fields) => ({ sessionId: "desk:codex:test", seq, ts: ts(seq), type, ...fields });
@@ -45,6 +45,25 @@ test("the eight most recent calls stay chronological, including calls without a 
   assert.deepEqual(preview.recent.map(call => call.at), [3, 4, 5, 6, 7, 8, 9, 10].map(ts));
   assert.equal(preview.recent[0].text, "Bash  echo 3");
   assert.equal(preview.currentAction, "List");
+});
+
+test("shell and agent calls read as their own description; other tools keep their target", () => {
+  const actions = derivePreview([
+    tool(1, "Bash", { command: "npm test", description: "Run the tests" }),
+    tool(2, "PowerShell", { command: "git status", description: "  " }),
+    tool(3, "Agent", { description: "Scan the logs", prompt: "..." }),
+    tool(4, "create_issue", { path: "a.md", description: "Long issue body" }),
+  ]).recent.map(call => call.text);
+  assert.deepEqual(actions, ["Bash  Run the tests", "PowerShell  git status", "Agent  Scan the logs", "create_issue  a.md"]);
+});
+
+test("the hub's collect follow-up is recognised and keeps its full text for retries", () => {
+  const prompt = "The following delegated jobs finished and their results remain uncollected. Collect each result as instructed, then continue the original task.\n- job";
+  const preview = derivePreview([message(1, "user", prompt)]);
+  assert.equal(isCollectPrompt(preview.lastPrompt), true);
+  assert.equal(preview.fullPrompt, prompt);
+  assert.equal(isCollectPrompt("Why did the following delegated jobs finished?"), false);
+  assert.equal(isCollectPrompt(undefined), false);
 });
 
 test("collapsed strings fit the limits including ellipses", () => {
@@ -189,4 +208,20 @@ test("a grid larger than the cache keeps its visible previews without refetching
   assert.equal(requests.length, sessions.length);
   t.mock.timers.tick(1);
   assert.deepEqual(requests.slice(sessions.length).map(request => request.id), ["0", "1"]);
+});
+
+test("path targets split before the file name; other actions stay whole", () => {
+  assert.deepEqual(splitActionPath("Read  D:/a/b/file.ts"), { lead: "Read  ", directory: "D:/a/b", name: "/file.ts" });
+  assert.deepEqual(splitActionPath("Bash  cat src/a/b.ts"), { lead: "Bash  ", directory: "cat src/a", name: "/b.ts" });
+  assert.deepEqual(splitActionPath("Edit  C:\\My Docs\\final report.md"), { lead: "Edit  ", directory: "C:\\My Docs", name: "\\final report.md" });
+  for (const text of ["Read  notes.md", "Bash  ls src/", "Bash  grep a/b -r docs", "Running"]) assert.equal(splitActionPath(text), undefined);
+});
+
+test("a path in the middle of a command splits before its file name and keeps the arguments", () => {
+  const split = text => { const { directory, name, rest } = splitActionPath(text); return [directory, name, rest]; };
+  assert.deepEqual(split("Bash  Get-Content D:\\a\\b\\x.ts -Tail 5"), ["Get-Content D:\\a\\b", "\\x.ts", " -Tail 5"]);
+  assert.deepEqual(split("Bash  Get-Content \"C:\\My Docs\\x y.ts\" -Tail 5"), ["Get-Content \"C:\\My Docs", "\\x y.ts", "\" -Tail 5"]);
+  assert.deepEqual(split("Bash  pwsh -Command \"Get-Content D:\\a\\x.ts -Tail 5\""), ["pwsh -Command \"Get-Content D:\\a", "\\x.ts", " -Tail 5\""]);
+  assert.deepEqual(split("Bash  cd D:/a/b && node scripts/run.mjs | tail -5"), ["cd D:/a/b && node scripts", "/run.mjs", " | tail -5"]);
+  assert.deepEqual(split("Bash  ls D:/a/components -Recurse"), ["ls D:/a", "/components", " -Recurse"]);
 });

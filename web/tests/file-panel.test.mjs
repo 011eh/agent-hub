@@ -113,6 +113,89 @@ test("file panel opens from the session header, previews tree and tool paths, is
     assert.ok(split.treeRight <= split.previewLeft + 1, "tree and preview occupy separate columns");
     assert.ok(split.treeWidth >= 190 && split.previewWidth >= 280, "both split panes remain usable");
     assert.ok((await page.locator(".conversation-pane").boundingBox()).width >= 480, "default panel width reserves 480px for the conversation");
+    const grip = panel.locator(".file-panel-grip");
+    const geometry = () => page.evaluate(() => {
+      const rect = selector => document.querySelector(selector)?.getBoundingClientRect().toJSON();
+      return { panel: rect(".file-panel"), conversation: rect(".conversation-pane"), sidebar: rect(".session-sidebar"), view: rect(".session-view") };
+    });
+    const rightDock = await geometry();
+    assert.ok(rightDock.panel.left >= rightDock.conversation.right - 1, "the panel starts docked to the right of the conversation");
+    const gripBox = await grip.boundingBox();
+    const titleBox = await panel.locator(".file-panel-header h2").boundingBox();
+    await page.mouse.move(titleBox.x + titleBox.width / 2, titleBox.y + titleBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(rightDock.view.left + 20, titleBox.y + 120, { steps: 5 });
+    await expect(page.locator(".file-panel-drop")).toHaveCount(0);
+    await page.mouse.up();
+    const startDrag = async targetX => {
+      await page.mouse.move(gripBox.x + gripBox.width / 2, gripBox.y + gripBox.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(targetX, gripBox.y + 120, { steps: 5 });
+    };
+    const leftTarget = rightDock.view.left + rightDock.view.width * 0.2;
+    const rightTarget = rightDock.view.left + rightDock.view.width * 0.8;
+    await startDrag(leftTarget);
+    await expect(page.locator(".file-panel-drop")).toHaveAttribute("data-side", "left");
+    await page.keyboard.press("Escape");
+    await page.mouse.up();
+    await expect(page.locator(".file-panel-drop")).toHaveCount(0);
+    assert.equal(await panel.count(), 1, "Escape aborts the drag without closing the panel");
+    assert.equal(await panel.getByRole("tab").count(), 1, "Escape during a drag does not close the preview tab");
+    assert.ok((await geometry()).panel.left >= (await geometry()).conversation.right - 1, "Escape keeps the right dock");
+    await startDrag(leftTarget);
+    await grip.dispatchEvent("pointercancel", { pointerId: 1, bubbles: true });
+    await page.mouse.up();
+    await expect(page.locator(".file-panel-drop")).toHaveCount(0);
+    assert.ok((await geometry()).panel.left >= (await geometry()).conversation.right - 1, "pointer cancel keeps the right dock");
+    await startDrag(leftTarget);
+    await expect(page.locator(".file-panel-drop")).toHaveAttribute("data-side", "left");
+    await page.mouse.up();
+    await expect(page.locator(".file-panel-drop")).toHaveCount(0);
+    const leftDock = await geometry();
+    assert.ok(leftDock.panel.right <= leftDock.conversation.left + 1, `left dock sits before the conversation: ${JSON.stringify(leftDock)}`);
+    assert.ok(leftDock.panel.left >= leftDock.sidebar.right - 1, `left dock sits after the sidebar: ${JSON.stringify(leftDock)}`);
+    const dockSeparator = panel.getByRole("separator", { name: "Resize file panel" });
+    const separatorBox = await dockSeparator.boundingBox();
+    assert.ok(separatorBox.x + separatorBox.width / 2 > leftDock.panel.left + leftDock.panel.width - 4 && separatorBox.x + separatorBox.width / 2 <= leftDock.panel.right + 4,
+      "left dock keeps the resize handle on the panel's right edge");
+    assert.equal(await panel.evaluate(element => getComputedStyle(element).borderRightWidth), "1px", "left dock puts the border on the right");
+    const leftWidth = leftDock.panel.width;
+    await dockSeparator.press("ArrowLeft");
+    const narrowed = (await geometry()).panel.width;
+    assert.ok(narrowed <= leftWidth - 9, `ArrowLeft narrows a left-docked panel: ${leftWidth} -> ${narrowed}`);
+    await dockSeparator.press("ArrowRight");
+    assert.ok(Math.abs((await geometry()).panel.width - leftWidth) <= 1, "ArrowRight restores the left-docked panel width");
+    const handle = await dockSeparator.boundingBox();
+    await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(handle.x + handle.width / 2 - 40, handle.y + handle.height / 2, { steps: 4 });
+    await page.mouse.up();
+    assert.ok((await geometry()).panel.width <= leftWidth - 35, "dragging the left-docked handle left narrows the panel");
+    await page.mouse.move(handle.x + handle.width / 2 - 40, handle.y + handle.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2, { steps: 4 });
+    await page.mouse.up();
+    assert.ok(Math.abs((await geometry()).panel.width - leftWidth) <= 1, "dragging the left-docked handle right widens the panel");
+    await toggle.click();
+    await toggle.click();
+    const reopened = await geometry();
+    assert.ok(reopened.panel.right <= reopened.conversation.left + 1 && reopened.panel.left >= reopened.sidebar.right - 1, "the left dock is restored after reopening");
+    await page.reload();
+    await toggle.waitFor();
+    await toggle.click();
+    await panel.waitFor();
+    const reloaded = await geometry();
+    assert.ok(reloaded.panel.right <= reloaded.conversation.left + 1 && reloaded.panel.left >= reloaded.sidebar.right - 1, "the left dock is restored after a reload");
+    await panel.getByRole("button", { name: "Dock to the right" }).click();
+    const backRight = await geometry();
+    assert.ok(backRight.panel.left >= backRight.conversation.right - 1 && backRight.panel.right <= backRight.view.right + 1, "the side button docks the panel back to the right");
+    await expect(panel.getByRole("button", { name: "Dock to the left" })).toBeVisible();
+    await toggle.click();
+    await page.locator(`[data-sidebar-session="${firstId}"]`).hover();
+    await page.getByRole("button", { name: /· File browser session one$/ }).and(page.locator(".row-more-button")).click();
+    await page.getByRole("menuitem", { name: "Open file window" }).click();
+    await panel.waitFor();
+    await firstChip.click();
     const treeFirst = panel.locator(".file-tree-item").filter({ hasText: "first.txt" });
     assert.equal(await treeFirst.locator("button").count(), 1, "default-app action remains separate from tree selection");
     const treeOpen = waitForFileOpen();
@@ -250,18 +333,25 @@ test("file panel opens from the session header, previews tree and tool paths, is
       const session = getComputedStyle(document.querySelector(".session-row.selected"));
       return selected.backgroundColor === session.backgroundColor && selected.boxShadow === session.boxShadow;
     }), true, "selected file rows use the session sidebar's full-row fill and border");
-    const filter = panel.getByRole("searchbox", { name: "Filter loaded files" });
+    const filter = panel.getByRole("searchbox", { name: "Search files" });
     await filter.fill("needle");
-    await panel.getByRole("treeitem", { name: "needle.txt" }).waitFor();
-    assert.equal(await panel.getByRole("treeitem", { name: "first.txt" }).count(), 0, "filter only shows loaded matches and their parent path");
+    await panel.getByRole("option", { name: "needle.txt" }).waitFor();
+    assert.equal(await panel.getByRole("option", { name: "first.txt" }).count(), 0, "search lists only matching files");
     await filter.fill("not-loaded");
-    await panel.getByText("No loaded files match", { exact: true }).waitFor();
+    await panel.getByText("No matching files", { exact: true }).waitFor();
     await filter.fill("");
     assert.equal(await panel.locator(".file-tree-filter label").evaluate(element => element.getBoundingClientRect().width <= 1), true, "the field has one visible label and a separate accessible name");
-    const rootPathText = await panel.locator(".file-panel-root").innerText();
-    assert.equal((rootPathText.match(/…/g) ?? []).length, 1, "middle truncation has exactly one ellipsis");
-    assert.equal(rootPathText.includes("..."), false);
-    assert.ok(rootPathText.endsWith("first-session"));
+    const currentLevel = panel.locator(".file-panel-root [aria-current]");
+    assert.equal(await currentLevel.innerText(), "first-session");
+    assert.equal(await currentLevel.evaluate(element => element.scrollWidth <= element.clientWidth), true, "the current directory is not truncated");
+    const parentLevel = panel.locator(".file-panel-root button").nth(-2);
+    const parentPath = await parentLevel.getAttribute("title");
+    await parentLevel.click();
+    await panel.locator(".file-tree-row").filter({ hasText: "first-session" }).first().waitFor();
+    assert.equal(await panel.locator(".file-panel-root").getAttribute("aria-label"), parentPath);
+    await expect(panel.locator(".file-panel-root button").last()).toHaveAttribute("title", parentPath);
+    await panel.getByRole("button", { name: "Back to working directory" }).click();
+    await expect(currentLevel).toHaveText("first-session");
 
     const wrap = panel.locator(".file-preview-wrap");
     await expect(wrap).toHaveAccessibleName("Turn line wrapping on");
@@ -271,7 +361,7 @@ test("file panel opens from the session header, previews tree and tool paths, is
     assert.equal(await panel.locator(".file-preview-code").getAttribute("class").then(value => value.includes("is-wrapped")), true);
     await previewTabs.getByRole("tab", { name: /syntax\.ts/ }).click();
     await panel.getByText(/highlighted source/).waitFor();
-    await wrap.click();
+    await expect(wrap).toHaveAttribute("aria-pressed", "true"); // wrapping applies to every file
     await screenshot(page, "filepanel-1440-light-highlighted.png");
     await panel.getByRole("button", { name: "Turn line wrapping off" }).click();
 
@@ -431,9 +521,7 @@ test("file panel opens from the session header, previews tree and tool paths, is
       assert.equal(await chinesePanel.locator(".file-preview-line").count(), 240, "the long-source fixture includes 240 numbered lines");
       assert.equal(await chinesePanel.locator(".file-preview-relative").getAttribute("aria-label"), "src\\features\\files\\components");
       assert.equal(await chinesePanel.locator(".file-preview-relative").getAttribute("title"), sourceFile);
-      const chineseRoot = await chinesePanel.locator(".file-panel-root").innerText();
-      assert.equal((chineseRoot.match(/…/g) ?? []).length, 1);
-      assert.ok(chineseRoot.endsWith("interface\\workspace"), "middle truncation retains the last two complete path segments when they fit");
+      assert.equal(await chinesePanel.locator(".file-panel-root [aria-current]").innerText(), "workspace");
       await chinesePanel.getByRole("button", { name: "开启自动换行" }).click();
       await chinesePanel.locator('[data-file-line="120"]').evaluate(element => element.scrollIntoView({ block: "start" }));
       assert.equal(await chinesePanel.locator(".file-preview-scroll").evaluate(element => element.scrollWidth <= element.clientWidth), true, "wrapped long lines stay within the preview");
@@ -459,5 +547,339 @@ test("file panel opens from the session header, previews tree and tool paths, is
     await server.close();
     store.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("new-conversation file browsing, tree/preview widths, splitter, selection chrome, and tree indentation", { timeout: 60000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "agenthub-file-panel-extra-"));
+  const firstCwd = join(root, "work-one");
+  const secondCwd = join(root, "work-two");
+  await Promise.all([mkdir(firstCwd), mkdir(secondCwd), mkdir(join(firstCwd, "nested"), { recursive: true })]);
+  const firstFile = join(firstCwd, "first.txt");
+  const nestedFile = join(firstCwd, "nested", "deep.txt");
+  const secondFile = join(secondCwd, "second.txt");
+  await writeFile(firstFile, "first file content\n");
+  await writeFile(nestedFile, "nested file content\n");
+  await writeFile(secondFile, "second file content\n");
+  const store = new HubStore(":memory:", []);
+  const webRoot = process.env.AGENTHUB_TEST_WEB_ROOT || fileURLToPath(new URL("../dist", import.meta.url));
+  const server = new HubHttpServer(store, { machine: "file-ui", port: 0, database: ":memory:", ringSize: 1000, fake: false, sources: {}, peers: [], webRoot }, undefined, undefined, undefined, async () => {});
+  const baseId = "file-ui:codex:extra-base";
+  const now = new Date().toISOString();
+  store.upsertSession({ sessionId: baseId, nativeId: "extra-base", machine: "file-ui", kind: "codex", title: "Extra file panel base", cwd: firstCwd, status: "idle", updatedAt: now, capabilities: { liveDelta: true, status: true, control: false } });
+  const { port } = await server.listen();
+  const browser = process.env.HUB_BROWSER_CDP
+    ? await chromium.connectOverCDP(process.env.HUB_BROWSER_CDP)
+    : await chromium.launch({ channel: process.env.HUB_BROWSER_CHANNEL || "msedge", headless: true });
+  const context = await browser.newContext({ locale: "en-US", viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const fileRequests = [];
+  page.on("request", request => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith("/api/files/")) fileRequests.push(url);
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const geometry = () => page.evaluate(() => {
+    const rect = selector => document.querySelector(selector)?.getBoundingClientRect().toJSON();
+    return { panel: rect(".file-panel"), conversation: rect(".conversation-pane"), tree: rect(".file-tree-pane"), preview: rect(".file-preview"), splitter: rect(".file-tree-resize") };
+  });
+  try {
+    await page.goto(`${base}/#/new?cwd=&kind=codex`);
+    const newToggle = page.locator(".new-conversation-file-toggle");
+    await newToggle.waitFor();
+    assert.equal(await newToggle.isDisabled(), true, "the new-conversation file toggle is disabled without a directory");
+    assert.equal(await page.locator(".file-panel").count(), 0);
+    await page.evaluate(cwd => { location.hash = `#/new?cwd=${encodeURIComponent(cwd)}&kind=codex`; }, firstCwd);
+    await page.waitForFunction(() => !document.querySelector(".new-conversation-file-toggle")?.disabled);
+    await newToggle.click();
+    const panel = page.locator(".file-panel");
+    await panel.waitFor();
+    await panel.locator(".file-tree-row").filter({ hasText: "first.txt" }).waitFor();
+    assert.equal(await panel.locator(".file-panel-root").getAttribute("aria-label"), firstCwd);
+    assert.ok(fileRequests.some(url => url.pathname === "/api/files/list" && url.searchParams.get("cwd") === firstCwd), "new-conversation browsing uses the cwd file API");
+    await panel.locator(".file-tree-row").filter({ hasText: "first.txt" }).click();
+    await page.getByText("first file content", { exact: true }).waitFor();
+    assert.ok(fileRequests.some(url => url.pathname === "/api/files/content" && url.searchParams.get("cwd") === firstCwd && url.searchParams.get("path") === firstFile), "new-conversation previews use the cwd file API");
+    assert.equal(await panel.locator(".file-open-default").count(), 0, "new-conversation browsing hides session-scoped default-app actions");
+    await page.evaluate(cwd => { location.hash = `#/new?cwd=${encodeURIComponent(cwd)}&kind=codex`; }, secondCwd);
+    await panel.locator(".file-tree-row").filter({ hasText: "second.txt" }).waitFor();
+    assert.equal(await panel.locator(".file-tree-row").filter({ hasText: "first.txt" }).count(), 0, "the panel follows a directory change");
+    assert.equal(await panel.locator(".file-panel-root").getAttribute("aria-label"), secondCwd);
+    assert.ok(fileRequests.some(url => url.pathname === "/api/files/list" && url.searchParams.get("cwd") === secondCwd));
+    await page.evaluate(cwd => { location.hash = `#/new?cwd=${encodeURIComponent(cwd)}&kind=codex&machine=remote-machine`; }, secondCwd);
+    await page.waitForFunction(() => document.querySelector(".new-conversation-file-toggle")?.disabled === true);
+    assert.equal(await page.locator(".file-panel").count(), 0, "remote machines do not expose the file panel");
+    assert.equal(await newToggle.getAttribute("title"), "File browsing on remote machines is unavailable from the new-conversation page");
+
+    await page.goto(`${base}/#/s/${encodeURIComponent(baseId)}`);
+    await page.locator(".conversation-pane").waitFor();
+    const toggle = page.locator(".file-panel-toggle");
+    await toggle.waitFor();
+    await toggle.click();
+    const sessionPanel = page.locator(".file-panel");
+    await sessionPanel.waitFor();
+    await sessionPanel.locator(".file-tree-row").filter({ hasText: "first.txt" }).waitFor();
+
+    const treeOnlyWidth = Math.round((await geometry()).panel.width);
+    assert.ok(treeOnlyWidth <= 400, `tree-only panel is narrow: ${treeOnlyWidth}`);
+    assert.equal(await sessionPanel.locator(".file-preview.is-active").count(), 0);
+    await sessionPanel.locator(".file-tree-row").filter({ hasText: "first.txt" }).click();
+    await page.getByText("first file content", { exact: true }).waitFor();
+    const previewDefaultWidth = Math.round((await geometry()).panel.width);
+    assert.ok(previewDefaultWidth > treeOnlyWidth + 100, `opening a file widens the panel: ${treeOnlyWidth} -> ${previewDefaultWidth}`);
+    const panelSeparator = sessionPanel.getByRole("separator", { name: "Resize file panel" });
+    assert.ok(Number(await panelSeparator.getAttribute("aria-valuemax")) >= 500, "the desktop fixture has room for a 500px preview");
+    await panelSeparator.press("Home");
+    for (let index = 0; index < 14; index++) await panelSeparator.press("ArrowLeft");
+    assert.equal(Math.round((await geometry()).panel.width), 500);
+    assert.equal(await page.evaluate(() => localStorage.getItem("hub.filePanelPreviewWidth")), "500");
+    await sessionPanel.locator(".file-preview-tab-close").click();
+    await expect(sessionPanel.locator(".file-preview.is-active")).toHaveCount(0);
+    assert.equal(Math.round((await geometry()).panel.width), treeOnlyWidth, "closing the last tab shrinks back to the tree width");
+    for (let index = 0; index < 3; index++) await panelSeparator.press("ArrowLeft");
+    assert.equal(Math.round((await geometry()).panel.width), treeOnlyWidth + 30);
+    assert.equal(await page.evaluate(() => localStorage.getItem("hub.filePanelTreeWidth")), String(treeOnlyWidth + 30));
+    await sessionPanel.locator(".file-tree-row").filter({ hasText: "first.txt" }).click();
+    await page.getByText("first file content", { exact: true }).waitFor();
+    assert.equal(Math.round((await geometry()).panel.width), 500, "opening a file restores the saved preview width");
+    await sessionPanel.locator(".file-preview-tab-close").click();
+    await expect(sessionPanel.locator(".file-preview.is-active")).toHaveCount(0);
+    assert.equal(Math.round((await geometry()).panel.width), treeOnlyWidth + 30, "closing the last tab restores the saved tree width");
+    await sessionPanel.locator(".file-tree-row").filter({ hasText: "first.txt" }).click();
+    await page.getByText("first file content", { exact: true }).waitFor();
+
+    await panelSeparator.press("Home");
+    assert.equal(Math.round((await geometry()).panel.width), 360);
+    assert.equal(await sessionPanel.locator(".file-tree-pane").isVisible(), false, "below a 480px container the workspace uses one column");
+    for (let index = 0; index < 12; index++) await panelSeparator.press("ArrowLeft");
+    assert.equal(Math.round((await geometry()).panel.width), 480);
+    assert.equal(await sessionPanel.locator(".file-tree-pane").isVisible(), false, "a 480px panel keeps a 479px container in one column");
+    await panelSeparator.press("ArrowLeft");
+    assert.equal(Math.round((await geometry()).panel.width), 490);
+    assert.equal(await sessionPanel.locator(".file-tree-pane").isVisible(), true, "side-by-side layout starts at a 480px container width");
+    await panelSeparator.press("End");
+    const wideWidth = Math.round((await geometry()).panel.width);
+    assert.ok(wideWidth >= 600, `the desktop fixture has room for a wide panel: ${wideWidth}`);
+
+    const splitter = sessionPanel.getByRole("separator", { name: "Resize file tree" });
+    await expect(splitter).toBeVisible();
+    const initialSplit = await geometry();
+    assert.ok(initialSplit.tree.width >= 190 && initialSplit.preview.width >= 280, "both split panes remain usable");
+    assert.ok(initialSplit.splitter.width >= 6 && Math.abs(initialSplit.splitter.left + initialSplit.splitter.width / 2 - initialSplit.tree.right) <= 4, "the splitter hit area straddles the tree boundary");
+    const splitBox = await splitter.boundingBox();
+    await page.mouse.move(splitBox.x + splitBox.width / 2, splitBox.y + 100);
+    await page.mouse.down();
+    await page.mouse.move(splitBox.x + splitBox.width / 2 + 40, splitBox.y + 100, { steps: 4 });
+    await page.mouse.up();
+    const draggedSplit = await geometry();
+    assert.ok(draggedSplit.tree.width >= initialSplit.tree.width + 35, "dragging the splitter widens the tree");
+    assert.ok(Math.abs(draggedSplit.panel.width - initialSplit.panel.width) <= 1, "dragging the splitter does not resize the panel");
+    const draggedTreeWidth = Math.round(draggedSplit.tree.width);
+    assert.equal(await page.evaluate(() => localStorage.getItem("hub.filePanelTreePaneWidth")), String(draggedTreeWidth));
+    assert.equal(await page.evaluate(() => getSelection().toString()), "", "dragging the splitter leaves no text selection");
+    await splitter.press("ArrowLeft");
+    assert.ok(Math.abs((await geometry()).tree.width - (draggedTreeWidth - 10)) <= 1, "ArrowLeft narrows the tree pane");
+    await splitter.press("ArrowRight");
+    assert.ok(Math.abs((await geometry()).tree.width - draggedTreeWidth) <= 1, "ArrowRight widens the tree pane");
+    await splitter.press("Home");
+    assert.ok(Math.abs((await geometry()).tree.width - 200) <= 1, "Home sets the tree pane minimum");
+    await splitter.press("End");
+    const maxSplit = await geometry();
+    assert.ok(maxSplit.preview.width >= 279, "the tree pane maximum keeps the preview usable");
+    assert.ok(Math.abs(maxSplit.tree.width - (maxSplit.panel.width - 1 - 280)) <= 2, "End fills the panel up to the preview minimum");
+    await splitter.press("Home");
+    for (let index = 0; index < 5; index++) await splitter.press("ArrowRight");
+    assert.equal(Math.round((await geometry()).tree.width), 250);
+    assert.equal(await page.evaluate(() => localStorage.getItem("hub.filePanelTreePaneWidth")), "250");
+
+    await sessionPanel.getByRole("button", { name: "Dock to the left" }).click();
+    await expect(sessionPanel).toHaveAttribute("data-side", "left");
+    const leftBefore = await geometry();
+    const leftBox = await splitter.boundingBox();
+    await page.mouse.move(leftBox.x + leftBox.width / 2, leftBox.y + 100);
+    await page.mouse.down();
+    await page.mouse.move(leftBox.x + leftBox.width / 2 + 20, leftBox.y + 100, { steps: 4 });
+    await page.mouse.up();
+    const leftAfter = await geometry();
+    assert.ok(leftAfter.tree.width >= leftBefore.tree.width + 15, "the splitter works when the panel is docked left");
+    assert.ok(Math.abs(leftAfter.panel.width - leftBefore.panel.width) <= 1);
+
+    const nestedRow = sessionPanel.locator(".file-tree-row").filter({ hasText: "nested" });
+    await nestedRow.click();
+    await sessionPanel.locator(".file-tree-row").filter({ hasText: "deep.txt" }).waitFor();
+    const chrome = await sessionPanel.evaluate(panel => {
+      const style = selector => getComputedStyle(panel.querySelector(selector));
+      const panelStyle = getComputedStyle(panel);
+      const children = style(".file-tree-children");
+      return {
+        userSelect: {
+          header: style(".file-panel-header").userSelect,
+          row: style(".file-tree-row").userSelect,
+          tab: style(".file-preview-tab").userSelect,
+          toolbar: style(".file-preview-actions").userSelect,
+          panelResize: style(".file-panel-resize").userSelect,
+          treeResize: style(".file-tree-resize").userSelect,
+          code: style(".file-preview-code").userSelect,
+          rootPath: style(".file-panel-root").userSelect,
+          previewPath: style(".file-preview-path").userSelect,
+        },
+        indent: { borderLeftWidth: children.borderLeftWidth, marginLeft: children.marginLeft, paddingLeft: children.paddingLeft },
+        borders: { left: panelStyle.borderLeftWidth, right: panelStyle.borderRightWidth },
+        splitterWidth: panel.querySelector(".file-tree-resize").getBoundingClientRect().width,
+      };
+    });
+    for (const key of ["header", "row", "tab", "toolbar", "panelResize", "treeResize", "rootPath"]) {
+      assert.equal(chrome.userSelect[key], "none", `${key} chrome is not text-selectable`);
+    }
+    for (const key of ["code", "previewPath"]) {
+      assert.equal(chrome.userSelect[key], "text", `${key} remains selectable for copying`);
+    }
+    assert.equal(chrome.indent.borderLeftWidth, "0px", "the tree has no vertical indent guide line");
+    assert.equal(chrome.indent.marginLeft, "11px");
+    assert.equal(chrome.indent.paddingLeft, "7px");
+    assert.equal(Math.max(parseFloat(chrome.borders.left), parseFloat(chrome.borders.right)), 1, "the panel keeps its border");
+    assert.ok(chrome.splitterWidth >= 6, "the splitter hit area remains");
+
+    const rowA = await sessionPanel.locator(".file-tree-row").filter({ hasText: "nested" }).boundingBox();
+    const rowB = await sessionPanel.locator(".file-tree-row").filter({ hasText: "deep.txt" }).boundingBox();
+    await page.mouse.move(rowA.x + 20, rowA.y + rowA.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(rowB.x + 40, rowB.y + rowB.height / 2, { steps: 5 });
+    await page.mouse.up();
+    assert.equal(await page.evaluate(() => getSelection().toString()), "", "dragging across tree rows leaves no text selection");
+    const headingBox = await sessionPanel.locator(".file-panel-header h2").boundingBox();
+    await page.mouse.move(headingBox.x + 1, headingBox.y + headingBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(headingBox.x + headingBox.width - 1, headingBox.y + headingBox.height / 2, { steps: 4 });
+    await page.mouse.up();
+    assert.equal(await page.evaluate(() => getSelection().toString()), "", "dragging the header leaves no text selection");
+    await expect(sessionPanel).toHaveAttribute("data-side", "left");
+    const tabBox = await sessionPanel.locator(".file-preview-tab").first().boundingBox();
+    await page.mouse.move(tabBox.x + 2, tabBox.y + tabBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(tabBox.x + tabBox.width - 2, tabBox.y + tabBox.height / 2, { steps: 4 });
+    await page.mouse.up();
+    assert.equal(await page.evaluate(() => getSelection().toString()), "", "dragging tabs leaves no text selection");
+    await nestedRow.click();
+    await page.mouse.move(5, 5);
+    await page.waitForTimeout(50);
+    const clickState = await sessionPanel.evaluate(panel => ({
+      selection: getSelection().toString(),
+      focusVisible: Boolean(document.activeElement?.matches(":focus-visible")),
+      directoryBackground: getComputedStyle(panel.querySelector(".file-tree-row")).backgroundColor,
+      nestedBackground: getComputedStyle([...panel.querySelectorAll(".file-tree-row")].find(row => row.textContent.includes("nested"))).backgroundColor,
+      nestedOutline: getComputedStyle([...panel.querySelectorAll(".file-tree-row")].find(row => row.textContent.includes("nested"))).outlineStyle,
+    }));
+    assert.equal(clickState.selection, "");
+    assert.equal(clickState.focusVisible, false, "mouse clicks do not leave keyboard focus styling");
+    assert.equal(clickState.directoryBackground, "rgba(0, 0, 0, 0)");
+    assert.equal(clickState.nestedBackground, "rgba(0, 0, 0, 0)");
+    assert.equal(clickState.nestedOutline, "none");
+    await splitter.focus();
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await splitter.evaluate(element => element.matches(":focus-visible") && getComputedStyle(element).outlineStyle !== "none"), true, "keyboard focus styles remain on the splitter");
+    await page.keyboard.press("ArrowLeft");
+    assert.ok(Math.abs((await geometry()).tree.width - leftAfter.tree.width) <= 1);
+
+    await page.reload();
+    await page.locator(".conversation-pane").waitFor();
+    const reloadToggle = page.locator(".file-panel-toggle");
+    await reloadToggle.waitFor();
+    await reloadToggle.click();
+    const reloadPanel = page.locator(".file-panel");
+    await reloadPanel.waitFor();
+    await reloadPanel.locator(".file-tree-row").filter({ hasText: "first.txt" }).waitFor();
+    assert.equal(Math.round((await geometry()).panel.width), treeOnlyWidth + 30, "the tree-only width persists after reload");
+    await reloadPanel.locator(".file-tree-row").filter({ hasText: "first.txt" }).click();
+    await page.getByText("first file content", { exact: true }).waitFor();
+    assert.equal(Math.round((await geometry()).panel.width), wideWidth, "the preview width persists after reload");
+    assert.ok(Math.abs((await geometry()).tree.width - leftAfter.tree.width) <= 1, "the splitter width persists after reload");
+    const reloadSplitter = reloadPanel.getByRole("separator", { name: "Resize file tree" });
+    await page.setViewportSize({ width: 700, height: 800 });
+    await page.waitForFunction(() => getComputedStyle(document.querySelector(".file-panel")).position === "absolute");
+    assert.ok((await geometry()).panel.width >= 690, "the narrow layout overlays the panel");
+    await expect(reloadSplitter).toBeVisible();
+    const overlayBefore = await geometry();
+    const overlayBox = await reloadSplitter.boundingBox();
+    await page.mouse.move(overlayBox.x + overlayBox.width / 2, overlayBox.y + 100);
+    await page.mouse.down();
+    await page.mouse.move(overlayBox.x + overlayBox.width / 2 + 30, overlayBox.y + 100, { steps: 4 });
+    await page.mouse.up();
+    const overlayAfter = await geometry();
+    assert.ok(overlayAfter.tree.width >= overlayBefore.tree.width + 25, "the splitter works in the overlay layout");
+    assert.ok(overlayAfter.preview.width >= 279);
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.waitForTimeout(100);
+    await expect(reloadSplitter).toBeHidden();
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+    await browser.close();
+    await server.close();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+
+test("clicking a directory path expands it in the file tree without opening a tab", { timeout: 60000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "agenthub-file-directory-"));
+  const cwd = join(root, "session"), inside = join(cwd, "out", "layers"), outside = join(root, "elsewhere");
+  await mkdir(inside, { recursive: true });
+  await mkdir(outside);
+  await writeFile(join(inside, "frame.txt"), "frame\n");
+  await writeFile(join(outside, "other.txt"), "other\n");
+  const store = new HubStore(":memory:", []);
+  const webRoot = process.env.AGENTHUB_TEST_WEB_ROOT || fileURLToPath(new URL("../dist", import.meta.url));
+  const server = new HubHttpServer(store, { machine: "file-ui", port: 0, database: ":memory:", ringSize: 1000, fake: false, sources: {}, peers: [], webRoot });
+  const sessionId = "file-ui:codex:directory", now = new Date().toISOString();
+  store.upsertSession({ sessionId, nativeId: "directory", machine: "file-ui", kind: "codex", title: "Directory paths", cwd, status: "idle", updatedAt: now, capabilities: { liveDelta: true, status: true, control: false } });
+  store.append({ sessionId, seq: 0, ts: now, type: "message", role: "assistant", text: `Inside \`${inside}\` and outside \`${outside}\`.` });
+  const { port } = await server.listen();
+  const browser = await chromium.launch({ channel: process.env.HUB_BROWSER_CHANNEL || "msedge", headless: true });
+  try {
+    const page = await (await browser.newContext({ locale: "en-US", viewport: { width: 1440, height: 900 } })).newPage();
+    await page.goto(`http://127.0.0.1:${port}/#/s/${encodeURIComponent(sessionId)}`);
+    const reference = page.getByRole("button", { name: `Preview file in the file panel: ${inside}` });
+    await reference.hover();
+    await page.mouse.down();
+    assert.equal(await reference.evaluate(element => getComputedStyle(element).transform), "none", "conversation buttons do not shrink when pressed");
+    await page.mouse.up();
+    const panel = page.locator(".file-panel");
+    await expect(panel.getByRole("treeitem", { name: "layers" })).toHaveAttribute("aria-expanded", "true");
+    await expect(panel.getByRole("treeitem", { name: "frame.txt" })).toBeVisible();
+    await expect(panel.getByRole("tab")).toHaveCount(0);
+    await page.getByRole("button", { name: `Preview file in the file panel: ${outside}` }).click();
+    await expect(panel.getByRole("treeitem", { name: "other.txt" })).toBeVisible();
+    await expect(panel.getByRole("tab")).toHaveCount(0);
+  } finally {
+    await browser.close();
+    await server.close();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a session still waiting for its source keeps the composer at the bottom", { timeout: 60000 }, async t => {
+  const store = new HubStore(":memory:", []);
+  const webRoot = process.env.AGENTHUB_TEST_WEB_ROOT || fileURLToPath(new URL("../dist", import.meta.url));
+  const server = new HubHttpServer(store, { machine: "file-ui", port: 0, database: ":memory:", ringSize: 1000, fake: false, sources: {}, peers: [], webRoot });
+  const sessionId = "file-ui:codex:pending", now = new Date().toISOString();
+  store.upsertSession({ sessionId, nativeId: "pending", machine: "file-ui", kind: "codex", title: "Pending", cwd: tmpdir(), status: "idle", stale: true, staleReason: "cached", updatedAt: now, capabilities: { liveDelta: true, status: true, control: false } });
+  const { port } = await server.listen();
+  const browser = await chromium.launch({ channel: process.env.HUB_BROWSER_CHANNEL || "msedge", headless: true });
+  try {
+    const page = await (await browser.newContext({ locale: "en-US", viewport: { width: 1200, height: 800 } })).newPage();
+    await page.goto(`http://127.0.0.1:${port}/#/s/${encodeURIComponent(sessionId)}`);
+    const pending = page.locator(".session-pending");
+    await pending.waitFor();
+    const view = await page.locator(".conversation-pane").boundingBox(), box = await pending.boundingBox();
+    assert.ok(box.height > view.height / 2, "the placeholder fills the space above the composer");
+  } finally {
+    await browser.close();
+    await server.close();
+    store.close();
   }
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildCards, cardCounts, needsYou, orderWithFreeze, runningChildCards } from "../src/cardModel.ts";
+import { buildCards, cardCounts, isLiveCard, isOldAttention, needsYou, orderWithFreeze, runningChildCards } from "../src/cardModel.ts";
 import { runningSessions } from "../src/sessionGrouping.ts";
 
 const now = Date.parse("2026-01-03T12:00:00Z");
@@ -39,7 +39,7 @@ test("state priority, quiet time, local machine and queued job ownership", () =>
   assert.deepEqual(ids(cards.filter(card => !card.local)), ["remote"]);
   assert.deepEqual(cards.filter(card => card.queuedCount).map(card => [card.id, card.queuedCount]), [["running", 2]]);
   assert.deepEqual(cards.filter(card => card.quietSeconds !== undefined).map(card => [card.id, card.quietSeconds]), [["running", 3600]]);
-  assert.deepEqual(ids(needsYou(cards)), ["error", "pending", "waiting"]);
+  assert.deepEqual(ids(needsYou(cards)), ["pending", "waiting", "error"]);
 });
 
 test("only catalog-visible roots appear, with direct children and active work at any depth", () => {
@@ -97,6 +97,32 @@ test("Codex results add attention only on online cards without changing state, c
   }
 });
 
+test("Needs you sorts by urgency, then by the newest event", () => {
+  const results = hours => [{ job: "old", code: 0, finished: now - 90 * 3600_000 }, { job: "new", code: 0, finished: now - hours * 3600_000 }];
+  const marker = hours => ({ status: "error", lastTurnMarker: "error", lastTurnMarkerAt: ago(hours) });
+  const cards = buildCards(input([
+    meta("ready-old", { uncollectedCodexResults: results(30) }), meta("ready-new", { uncollectedCodexResults: results(2) }),
+    meta("error-old", marker(25)), meta("error-new", marker(3)),
+    meta("parent"), meta("failed-old", { parentSessionId: "parent", ...marker(40) }),
+    meta("failed-new", { parentSessionId: "parent", ...marker(1) }),
+    meta("asks"), meta("asker", { parentSessionId: "asks", status: "waiting_approval", updatedAt: ago(70) }),
+    meta("approval", { pendingApprovals: [{ ...pendingApprovals[0], at: ago(80) }] }),
+  ]));
+  assert.deepEqual(ids(needsYou(cards)), ["approval", "asks", "parent", "error-new", "error-old", "ready-new", "ready-old"]);
+  assert.deepEqual(ids(needsYou(cards).filter(card => isOldAttention(card, now))), ["error-old", "ready-old"]);
+  assert.deepEqual(ids(cards.filter(isLiveCard)).sort(), ["approval", "asks"]);
+});
+
+test("failures and results expire after 24 hours by their event time", () => {
+  const build = extra => buildCards(input([meta("a", extra)]))[0];
+  const error = hours => build({ status: "error", updatedAt: ago(hours) });
+  assert.equal(isOldAttention(error(24), now), false);
+  assert.equal(isOldAttention(error(24.1), now), true);
+  // A newer update does not renew an error with a turn marker.
+  assert.equal(isOldAttention(build({ status: "error", lastTurnMarker: "error", lastTurnMarkerAt: ago(30) }), now), true);
+  assert.equal(isOldAttention(build({ status: "waiting_approval", updatedAt: ago(99) }), now), false);
+});
+
 test("child attention follows current status even when recovery leaves lastError behind", () => {
   const child = meta("child", { parentSessionId: "parent", status: "error", lastError: { message: "Timeout", at: ago(1) } });
   const build = (extra, machines) => buildCards(input([meta("parent"), { ...child, ...extra }], { machines }))[0];
@@ -140,7 +166,7 @@ test("counts and chips share state rules, with unread supplied by the caller", (
     assert.deepEqual(ids(buildCards({ ...data, status })), expected);
   }
   assert.deepEqual(needsYou(buildCards(data)).map(card => [card.id, card.attention]), [
-    ["a", "child-approval"], ["d", "approval"], ["e", "error"],
+    ["d", "approval"], ["a", "child-approval"], ["e", "error"],
   ]);
 });
 

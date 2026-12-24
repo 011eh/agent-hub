@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { FileBrowser, defaultLaunchArguments, fileContentChunkSize, launchDetached } from "../src/core/file-browser.ts";
+import { FileBrowser, defaultLaunchArguments, expandPath, fileContentChunkSize, launchDetached } from "../src/core/file-browser.ts";
 import { HubStore } from "../src/core/store.ts";
 import { HubHttpServer } from "../src/http/server.ts";
 import { FakeSource } from "../src/sources/fake/index.ts";
@@ -178,6 +178,19 @@ test("open resolves symlinks, routes scripts to a text editor, reveals binaries,
   }
 });
 
+test("environment, home and Git Bash paths expand before lookup", () => {
+  process.env.AGENTHUB_TEST_DIR = "C:\\data";
+  for (const prefix of ["%AGENTHUB_TEST_DIR%", "$env:AGENTHUB_TEST_DIR", "$AGENTHUB_TEST_DIR", "${AGENTHUB_TEST_DIR}"]) {
+    assert.equal(expandPath(`${prefix}\\a.log`, "win32"), "C:\\data\\a.log");
+  }
+  delete process.env.AGENTHUB_TEST_DIR;
+  assert.equal(expandPath("%AGENTHUB_TEST_DIR%\\a.log", "win32"), "%AGENTHUB_TEST_DIR%\\a.log");
+  assert.equal(expandPath("~/notes.md", "linux"), `${homedir()}/notes.md`);
+  assert.equal(expandPath("/d/work/a.ts", "win32"), "D:/work/a.ts");
+  assert.equal(expandPath("/mnt/c", "win32"), "C:/");
+  assert.equal(expandPath("/d/work/a.ts", "linux"), "/d/work/a.ts");
+});
+
 test("launching reports failures without waiting for an application that stays open", async () => {
   await assert.rejects(launchDetached(process.execPath, ["-e", "process.exit(3)"]), /code 3/);
   await assert.rejects(launchDetached("agenthub-no-such-app", []), { code: "ENOENT" });
@@ -202,6 +215,55 @@ test("LAN requires its token and cannot launch local apps even when authenticate
   assert.deepEqual(launches, []);
 });
 
+test("working-directory browsing stays inside the selected directory across traversal and links", async t => {
+  const hub = await testHub(t);
+  const outsideDir = join(hub.root, "outside-dir");
+  await mkdir(outsideDir);
+  const outsideFile = join(outsideDir, "secret.txt");
+  await writeFile(outsideFile, "secret");
+  await writeFile(join(hub.cwd, "inside.txt"), "inside");
+  const api = (operation: string, params: Record<string, string>) => `${hub.url}/api/files/${operation}?${new URLSearchParams(params)}`;
+  const list = await fetch(api("list", { cwd: hub.cwd }));
+  assert.equal(list.status, 200);
+  const listing = await list.json() as { path: string; entries: { name: string; path: string }[] };
+  assert.ok(listing.entries.some(entry => entry.name === "inside.txt"));
+  const content = await fetch(api("content", { cwd: hub.cwd, path: "inside.txt" }));
+  assert.equal(content.status, 200);
+  assert.equal((await content.json() as { content: string }).content, "inside");
+  assert.equal((await fetch(api("content", { cwd: hub.cwd, path: join(hub.cwd, "inside.txt") }))).status, 200);
+
+  assert.equal((await fetch(api("list", { cwd: hub.cwd, path: ".." }))).status, 403);
+  assert.equal((await fetch(api("content", { cwd: hub.cwd, path: "../outside-dir/secret.txt" }))).status, 403);
+  assert.equal((await fetch(api("content", { cwd: hub.cwd, path: outsideFile }))).status, 403);
+  assert.equal((await fetch(api("content", { cwd: hub.cwd, path: "inside.txt\u0000.txt" }))).status, 400);
+  assert.equal((await fetch(api("list", { cwd: "" }))).status, 400);
+  assert.equal((await fetch(api("list", { cwd: "relative-dir" }))).status, 400);
+
+  const escape = join(hub.cwd, "escape");
+  if (process.platform === "win32") await symlink(outsideDir, escape, "junction");
+  else await symlink(outsideDir, escape);
+  assert.equal((await fetch(api("list", { cwd: hub.cwd, path: "escape" }))).status, 403);
+  assert.equal((await fetch(api("content", { cwd: hub.cwd, path: "escape/secret.txt" }))).status, 403);
+  const filtered = await fetch(api("list", { cwd: hub.cwd })).then(response => response.json()) as { entries: { name: string }[] };
+  assert.equal(filtered.entries.some(entry => entry.name === "escape"), false, "escaping links are not listed");
+
+  const realDir = join(hub.cwd, "real");
+  await mkdir(realDir);
+  await writeFile(join(realDir, "note.txt"), "inside link");
+  const alias = join(hub.cwd, "alias");
+  if (process.platform === "win32") await symlink(realDir, alias, "junction");
+  else await symlink(realDir, alias);
+  assert.equal((await fetch(api("list", { cwd: hub.cwd, path: "alias" }))).status, 200);
+  const aliased = await fetch(api("content", { cwd: hub.cwd, path: "alias/note.txt" }));
+  assert.equal(aliased.status, 200);
+  assert.equal((await aliased.json() as { content: string }).content, "inside link");
+
+  const lanHub = await testHub(t, { lan: true });
+  const lanUrl = `http://127.0.0.1:${lanHub.lanPort}/api/files/list?${new URLSearchParams({ cwd: lanHub.cwd })}`;
+  assert.equal((await fetch(lanUrl)).status, 401);
+  assert.equal((await fetch(lanUrl, { headers: { authorization: "Bearer files-token" } })).status, 403);
+});
+
 test("peer browsing forwards with peer credentials and peer opens are rejected", async t => {
   const peer = await testHub(t, { machine: "peer-host", lan: true });
   const remoteFile = join(peer.cwd, "peer.txt");
@@ -224,4 +286,16 @@ test("peer browsing forwards with peer credentials and peer opens are rejected",
   const oldPeer = await fetch(`${base}/list`);
   assert.equal(oldPeer.status, 501);
   assert.match((await oldPeer.json()).error, /does not support session file browsing/i);
+});
+
+test("search covers the whole root by name or relative path and skips dependency folders", async t => {
+  const hub = await testHub(t);
+  for (const directory of ["src/deep", "node_modules/pkg"]) await mkdir(join(hub.cwd, directory), { recursive: true });
+  for (const file of ["src/deep/Needle.ts", "node_modules/pkg/needle.js"]) await writeFile(join(hub.cwd, file), "");
+  const session = `${hub.url}/api/sessions/${encodeURIComponent(hub.id)}/files/search`;
+  const names = async (url: string) => ((await (await fetch(url)).json()) as { entries: { name: string }[] }).entries.map(entry => entry.name);
+  assert.deepEqual(await names(`${session}?q=needle`), ["Needle.ts"]);
+  assert.deepEqual(await names(`${session}?q=deep%2Fnee`), ["Needle.ts"]);
+  assert.deepEqual(await names(`${session}?q=`), []);
+  assert.deepEqual(await names(`${hub.url}/api/files/find?${new URLSearchParams({ cwd: hub.cwd, q: "needle" })}`), ["Needle.ts"]);
 });

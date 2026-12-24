@@ -27,7 +27,9 @@
   transition: background-color var(--motion-dialog) var(--ease);
 }
 /* --sc-tone tints the whole card faintly, so state reads at a glance without the stripe. */
-.session-card:is([data-state="running"], .is-unread) { --sc-stripe: var(--running); --sc-tone: var(--running); }
+/* Green means "executing" only. An unread result stays neutral with an accent stripe; the state rules below override it. */
+.session-card.is-unread { --sc-stripe: var(--accent); }
+.session-card[data-state="running"] { --sc-stripe: var(--running); --sc-tone: var(--running); }
 .session-card[data-state="delegating"] { --sc-stripe: linear-gradient(var(--running), var(--kind-1)); --sc-tone: var(--running); }
 .session-card[data-state="waiting"] { --sc-stripe: var(--waiting); --sc-tone: var(--waiting); }
 /* Stalled: a dashed stripe, so it reads as "stopped moving" rather than "needs approval". */
@@ -51,13 +53,22 @@
 }
 .sc-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sc-mono { font: 12px/1.45 var(--font-mono); }
+.sc-path { display: flex; flex: 1; }
+.sc-path > span { flex: none; white-space: pre; }
+.sc-path > .sc-path-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sc-path > .sc-path-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.sc-path > .sc-path-rest { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sc-heading, .sc-meta, .sc-actions, .sc-action, .sc-child, .sc-footer, .sc-footer > span, .sc-buttons {
   display: flex;
   align-items: center;
   gap: 7px;
 }
 .sc-heading { position: relative; height: 20px; gap: var(--space-2); }
-.sc-heading h2 { flex: 1; margin: 0; font-size: 14px; font-weight: 600; line-height: 20px; }
+.sc-heading h2 { flex: 1; margin: 0; font-size: 14px; font-weight: 400; line-height: 20px; }
+.session-card.is-unread .sc-heading h2 { font-weight: 700; }
+/* The sidebar keeps its green unread dot; inside a card it takes the accent. */
+.session-card .sc-heading .status-dot.status-completed { box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent) 22%, transparent); }
+.session-card .sc-heading .status-completed .completion-ring { fill: var(--accent); stroke: var(--accent); }
 .sc-stalled { display: inline-flex; color: var(--warning); }
 .sc-heading .sc-stalled { flex: 0 0 var(--space-2); min-width: 0; justify-content: center; }
 .sc-actions {
@@ -109,7 +120,23 @@
 }
 .sc-appear { animation: sc-appear var(--motion-pop) var(--ease); }
 .sc-prompt { color: var(--muted); font-size: 12px; }
-.sc-action { min-height: 23px; }
+.sc-tag { display: inline-block; align-self: start; padding: 0 6px; border-radius: var(--radius-sm); background: var(--surface-2); color: var(--muted); font-size: 11.5px; line-height: 16px; }
+.session-card[data-state="running"] .sc-body > :is(.sc-prompt, .sc-details) { flex: none; }
+.session-card[data-state="running"] .sc-prompt { line-height: 16px; }
+/* Takes one 16px row per action, or less when the cell is short. Rows that do not fit wrap into a
+   second column outside the box, so no row is ever cut in half. */
+.sc-timeline {
+  display: flex;
+  flex-flow: column-reverse wrap;
+  align-content: flex-start;
+  flex: 0 1 calc(var(--sc-rows) * 16px);
+  min-height: 16px;
+  overflow: hidden;
+}
+.sc-step { display: flex; align-items: center; gap: 7px; flex: none; width: 100%; min-width: 0; height: 16px; color: var(--muted); }
+.sc-step time { flex: none; min-width: 3ch; color: var(--faint); font-size: 11px; }
+.sc-step .sc-mono { line-height: 16px; }
+.sc-step.sc-action { color: var(--text); font-weight: 600; }
 @keyframes sc-appear { from { opacity: 0; } }
 .sc-details, .sc-footer { color: var(--muted); font-size: 12px; line-height: 16px; }
 .sc-footer { gap: 6px; margin-top: 4px; padding-top: 3px; border-top: 1px solid var(--border); white-space: nowrap; }

@@ -64,6 +64,7 @@ for (const [locale, width, reducedMotion, openLabel] of [
   const settle = () => panel.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)).then(() => {}));
   await expect(page.locator(".board-attention small")).toHaveText(locale === "zh-CN" ? "子会话出错" : "Child error");
   await expect(card).toHaveAttribute("data-state", "delegating");
+  await expect(card.locator(".sc-reply")).toContainText("Complete.");
   await expect(card.locator(".sc-child-error")).toHaveText("Failed worker · Request timed out");
   await card.press("e");
   await expect(panel).toBeFocused();
@@ -71,7 +72,12 @@ for (const [locale, width, reducedMotion, openLabel] of [
   await expect(panel.locator(".board-panel-reply .markdown strong")).toHaveText("Complete.");
   await expect(panel.locator(".board-panel-reply .code-fence")).toBeVisible();
   await expect(panel.locator(".board-panel-meta")).toContainText(locale === "zh-CN" ? "提问于" : "Asked at");
-  await expect(panel).not.toContainText(/Recent tool calls|最近工具动作|task-\d|obsolete.md|Omit this detail|Earlier update/);
+  // Eight of the nine calls, oldest first; child output stays out.
+  const actions = panel.locator(".board-panel-actions li");
+  await expect(actions.locator(".sc-mono")).toHaveText(Array.from({ length: 8 }, (_, i) => `Read task-${i + 1}`));
+  await expect(actions.locator("time")).toHaveCount(8);
+  await expect(panel).toContainText(locale === "zh-CN" ? "最近操作" : "Recent actions");
+  await expect(panel).not.toContainText(/task-0|obsolete.md|Omit this detail|Earlier update/);
   const children = panel.locator(".board-panel-child");
   await expect(children).toHaveCount(4);
   await expect(children.locator(".status-dot")).toHaveCount(4);

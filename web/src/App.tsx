@@ -740,7 +740,7 @@ function useSessionClose(session: SessionMeta, machine: MachineMeta | undefined,
  * Sidebar row actions replace the time on hover, focus or selection. Touch screens show the menu next to the time.
  * Busy sessions confirm closure inline below the row.
  */
-function SessionRowActions({ session, machine, state, onToggleFavorite }: { session: SessionMeta; machine?: MachineMeta; state: Pick<CatalogState, "controlAllowed" | "jobs">; onToggleFavorite?: (id: string) => void }) {
+function SessionRowActions({ session, machine, state, onToggleFavorite, onOpenFiles }: { session: SessionMeta; machine?: MachineMeta; state: Pick<CatalogState, "controlAllowed" | "jobs">; onToggleFavorite?: (id: string) => void; onOpenFiles?: (id: string) => void }) {
   const close = useSessionClose(session, machine, state);
   const sessionExport = useSessionExport(session);
   const canExport = session.kind === "codex" || session.kind === "claude";
@@ -785,6 +785,9 @@ function SessionRowActions({ session, machine, state, onToggleFavorite }: { sess
         {onToggleFavorite ? <button type="button" role="menuitem" tabIndex={-1} onClick={() => { closeMenu(); onToggleFavorite(session.sessionId); }}>
           <Icon name="star" size={13} fill={session.favorite ? "currentColor" : "none"} />{session.favorite ? text.unfavorite : text.favorite}
         </button> : null}
+        {onOpenFiles && session.cwd ? <button type="button" role="menuitem" tabIndex={-1} onClick={() => { setMenu(false); onOpenFiles(session.sessionId); }}>
+          <Icon name="externalOpen" size={13} />{text.openFileWindow}
+        </button> : null}
         {canExport ? <SessionExportActions sessionExport={sessionExport} onSelect={closeMenu} /> : null}
         {close.canClose ? <button type="button" role="menuitem" tabIndex={-1} disabled={close.closing} onClick={() => { closeMenu(); close.requestClose(); }}>
           <Icon name="power" size={13} />{controlText.closeSession}
@@ -806,7 +809,7 @@ function SessionList({
   sessions, completionSessions, sessionChildren, machines, selected, query, filter, kindFilter, now, groups, onSelect, onGroup,
   highlighted, sources, loading, hidden, onHide, pinned, onPin, directoryFilters, recentWindowHours,
   olderAfterDays, directorySessionLimit = DIRECTORY_SESSION_LIMIT, collapseInactiveDirectories,
-  onSwitchToActive, statuses, statusLabel, onNew, machineFilter, revealRequest, onRevealGroups, onResetRevealFilters, retained, onToggleFavorite,
+  onSwitchToActive, statuses, statusLabel, onNew, machineFilter, revealRequest, onRevealGroups, onResetRevealFilters, retained, onToggleFavorite, onOpenFiles,
 }: {
   sessions: SessionMeta[];
   completionSessions: SessionMeta[];
@@ -843,6 +846,7 @@ function SessionList({
   onRevealGroups: (groups: Record<string, boolean>) => void;
   onResetRevealFilters: (target: SessionMeta) => boolean;
   onToggleFavorite?: (id: string) => void;
+  onOpenFiles?: (id: string) => void;
 }) {
   const [hovered, setHovered] = useState(false);
   const { controlAllowed, jobs, sourcesReady } = useCatalog();
@@ -1082,7 +1086,7 @@ function SessionList({
                 }
               }}
               onClick={() => onSelect(session.sessionId)}
-              title={`${session.title || text.untitled}\n${directory.relativePaths[session.sessionId] ? `${directory.relativePaths[session.sessionId]} · ` : ""}${session.cwd || text.noDirectory} · ${statusName}${session.lastError ? `${text.separator}${readableError(session.lastError.message)}` : session.stale ? ` · ${text.stalledHint}` : ""}`}
+              title={`${session.title || text.untitled}\n${directory.relativePaths[session.sessionId] ? `${directory.relativePaths[session.sessionId]} · ` : ""}${session.cwd || text.noDirectory} · ${statusName}${session.lastError ? `${text.separator}${readableError(session.lastError.message)}` : session.stale ? ` · ${text.stalledHint}` : ""}${at ? `\n${relativeTime(at, now, true)} · ${exactTime(at, now)}` : ""}`}
               aria-label={`${session.title || text.untitled} · ${session.kind} · ${statusName}`}
               aria-current={selected === session.sessionId ? "page" : undefined}
             >
@@ -1091,7 +1095,7 @@ function SessionList({
               <span className="row-title">{session.title || text.untitled}</span>
               <span className="row-meta">
                 {session.context && session.context.window && session.context.used / session.context.window >= 0.7 ? <ContextRing context={session.context} compact /> : null}
-                <time dateTime={at} title={exactTime(at)}>{sessionRelativeTime(at, now)}</time>
+                <time dateTime={at} title={exactTime(at)}>{now - Date.parse(at ?? "") < 60000 ? text.justNow : relativeTime(at, now, true)}</time>
               </span>
             </button>
             {children.length ? (
@@ -1106,7 +1110,7 @@ function SessionList({
                 <span>{children.length}</span>
               </button>
             ) : null}
-            <SessionRowActions session={session} machine={sessionMachine} state={closeState} onToggleFavorite={onToggleFavorite} />
+            <SessionRowActions session={session} machine={sessionMachine} state={closeState} onToggleFavorite={onToggleFavorite} onOpenFiles={onOpenFiles} />
           </div>
           {expanded ? children.map(child => renderSession(child, depth + 1)) : null}
         </div>
@@ -1275,7 +1279,6 @@ function SessionHeader({
   onToggleFavorite,
 }: {
   session: SessionMeta;
-  /** 在窄屏上设置，因为标签页旁的按钮会占用它们的空间。 */
   fileToggle?: ReactNode;
   actionsSlot: HTMLDivElement | null;
   showReasoning: boolean;
@@ -1355,7 +1358,7 @@ function SessionHeader({
     };
   }, [activeTrigger, closeDetails, details]);
   const pathCopy = session.cwd ? { value: session.cwd, label: text.copyPath, title: text.copyPath, icon: "folder" as const } : null;
-  const idCopy = { value: session.nativeId, label: text.copySessionId, title: text.copySessionId + "\n" + session.nativeId, icon: "file" as const };
+  const idCopy = { value: session.nativeId, label: text.copySessionId, title: text.copySessionId + "\n" + session.nativeId, icon: "hash" as const };
   const parentLabel = parent ? text.delegatedBy.replace("{title}", parent.title || parent.nativeId) : "";
   const actions = <div className="header-actions" ref={toolbar}>
     {machine ? <span className="header-machine" title={machineDisplayName(machine)}><MachineIcon machine={machine} /></span> : null}
@@ -1512,7 +1515,6 @@ export default function App() {
   const filePanelToggle = useRef<HTMLButtonElement>(null);
   const fileRequestSerial = useRef(0);
   const [filePanelOpen, setFilePanelOpen] = useState(false);
-  const wideHeader = useWideHeader();
   const [fileRequest, setFileRequest] = useState<FileOpenRequest>();
   const [board, setBoard] = useState(() => location.hash === "#/board" || !location.hash && readPreference<string>("view", "list") === "board");
   const [boardSidebar, setBoardSidebar] = useState(false);
@@ -1882,6 +1884,10 @@ export default function App() {
   const localMachines = state.machines.filter(machine => machine.local).map(machine => machine.name);
   const sidebarMachine = state.machines.find(machine => machine.name === machineFilter && !machine.local);
   const targetMachine = state.machines.find(machine => machine.name === newConversation?.machine);
+  const newConversationFilesAvailable = Boolean(newConversation?.cwd) && (!newConversation?.machine || targetMachine?.local === true);
+  useEffect(() => {
+    if (newConversation && !newConversationFilesAvailable) setFilePanelOpen(false);
+  }, [newConversation, newConversationFilesAvailable]);
   const conversationMachines = newConversation?.machine ? [newConversation.machine] : localMachines;
   const openNew = (cwd?: string, kind?: JobKind, machine?: string, profile?: ClaudeProfile) => {
     const names = machine ? [machine] : localMachines;
@@ -1950,11 +1956,21 @@ export default function App() {
   const closeFilePanel = useCallback(() => {
     setFilePanelOpen(false);
     setFileRequest(undefined);
-    requestAnimationFrame(() => filePanelToggle.current?.focus({ preventScroll: true }));
+    requestAnimationFrame(() => {
+      const target = filePanelToggle.current?.isConnected ? filePanelToggle.current
+        : document.querySelector<HTMLButtonElement>(".file-panel-toggle");
+      target?.focus({ preventScroll: true });
+    });
   }, []);
-  const fileToggle = <button ref={filePanelToggle} type="button" className="header-icon-button file-panel-toggle"
-    aria-label={text.files} title={text.files} aria-pressed={filePanelOpen} aria-controls="session-file-panel"
-    onClick={() => filePanelOpen ? closeFilePanel() : setFilePanelOpen(true)}><Icon name="folder" size={15} /></button>;
+  // 宽屏时放在顶栏收藏夹后面；窄屏顶栏放不下，留在会话标题栏或新会话页内。
+  const wideHeader = useWideHeader();
+  const newConversationView = !systemOpen && Boolean(newConversation);
+  const fileToggle = visibleSession || newConversationView ? <button ref={filePanelToggle} type="button"
+    className={`header-icon-button file-panel-toggle${newConversationView ? " new-conversation-file-toggle" : ""}`}
+    aria-label={text.files} title={!newConversationView || newConversationFilesAvailable ? text.files : !newConversation?.cwd ? text.fileNoWorkingDirectory : text.fileBrowserRemoteUnsupported}
+    aria-pressed={filePanelOpen && (!newConversationView || newConversationFilesAvailable)} aria-controls="session-file-panel"
+    disabled={newConversationView && !newConversationFilesAvailable}
+    onClick={() => filePanelOpen ? closeFilePanel() : setFilePanelOpen(true)}><Icon name="files" size={15} /></button> : null;
   const openFilePreview = useCallback((path: string, line?: number) => {
     if (!visibleSession) return;
     setFileRequest({ sessionId: visibleSession.sessionId, path, line, serial: ++fileRequestSerial.current });
@@ -2023,6 +2039,7 @@ export default function App() {
         <ViewSwitch board={board} onChange={changeView} />
         <FavoritesDialog sessions={state.sessions} machines={state.machines} favoriteTimes={favoriteTimes} now={now}
           onSelect={open} onUnfavorite={id => void toggleFavorite(id)} />
+        {wideHeader ? fileToggle : null}
         <div className="top-spacer" ref={setActionsSlot} />
         <button className="system-button" aria-pressed={systemOpen} onClick={() => openSystem("status")} aria-label={text.systemPage} title={text.systemPage}><Icon name="wrench" size={14} /> <span>{text.systemPage}</span></button>
         <div className="theme-switch" role="radiogroup" aria-label={text.theme}>
@@ -2073,7 +2090,7 @@ export default function App() {
         >
           <div className="sidebar-heading">
             <div className="sidebar-title"><h2>{text.sessions}</h2>
-              {board && <button type="button" className="header-icon-button" aria-label={text.back} onClick={() => setBoardSidebar(false)}><Icon name="x" /></button>}
+              {board && <button type="button" className="header-icon-button board-sidebar-close" aria-label={text.back} onClick={() => setBoardSidebar(false)}><Icon name="x" /></button>}
               <button type="button" className="header-icon-button new-conversation-button" onClick={() => openNew(undefined, undefined, sidebarMachine?.name)}
                 disabled={!state.controlAllowed || !!sidebarMachine && !machineAllowsNewConversation(sidebarMachine)}
                 aria-label={composerText.newConversationButton} title={state.controlAllowed ? `${composerText.newConversationButton} (N)` : text.readOnly}>
@@ -2127,6 +2144,7 @@ export default function App() {
           ) : null}
           <SessionList
             onToggleFavorite={id => void toggleFavorite(id)}
+            onOpenFiles={id => { open(id); setFilePanelOpen(true); }}
             sessions={filteredSessions}
             completionSessions={state.sessions}
             sessionChildren={sessionChildren}
@@ -2222,7 +2240,6 @@ export default function App() {
                 <Icon name="arrowLeft" size={16} />
               </button> : null}
               {tabBar ?? <h1 title={visibleSession?.title || visibleSession?.nativeId}>{visibleSession?.title || visibleSession?.nativeId}</h1>}
-              {visibleSession && wideHeader ? fileToggle : null}
             </div>
             {visibleSession ? <SessionHeader
               key={visibleSession.sessionId}
@@ -2250,6 +2267,7 @@ export default function App() {
           {systemOpen ? <SystemPage tab={systemTab!} sessions={state.sessions} /> :
           newConversation ? <NewConversation key={`${newConversationVersion}:${newConversation.machine ?? ""}`} cwd={newConversation.cwd} kind={newConversation.kind} profile={newConversation.profile} directories={recentDirectories(state.sessions, conversationMachines)}
             target={newConversation.machine} machine={targetMachine} sessionChildren={sessionChildren} sessions={state.sessions.filter(session => conversationMachines.includes(session.machine))}
+            fileToggle={wideHeader ? undefined : fileToggle}
             onLocation={(cwd, kind, profile) => openNew(cwd, kind, newConversation.machine, profile)} onSelect={open} onBack={back}
           onCreated={(job: Job, prompt, tokens) => setOpeningJob({ id: job.id, prompt, tokens })} /> : session ? (
             <div className="conversation-pane">
@@ -2269,7 +2287,7 @@ export default function App() {
                 remoteAllowed={machine?.local === true || machine?.controlAllowed !== false}
                 online={state.connection.state === "connected" && detailConnection?.state !== "offline" && detailConnection?.state !== "reconnecting" && machine?.online !== false}>
               <TaskProvider key={session.sessionId} session={session} local={machine?.local === true} select={open}>
-              {session.staleReason === "cached" ? <div className="empty-state session-pending" role="status">{state.loading ? text.loading : labels.missingSession}</div> : <TimelineView
+              {session.staleReason === "cached" ? <div className="empty-state session-pending" role="status">{state.loading || !state.sourcesReady && !state.error ? text.loading : labels.missingSession}</div> : <TimelineView
                 key={session.sessionId}
                 id={session.sessionId}
                 cwd={session.cwd}
@@ -2292,7 +2310,7 @@ export default function App() {
             </div>
           ) : selected ? (
             <div className="empty-state">
-              {state.loading ? text.loading : labels.missingSession}
+              {state.loading || !state.sourcesReady && !state.error ? text.loading : labels.missingSession}
               <button className="text-button" onClick={back}>
                 {text.back}
               </button>
@@ -2307,6 +2325,9 @@ export default function App() {
           )}
           {session && visibleSession && filePanelOpen ? <FilePanel key={visibleSession.sessionId} sessionId={visibleSession.sessionId} cwd={visibleSession.cwd}
             request={sessionFileRequest} openAllowed={fileOpenAllowed} onOpenDefaultFile={openDefaultFile} onClose={closeFilePanel} /> : null}
+          {newConversation && filePanelOpen && newConversationFilesAvailable
+            ? <FilePanel key={`new:${newConversation.machine ?? ""}:${newConversation.cwd}`} browseCwd={newConversation.cwd}
+              openAllowed={false} onOpenDefaultFile={openDefaultFile} onClose={closeFilePanel} /> : null}
           </div>
           </>}
         </main>

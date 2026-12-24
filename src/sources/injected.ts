@@ -32,6 +32,8 @@ export function isLocalSlashCommand(value: string): boolean {
   // Commands the CLI answers itself, so they never start a model turn. Skills and custom
   // commands are not listed: they are real prompts. A missing entry here would leave the
   // session "running" with no reply, so list every built-in that only prints or toggles.
+  // A goal with a condition starts a turn; showing or clearing it does not.
+  if (/^\s*\/goal(?:\s+clear)?\s*$/i.test(value)) return true;
   return /^\s*\/(?:clear|exit|quit|model|help|status|context|compact|usage|config|permissions|resume|theme|cost|stats|doctor|vim|login|logout|memory|mcp|agents|ide|add-dir|release-notes|terminal-setup|statusline|output-style|hooks|export|rewind|keybindings|rename|copy|fast|effort|color|plugin|skills|privacy-settings|bug|feedback|upgrade)(?:\s+[^\r\n]*)?\s*$/i.test(value);
 }
 

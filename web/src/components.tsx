@@ -504,7 +504,7 @@ export const TimelineBlock = memo(function TimelineBlock({
           key={String(latestPlan)}
         >
           <summary>
-            <Icon name="list" size={13} /> {labels.plan} ·{" "}
+            <Icon name="listChecks" size={13} /> {labels.plan} ·{" "}
             {
               block.entries.filter((entry) => entry.status === "completed")
                 .length

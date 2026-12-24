@@ -1,0 +1,110 @@
+.file-panel {
+  --diff-add: color-mix(in srgb, var(--running) 80%, var(--text));
+  --diff-del: color-mix(in srgb, var(--error) 88%, var(--text));
+  --diff-mod: color-mix(in srgb, var(--machine-blue) 77%, var(--text));
+  --diff-add-bg: color-mix(in srgb, var(--running) 17%, var(--code-bg));
+  --diff-del-bg: color-mix(in srgb, var(--error) 15%, var(--code-bg));
+  --diff-add-gutter: color-mix(in srgb, var(--running) 28%, var(--surface-2));
+  --diff-del-gutter: color-mix(in srgb, var(--error) 24%, var(--surface-2));
+}
+
+/* 文件树与改动列表的切换 */
+.file-tree-modes { display: flex; flex: none; gap: 2px; padding: 6px 9px 0; }
+.file-tree-modes button { min-height: 26px; padding: 0 9px; border: 0; border-radius: var(--radius-sm); color: var(--muted); background: transparent; font-size: var(--font-small); cursor: pointer; }
+.file-tree-modes button:hover { color: var(--text); background: var(--hover); }
+.file-tree-modes button[aria-pressed="true"] { color: var(--accent-text); background: var(--accent-soft); }
+.file-tree-modes button:focus-visible, .file-change:focus-visible, .file-diff-only:focus-visible, .file-gutter-diff:focus-visible, .file-diff .header-icon-button:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: -1px; }
+
+.file-changes-toolbar { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 6px; min-height: 36px; padding: 3px 9px 3px 15px; border-bottom: 1px solid var(--border); }
+.file-changes-toolbar .header-icon-button { flex: none; width: 26px; height: 29px; }
+.file-changes-toolbar .header-icon-button[aria-busy="true"] { opacity: .5; }
+.file-changes-summary { overflow: hidden; color: var(--muted); font-size: var(--font-small); text-overflow: ellipsis; white-space: nowrap; }
+.file-changes { flex: 0 1 auto; min-height: 0; margin: 0; padding: 5px; overflow: auto; list-style: none; scrollbar-width: thin; }
+.file-changes:empty { padding: 0; }
+.file-change { display: flex; align-items: center; gap: 6px; width: 100%; height: 29px; padding: 2px 6px; border: 0; border-radius: var(--radius-sm); color: var(--text-2); background: transparent; font: var(--font-small) var(--font-mono); text-align: left; white-space: nowrap; cursor: pointer; }
+.file-change:hover { color: var(--text); background: var(--hover); }
+.file-change.is-selected { color: var(--text); background: var(--surface); box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border); }
+.file-change-status { flex: 0 0 1.2ch; font-weight: 600; }
+.file-change[data-status="modified"] { --change-color: var(--diff-mod); }
+.file-change[data-status="added"] { --change-color: var(--diff-add); }
+.file-change[data-status="deleted"] { --change-color: var(--diff-del); }
+.file-change[data-status="renamed"] { --change-color: color-mix(in srgb, var(--kind-1) 85%, var(--text)); }
+.file-change[data-status="untracked"] { --change-color: color-mix(in srgb, var(--warning) 80%, var(--text)); }
+.file-change-status, .file-change-name { color: var(--change-color); }
+.file-change[data-status="deleted"] .file-change-name { text-decoration: line-through; }
+.file-change-name { flex: 0 1 auto; min-width: 4ch; overflow: hidden; text-overflow: ellipsis; }
+.file-change-directory { flex: 1 100 0; min-width: 0; overflow: hidden; color: var(--muted); font-size: 11px; text-overflow: ellipsis; }
+.file-change-counts { flex: none; color: var(--muted); font: 11px var(--font-mono); font-variant-numeric: tabular-nums; }
+.file-change-counts .is-added { color: var(--diff-add); }
+.file-change-counts .is-deleted { color: var(--diff-del); }
+
+/* 对比视图需要更宽的面板 */
+.file-panel[data-view="diff"] { max-width: min(1600px, calc(100% - 480px)); }
+.session-view:has(> .file-panel) .file-panel[data-expanded] { position: absolute; z-index: 5; inset: 0; width: 100%; min-width: 0; max-width: none; }
+.file-panel[data-expanded] .file-panel-resize { display: none; }
+.file-panel[data-expanded] .file-panel-side { display: none; }
+.file-panel[data-expanded] .file-panel-grip { display: none !important; }
+@media (max-width: 900px) { .file-diff-toolbar .file-diff-expand { display: none; } }
+@container main (max-width: 850px) { .file-diff-toolbar .file-diff-expand { display: none; } }
+.file-preview-diff[aria-pressed="true"] { color: var(--accent-text); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-ring); }
+
+.file-diff { position: relative; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; container: file-diff / inline-size; font: calc(var(--text-sm) - 1px)/1.55 var(--font-mono); }
+.file-diff-probe { position: absolute; width: 1em; height: 1em; visibility: hidden; pointer-events: none; }
+.file-diff-toolbar { display: flex; flex: none; align-items: center; gap: 4px; min-height: 34px; padding: 2px 8px; border-bottom: 1px solid var(--border); font: var(--font-small) var(--font-sans); }
+.file-diff-toolbar .header-icon-button { flex: none; width: 26px; height: 26px; }
+.file-diff-toolbar .header-icon-button:disabled { opacity: .4; cursor: default; }
+.file-diff-only { flex: none; min-height: 26px; margin-right: 4px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-2); background: var(--surface-2); font-size: var(--font-small); cursor: pointer; }
+.file-diff-only:hover { color: var(--text); background: var(--hover); }
+.file-diff-only[aria-pressed="true"] { border-color: var(--accent-ring); color: var(--accent-text); background: var(--accent-soft); }
+.file-diff-position { margin: 0 6px 0 2px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.file-diff-expand { margin-left: auto; }
+.file-diff-panes { display: flex; flex: 1; min-height: 0; }
+.file-diff-side { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 0; }
+.file-diff-side + .file-diff-side { border-left: 1px solid var(--border-strong); }
+.file-diff-side > h3 { flex: none; margin: 0; padding: 3px 8px; overflow: hidden; border-bottom: 1px solid var(--border); color: var(--muted); background: var(--surface-2); font: 500 11px/1.5 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+/* 横向滚动条始终占位，使两侧可滚动高度相同 */
+.file-diff-pane { position: relative; flex: 1; min-height: 0; overflow: scroll; overflow-anchor: none; background: var(--code-bg); color: var(--text-2); scrollbar-width: thin; user-select: text; -webkit-user-select: text; }
+.file-diff.is-wrapped .file-diff-pane { overflow-x: hidden; }
+.file-diff-pane:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: -2px; }
+.file-diff-content { width: max-content; min-width: 100%; padding: 6px 0; box-sizing: border-box; }
+.file-diff-row { display: grid; grid-template-columns: calc(var(--file-diff-digits) * 1ch + 14px) max-content; height: 1.55em; white-space: pre; }
+.file-diff-row > b { position: sticky; left: 0; z-index: 1; box-sizing: border-box; padding: 0 6px; border-right: 1px solid var(--border); color: var(--muted); background: var(--surface-2); font: inherit; font-variant-numeric: tabular-nums; text-align: right; user-select: none; -webkit-user-select: none; }
+.file-diff-row > code { padding: 0 8px; color: inherit; background: transparent; font: inherit; white-space: pre; }
+.file-diff-row.is-add { background: var(--diff-add-bg); }
+.file-diff-row.is-del { background: var(--diff-del-bg); }
+.file-diff-row.is-add > b { color: var(--text-2); background: var(--diff-add-gutter); }
+.file-diff-row.is-del > b { color: var(--text-2); background: var(--diff-del-gutter); }
+.file-diff-row.is-filler { background: repeating-linear-gradient(-45deg, transparent 0 4px, color-mix(in srgb, var(--muted) 14%, transparent) 4px 5px); }
+.file-diff-row.is-filler > code { user-select: none; -webkit-user-select: none; }
+.file-diff-row.is-current > b { box-shadow: inset 3px 0 var(--accent); }
+.file-diff-row.is-gap { color: var(--muted); background: var(--surface-2); user-select: none; -webkit-user-select: none; }
+.file-diff-row.is-gap > span { position: sticky; left: calc(var(--file-diff-digits) * 1ch + 14px); padding: 0 8px; font-size: 11px; line-height: calc(1.55 * (var(--text-sm) - 1px)); }
+.file-diff.is-wrapped .file-diff-content { width: 100%; }
+.file-diff.is-wrapped .file-diff-row { grid-template-columns: calc(var(--file-diff-digits) * 1ch + 14px) minmax(0, 1fr); height: auto; }
+.file-diff.is-wrapped .file-diff-row > code { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+@container file-diff (max-width: 340px) {
+  .file-diff-toolbar { gap: 1px; padding-inline: 4px; }
+  .file-diff-toolbar .file-change-counts { display: none; }
+  .file-diff-row > code { padding-inline: 4px; }
+}
+
+/* 普通预览行号旁的改动标记 */
+.file-preview-line > b { grid-area: 1 / 1; }
+.file-preview-line > code { grid-area: 1 / 2; }
+.file-gutter-mark { position: sticky; z-index: 2; left: 38px; grid-area: 1 / 1; justify-self: end; align-self: stretch; width: 7px; min-width: 0; padding: 0; border: 0; border-right: 4px solid var(--diff-add); background: transparent; cursor: pointer; }
+.file-gutter-mark.is-modified { border-right-color: var(--diff-mod); }
+.file-gutter-mark:hover { border-right-width: 7px; }
+.file-gutter-mark.is-deleted { left: 35px; align-self: start; width: 10px; height: 10px; margin-top: -5px; border: 0; background: var(--diff-del); clip-path: polygon(0 0, 100% 50%, 0 100%); }
+.file-gutter-mark.is-deleted.is-after { align-self: end; margin: 0 0 -5px; }
+.file-gutter-mark.is-deleted:hover { filter: brightness(1.2); }
+.file-gutter-mark:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; clip-path: none; }
+.file-preview-scroll { container-type: inline-size; }
+.file-gutter-original { display: block; white-space: normal; position: sticky; left: 0; box-sizing: border-box; width: 100cqw; border-block: 1px solid var(--border-strong); background: var(--diff-del-bg); }
+.file-gutter-original-bar { display: flex; align-items: center; gap: 6px; padding: 2px 6px 2px 53px; color: var(--muted); background: var(--surface-2); font-size: 11px; user-select: none; -webkit-user-select: none; }
+.file-gutter-original-bar > span { flex: 1; }
+.file-gutter-original-bar .header-icon-button { width: 22px; height: 22px; }
+.file-gutter-diff { padding: 1px 6px; border: 0; border-radius: var(--radius-sm); color: var(--accent-text); background: transparent; font: inherit; cursor: pointer; }
+.file-gutter-diff:hover { background: var(--accent-soft); }
+.file-gutter-original > code { display: block; max-height: 320px; padding: 0 8px 0 53px; overflow: auto; color: inherit; background: transparent; font: inherit; white-space: pre; scrollbar-width: thin; }
+.file-preview-code.is-wrapped .file-gutter-original > code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.file-gutter-empty { display: block; padding: 2px 8px 2px 53px; color: var(--muted); }

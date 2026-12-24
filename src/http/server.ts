@@ -30,6 +30,7 @@ import { conversationMarkdown, exportContentHeader, exportFilename, formatExport
 import { ComposerService } from "../core/composer.ts";
 import { imageMime } from "../core/inputs.ts";
 import { FileBrowser, type FileBrowserLauncher } from "../core/file-browser.ts";
+import { listGitChanges, readGitDiff } from "../core/git-changes.ts";
 import type { LifecycleAction, LifecycleController } from "../core/lifecycle.ts";
 const version = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
 const startedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
@@ -267,7 +268,7 @@ export class HubHttpServer {
       if (await this.jobsRoute(req, res, url)) return;
       if (await this.favoriteRoute(req, res, url)) return;
       if (await this.fileBrowserRoute(req, res, url, lan)) return;
-      if (await this.fileImageRoute(req, res, url)) return;
+      if (await this.fileImageRoute(req, res, url, lan)) return;
       if (await this.composerRoute(req, res, url)) return;
       if (req.method !== "GET" && req.method !== "HEAD") {
         res.setHeader("Allow", "GET, HEAD");
@@ -577,7 +578,7 @@ export class HubHttpServer {
     }
   }
 
-  private async fileImageRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+  private async fileImageRoute(req: IncomingMessage, res: ServerResponse, url: URL, lan: boolean): Promise<boolean> {
     if (url.pathname !== "/api/files/image") return false;
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.setHeader("Allow", "GET, HEAD");
@@ -589,6 +590,8 @@ export class HubHttpServer {
     if (!type) throw new ControlError("not_found", "Unsupported image");
     const sessionId = url.searchParams.get("sessionId") ?? undefined;
     if (sessionId && this.hub.isPeerSession(sessionId)) {
+      // The owning machine must not treat a forwarded request as its own file panel.
+      url.searchParams.delete("panel");
       await this.writePeerImage(req, res, await this.peers.sessionFileImage(sessionId, url.searchParams, req.method), imagePreviewLimit);
       return true;
     }
@@ -619,9 +622,11 @@ export class HubHttpServer {
     let actual: string, base: string;
     try { [actual, base] = await Promise.all([realpath(path), realpath(cwd)]); }
     catch { throw new ControlError("not_found", "Image not found"); }
+    // The local file panel already reads any file of its session through the content API.
+    const localPanel = Boolean(session) && url.searchParams.get("panel") === "1" && !lan && isLoopback(req.socket.remoteAddress);
     const lexicalChild = insideDirectory(path, resolve(cwd));
-    if (lexicalChild && !insideDirectory(actual, base)) throw new RequestError(403, "Image is outside the session directory");
-    if (!insideDirectory(actual, base)) {
+    if (!localPanel && lexicalChild && !insideDirectory(actual, base)) throw new RequestError(403, "Image is outside the session directory");
+    if (!localPanel && !insideDirectory(actual, base)) {
       if (!job && clientRequestId) job = await this.previewJob(clientRequestId, res);
       if (res.destroyed) return true;
       if (job && sessionId && job.sessionId !== sessionId) throw new ControlError("not_found", "Job does not belong to this session");
@@ -635,7 +640,44 @@ export class HubHttpServer {
   }
 
   private async fileBrowserRoute(req: IncomingMessage, res: ServerResponse, url: URL, lan: boolean): Promise<boolean> {
-    const match = /^\/api\/sessions\/([^/]+)\/files\/(list|content|open|access)$/.exec(url.pathname);
+    const cwdMatch = /^\/api\/files\/(list|content|find|changes|diff)$/.exec(url.pathname);
+    if (cwdMatch) {
+      if (req.method !== "GET") { res.setHeader("Allow", "GET"); throw new RequestError(405, "GET required"); }
+      if (lan) throw new RequestError(403, "Working-directory file browsing is local only");
+      const cwd = url.searchParams.get("cwd") ?? "";
+      const path = url.searchParams.get("path") ?? "";
+      if (!cwd || !isAbsolute(cwd) || cwd.includes("\0")) throw new ControlError("invalid", "A working directory is required");
+      if (path.includes("\0")) throw new ControlError("invalid", "Invalid file path");
+      // diff 的目标可能已删除，范围检查在 readGitDiff 内完成。
+      if (cwdMatch[1] === "changes") { json(res, await listGitChanges(cwd, true)); return true; }
+      if (cwdMatch[1] === "diff") { json(res, await readGitDiff(cwd, path, url.searchParams.get("context"), true)); return true; }
+      let base: string, target: string;
+      try {
+        base = await realpath(cwd);
+        target = await realpath(resolve(cwd, path || "."));
+      } catch { throw new ControlError("not_found", "File or directory not found"); }
+      if (!insideDirectory(target, base)) throw new RequestError(403, "Path is outside the selected working directory");
+      if (cwdMatch[1] === "find") {
+        json(res, await this.fileBrowser.search(cwd, url.searchParams.get("q") ?? ""));
+      } else if (cwdMatch[1] === "list") {
+        const listing = await this.fileBrowser.list(cwd, target);
+        const entries = [];
+        for (const entry of listing.entries) {
+          let resolved: string;
+          try { resolved = await realpath(entry.path); } catch { continue; }
+          if (insideDirectory(resolved, base)) entries.push(entry);
+        }
+        json(res, { ...listing, entries });
+      } else {
+        const rawOffset = url.searchParams.get("offset");
+        const offset = rawOffset === null ? 0 : Number(rawOffset);
+        const content = await this.fileBrowser.content(cwd, target, offset);
+        if (!insideDirectory(content.path, base)) throw new RequestError(403, "Path is outside the selected working directory");
+        json(res, content);
+      }
+      return true;
+    }
+    const match = /^\/api\/sessions\/([^/]+)\/files\/(list|content|search|open|access|changes|diff)$/.exec(url.pathname);
     if (!match) return false;
     const id = decodeURIComponent(match[1]!);
     const operation = match[2]!;
@@ -666,7 +708,8 @@ export class HubHttpServer {
       if ([405, 501].includes(forwarded.status) || forwarded.status === 404 && error === "not found") {
         throw new PeerUnavailable("Peer does not support session file browsing. Upgrade the peer hub.", 501);
       }
-      const peerBody = forwarded.body && typeof forwarded.body === "object" && !Array.isArray(forwarded.body)
+      const gitOperation = operation === "changes" || operation === "diff";
+      const peerBody = !gitOperation && forwarded.body && typeof forwarded.body === "object" && !Array.isArray(forwarded.body)
         ? { ...forwarded.body as Record<string, unknown>, openAllowed: false } : forwarded.body;
       this.writePeerResponse(res, { ...forwarded, body: peerBody });
       return true;
@@ -676,6 +719,18 @@ export class HubHttpServer {
     const cwd = session.cwd ?? "";
     if (operation === "list") {
       json(res, { ...await this.fileBrowser.list(cwd, path), openAllowed: !lan && isLoopback(req.socket.remoteAddress) });
+      return true;
+    }
+    if (operation === "search") {
+      json(res, await this.fileBrowser.search(cwd && path ? resolve(cwd, path) : cwd, url.searchParams.get("q") ?? ""));
+      return true;
+    }
+    if (operation === "changes") {
+      json(res, await listGitChanges(cwd));
+      return true;
+    }
+    if (operation === "diff") {
+      json(res, await readGitDiff(cwd, path, url.searchParams.get("context")));
       return true;
     }
     const rawOffset = url.searchParams.get("offset");

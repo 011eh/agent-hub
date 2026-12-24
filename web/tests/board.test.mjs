@@ -167,3 +167,104 @@ test("board routing, keyboard, attention, paging, search and shared unread state
   await expect(page).toHaveURL(base + "#/board");
   assert.deepEqual(errors, []);
 });
+
+test("older attention is listed on request and its chip reveals a paged-out card", { timeout: 30000 }, async t => {
+  const store = new HubStore(":memory:", []);
+  const server = new HubHttpServer(store, { machine: "test", port: 0, database: ":memory:", ringSize: 100,
+    fake: false, sources: {}, peers: [], webRoot: resolve("dist") });
+  t.after(async () => { await server.close(); store.close(); });
+  const session = (id, hours, extra = {}) => {
+    const at = new Date(Date.now() - hours * 3600_000).toISOString();
+    return { machine: "test", kind: "codex", sessionId: "test:codex:" + id, nativeId: id, title: id, cwd: "D:/project",
+      status: "idle", updatedAt: at, lastPromptAt: at, capabilities: { status: true, control: false, liveDelta: false }, ...extra };
+  };
+  for (let i = 0; i < 14; i++) store.upsertSession(session("task-" + i, i / 60));
+  store.upsertSession(session("results", 30));
+  store.setUncollectedCodexResults("test:codex:results", [{ job: "job", code: 0, finished: Date.now() - 30 * 3600_000 }]);
+  store.upsertSession(session("failed", 2, { status: "error" }));
+  const { port } = await server.listen();
+  const browser = await chromium.launch({ channel: process.env.HUB_BROWSER_CHANNEL || "msedge", headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ locale: "en-US", reducedMotion: "reduce", viewport: { width: 1440, height: 900 } });
+  await page.goto(`http://127.0.0.1:${port}/#/board`);
+  await page.locator(".board-scope button").last().click();
+  const chips = page.locator(".board-attention button:not(.board-older)");
+  const older = page.locator(".board-older");
+  const results = page.locator('[data-card-id="test:codex:results"]');
+  await expect(older).toHaveText("1 older");
+  await expect(chips).toHaveCount(1);
+  await expect(results).toHaveCount(0);
+  await older.click();
+  await expect(chips.locator("span:not(.status-dot)")).toHaveText(["failed", "results"]);
+  await chips.last().click();
+  await expect(results).toBeFocused();
+  await expect(results).toBeInViewport();
+  await older.click();
+  await expect(chips).toHaveCount(1);
+});
+
+test("needs-you chips stay on one line and the rest open from a keyboard accessible +N list", { timeout: 60000 }, async t => {
+  const store = new HubStore(":memory:", []);
+  const server = new HubHttpServer(store, { machine: "test", port: 0, database: ":memory:", ringSize: 100,
+    fake: false, sources: {}, peers: [], webRoot: resolve("dist") });
+  t.after(async () => { await server.close(); store.close(); });
+  const add = (id, minutes, extra) => {
+    const at = new Date(Date.now() - minutes * 60_000).toISOString();
+    store.upsertSession({ machine: "test", kind: "codex", sessionId: "test:codex:" + id, nativeId: id, title: id, cwd: "D:/project",
+      status: "error", updatedAt: at, lastPromptAt: at, capabilities: { status: true, control: false, liveDelta: false }, ...extra });
+  };
+  const names = Array.from({ length: 12 }, (_, i) => "failed-session-" + i);
+  names.forEach((name, i) => add(name, i + 1));
+  add("old-failure", 30 * 60);
+  const { port } = await server.listen();
+  const browser = await chromium.launch({ channel: process.env.HUB_BROWSER_CHANNEL || "msedge", headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ locale: "en-US", reducedMotion: "reduce", viewport: { width: 1440, height: 900 } });
+  await page.goto(`http://127.0.0.1:${port}/#/board`);
+  await page.locator(".board-scope button").last().click();
+  const row = page.locator(".board-attention-row");
+  const shown = row.locator("button[data-chip]:not(.is-overflow)");
+  const more = page.locator(".board-attention-more");
+  const older = page.locator(".board-older");
+  const menu = page.getByRole("menu", { name: "Needs you" });
+  const items = menu.getByRole("menuitem");
+  // Every visible control sits inside the row and on the same line.
+  const oneLine = () => row.evaluate(node => {
+    const bounds = node.getBoundingClientRect();
+    const boxes = [...node.children].filter(child => getComputedStyle(child).visibility !== "hidden").map(child => child.getBoundingClientRect());
+    const middle = box => (box.top + box.bottom) / 2;
+    return boxes.every(box => box.left >= bounds.left - .5 && box.right <= bounds.right + .5 && Math.abs(middle(box) - middle(boxes[0])) < 2);
+  });
+  for (const width of [1440, 720, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect.poll(oneLine, String(width)).toBe(true);
+    await expect.poll(async () => await shown.count() + Number((await more.textContent()).slice(1)), String(width)).toBe(12);
+    await expect(older).toBeInViewport({ ratio: 1 });
+  }
+  // The visible chips and the list together keep the urgency order.
+  const listed = async () => {
+    await more.click();
+    const all = [...await shown.locator("span:not(.status-dot)").allTextContents(), ...await items.locator("span:not(.status-dot)").allTextContents()];
+    await page.keyboard.press("Escape");
+    return all;
+  };
+  assert.deepEqual(await listed(), names);
+  await more.press("Enter");
+  await expect(items.first()).toBeFocused();
+  await expect(menu).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("ArrowUp");
+  await expect(items.last()).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(more).toBeFocused();
+  await more.press("Enter");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await expect(menu).toHaveCount(0);
+  await expect(page.locator('[data-card-id="test:codex:failed-session-11"]')).toBeFocused();
+  await older.click();
+  await more.click();
+  await expect(items.last()).toContainText("old-failure");
+});

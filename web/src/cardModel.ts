@@ -19,6 +19,8 @@ export interface CardModel {
   runningChildren: SessionMeta[];
   childApproval?: SessionMeta;
   childError?: SessionMeta;
+  /** When the event behind `attention` happened: the newest approval request, failure or result. */
+  attentionAt?: number;
   quietSeconds?: number;
   queuedCount: number;
   local: boolean;
@@ -54,10 +56,30 @@ function cardState(session: SessionMeta, children: ChildrenMap, machine?: Machin
 }
 
 /** Work in flight or waiting on a decision. The board shows it regardless of its page size.
- *  Finished failures and stalled leftovers are history: they page like any other card, and the
- *  failures stay reachable from "Needs you". */
+ *  Finished failures, uncollected results and stalled leftovers are history: they page like any other
+ *  card, and failures and results stay reachable from "Needs you". */
 export const isLiveCard = (card: CardModel) => card.state === "running" || card.state === "delegating" || card.state === "waiting" ||
-  (!!card.attention && card.attention !== "error" && card.attention !== "child-error");
+  card.attention === "approval" || card.attention === "child-approval";
+
+const newest = (times: number[]) => {
+  const known = times.filter(Number.isFinite);
+  return known.length ? Math.max(...known) : undefined;
+};
+const approvalAt = (session: SessionMeta) => newest((session.pendingApprovals ?? []).map(request => Date.parse(request.at))) ??
+  newest([Date.parse(session.updatedAt ?? "")]);
+const errorAt = (session: SessionMeta) => newest([Date.parse((session.lastTurnMarker === "error" && session.lastTurnMarkerAt) || session.updatedAt || "")]);
+
+function attentionTime(attention: CardModel["attention"], session: SessionMeta, descendants: readonly SessionMeta[]) {
+  const latest = (match: (child: SessionMeta) => boolean, time: (child: SessionMeta) => number | undefined) =>
+    newest(descendants.filter(child => !child.stale && match(child)).map(child => time(child) ?? NaN));
+  switch (attention) {
+    case "approval": return approvalAt(session);
+    case "error": return errorAt(session);
+    case "child-approval": return latest(waiting, approvalAt);
+    case "child-error": return latest(child => child.status === "error", errorAt);
+    case "results-ready": return newest((session.uncollectedCodexResults ?? []).map(result => result.finished));
+  }
+}
 
 export function matchesCardStatus(state: CardState, unread: boolean, status: CardInput["status"], attention?: CardModel["attention"], runningWork = false) {
   if (status === "error") return state === "error" || attention === "child-error";
@@ -119,6 +141,7 @@ export function buildCards(input: CardInput): CardModel[] {
         runningChildren,
         childApproval,
         childError,
+        attentionAt: attentionTime(attention, session, descendants),
         quietSeconds: state === "running" ? quietSeconds(session, now) : undefined,
         queuedCount: queued.get(id) ?? 0,
         local: input.isLocal(name),
@@ -171,8 +194,18 @@ export function countCards(cards: readonly CardModel[]) {
   return counts;
 }
 
+const urgency = { approval: 0, "child-approval": 1, error: 2, "child-error": 2, "results-ready": 3 } as const;
+const ATTENTION_EXPIRY_MS = 24 * 3600_000;
+
+/** Most urgent first, newest first within a group. */
 export function needsYou(cards: readonly CardModel[]): CardModel[] {
-  return cards.filter(card => card.attention);
+  return cards.filter(card => card.attention)
+    .sort((a, b) => urgency[a.attention!] - urgency[b.attention!] || (b.attentionAt ?? 0) - (a.attentionAt ?? 0));
+}
+
+/** Failures and results older than a day are only listed on request. Approvals never expire. */
+export function isOldAttention({ attention, attentionAt }: CardModel, now: number): boolean {
+  return !!attention && urgency[attention] >= urgency.error && attentionAt !== undefined && now - attentionAt > ATTENTION_EXPIRY_MS;
 }
 
 export function orderWithFreeze(previous: readonly string[], next: readonly CardModel[], frozen: boolean): CardModel[] {

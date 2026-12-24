@@ -366,7 +366,8 @@ export interface ComposerCommand {
 }
 export interface ComposerModel { id: string; label: string; efforts?: string[]; defaultEffort?: string }
 export interface ComposerConfiguration { defaults: ControlSettings; effective: ControlSettings }
-export type SessionAction = "compact" | "review" | "fork" | "rename" | "undo" | "rewind";
+export type SessionAction = "compact" | "review" | "fork" | "rename" | "undo" | "rewind" | "goal";
+export interface SessionGoal { objective: string; status: string }
 /** Claude `rewind_files` control response: a dry run lists the files a rewind would restore or delete. */
 export interface RewindFilesResult {
   canRewind: boolean;
@@ -384,6 +385,8 @@ export interface ControlStartRequest extends ControlSettings {
   cwd: string;
   prompt: string;
   items?: InputItem[];
+  /** The session has no other name: ask the source to generate one from the first prompt. */
+  generateTitle?: boolean;
 }
 
 /** Outcome of one turn started through SourceControl. */
@@ -466,7 +469,7 @@ export interface SourceControl {
   /** Effective read-only defaults used by the composer before a turn starts. */
   defaults?(cwd?: string, nativeId?: string): Promise<ControlSettings>;
   /** Model the agent uses when no model is configured, for display only. */
-  action?(nativeId: string, action: SessionAction, args?: unknown): Promise<{ nativeId?: string; rewind?: RewindFilesResult; done?: Promise<TurnResult> }>;
+  action?(nativeId: string, action: SessionAction, args?: unknown): Promise<{ nativeId?: string; rewind?: RewindFilesResult; done?: Promise<TurnResult>; goal?: SessionGoal | null }>;
   /** Applies control-driver settings that can change at runtime. */
   configure?(settings: { idleMinutes: number }): void;
   stop?(): Promise<void>;

@@ -1,5 +1,5 @@
 import { ControlError, isApprovalPolicy, isSandboxMode } from "../../model/index.ts";
-import type { ApprovalAnswers, ApprovalDecision, ApprovalPolicy, ComposerCommand, ComposerModel, ControlStartRequest, ForwardedInput, InputAdmission, InputItem, InputPromotion, PendingApproval, SandboxMode, SessionAction, SessionMeta, SourceControl, TerminalState, TurnHandle, TurnPolicy, TurnResult } from "../../model/index.ts";
+import type { ApprovalAnswers, ApprovalDecision, ApprovalPolicy, ComposerCommand, ComposerModel, ControlStartRequest, ForwardedInput, InputAdmission, InputItem, InputPromotion, PendingApproval, SessionGoal,SandboxMode, SessionAction, SessionMeta, SourceControl, TerminalState, TurnHandle, TurnPolicy, TurnResult } from "../../model/index.ts";
 import { approvalQuestions } from "../../model/questions.ts";
 import { randomUUID } from "node:crypto";
 import { CodexObserver } from "./observer.ts";
@@ -212,13 +212,37 @@ export class CodexControl implements SourceControl {
     try { return await this.defaultSettings({ model: null, effort: null, approvalPolicy: null, sandbox: null }, cwd, undefined, false); }
     catch { return {}; }
   }
-  async action(nativeId: string, action: SessionAction, args?: unknown): Promise<{ nativeId?: string; done?: Promise<TurnResult> }> {
+  private async refuseTerminal(nativeId: string): Promise<void> {
+    const terminal = this.owns(nativeId) ? undefined : await this.refreshTerminal?.(nativeId);
+    if (terminal?.state === "open") throw new ControlError("terminal_open", "Terminal still holds this session");
+  }
+  /** Goal commands also apply while a turn is running: an active goal keeps starting turns until it is paused. */
+  private async goal(nativeId: string, args: unknown): Promise<{ goal?: SessionGoal | null }> {
+    const observer = this.session(nativeId);
+    const text = typeof args === "string" ? args.trim() : "";
+    const command = text.toLowerCase();
+    if (!text) {
+      const goal = object((await this.rpc("thread/goal/get", { threadId: nativeId })).goal);
+      return { goal: string(goal.objective) ? { objective: string(goal.objective), status: string(goal.status) } : null };
+    }
+    await this.refuseTerminal(nativeId);
+    if (command === "clear") await this.rpc("thread/goal/clear", { threadId: nativeId });
+    else if (command === "pause") await this.rpc("thread/goal/set", { threadId: nativeId, status: "paused" });
+    else {
+      // Codex starts the goal's turns itself, so this connection has to hold the thread to receive their approvals.
+      if (!observer.attached(nativeId)) await this.rpc("thread/resume", this.resumeParams(nativeId, this.threadPolicies.get(nativeId) ?? {}));
+      observer.attachControlThread(nativeId);
+      await this.rpc("thread/goal/set", { threadId: nativeId, status: "active", ...(command === "resume" ? {} : { objective: text }) });
+    }
+    return {};
+  }
+  async action(nativeId: string, action: SessionAction, args?: unknown): Promise<{ nativeId?: string; done?: Promise<TurnResult>; goal?: SessionGoal | null }> {
+    if (action === "goal") return this.goal(nativeId, args);
     const observer = this.session(nativeId);
     if (this.startingActions.has(nativeId) || this.running.has(nativeId) || this.turnIds.has(nativeId) || observer.busy(nativeId)) throw new ControlError("busy", "Codex turn is already running");
     this.startingActions.add(nativeId);
     try {
-      const terminal = this.owns(nativeId) ? undefined : await this.refreshTerminal?.(nativeId);
-      if (terminal?.state === "open") throw new ControlError("terminal_open", "Terminal still holds this session");
+      await this.refuseTerminal(nativeId);
       if (!observer.attached(nativeId)) {
         const thread = object((await this.rpc("thread/resume", this.resumeParams(nativeId, this.threadPolicies.get(nativeId) ?? {}))).thread);
         if (object(thread.status).type === "active") throw new ControlError("busy", "Codex turn is already running");

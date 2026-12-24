@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useMemo, useRef } from "react";
 import { KindIcon } from "./brandIcons";
 import type { CardModel } from "./cardModel";
-import { currentReply, derivePreview, replySummary, useCardPreviews, type CardPreview } from "./cardPreview";
+import { currentReply, derivePreview, isCollectPrompt, replySummary, useCardPreviews, type CardPreview } from "./cardPreview";
 import { BoardCodexResults } from "./CodexResultsNotice";
 import { ContextRing, Markdown, StatusDot } from "./components";
 import { api, useCatalog } from "./data";
@@ -9,7 +9,7 @@ import { isActiveDescendant } from "./delegatedActivity";
 import { Icon } from "./icons";
 import { MachineBadge } from "./MachineBadge";
 import type { HubEvent, Page } from "./model";
-import { CardApprovals, CardIndicator, CardRecovery, cardStatusLabel, childErrorSummary, handleApprovalKey, TurnElapsed } from "./SessionCard";
+import { ActionText, CardApprovals, CardIndicator, CardRecovery, cardStatusLabel, childErrorSummary, CollectTag, handleApprovalKey, TurnElapsed } from "./SessionCard";
 import { formatDuration } from "./SessionDetails";
 import { controlText, detailText, locale, statusText, subsessionCount, text } from "./strings";
 import { exactTime } from "./utils";
@@ -17,10 +17,10 @@ import "./boardPanel.css";
 
 const copy = locale === "zh" ? {
   full: "打开完整对话", maximize: "最大化", restore: "还原大小", close: "关闭",
-  prompt: "最近提示", asked: "提问于", reply: "最终回复", latest: "最近回复",
+  prompt: "最近提示", asked: "提问于", reply: "最终回复", latest: "最近回复", actions: "最近操作",
 } : {
   full: "Open full conversation", maximize: "Maximize", restore: "Restore size", close: "Close",
-  prompt: "Latest prompt", asked: "Asked at", reply: "Final reply", latest: "Latest reply",
+  prompt: "Latest prompt", asked: "Asked at", reply: "Final reply", latest: "Latest reply", actions: "Recent actions",
 };
 
 interface BoardPanelProps {
@@ -120,7 +120,8 @@ function PanelChildren({ card, previews, onOpen }: Pick<BoardPanelProps, "card" 
         title={title} onClick={() => onOpen(child.sessionId)}>
         <StatusDot status={child.status} stale={child.stale} />
         <strong>{title}</strong>
-        <span className={"sc-line" + (active ? " sc-mono" : "")} data-error={failed} title={summary}>{summary || statusText[child.status]}</span>
+        {active && summary ? <ActionText value={summary} />
+          : <span className={"sc-line" + (active ? " sc-mono" : "")} data-error={failed} title={summary}>{summary || statusText[child.status]}</span>}
         <Icon name="chevronRight" />
       </button>;
     })}
@@ -139,6 +140,8 @@ export function BoardPanel({ card, previews, anchor, maximized, onMaximize, onCl
   const now = Date.now();
   const model = session.details?.model;
   const resizeLabel = maximized ? copy.restore : copy.maximize;
+  // The recovery block above already shows the last two.
+  const actions = (state === "stalled" || state === "error" ? preview?.recent.slice(0, -2) : preview?.recent) ?? [];
   const approvals = state !== "offline" && (state === "waiting" || card.childApproval);
   return <div className="board-panel-layer" onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
     <section ref={panel} className="board-panel" role="dialog" aria-modal="false" aria-labelledby={titleId}
@@ -149,9 +152,9 @@ export function BoardPanel({ card, previews, anchor, maximized, onMaximize, onCl
         <CardIndicator card={card} />
         <h2 id={titleId} title={title}>{title}</h2>
         <button type="button" className="header-icon-button board-panel-open" aria-label={copy.full} title={copy.full}
-          onClick={() => onOpen(card.id)}><Icon name="list" /><span>{copy.full}</span></button>
+          onClick={() => onOpen(card.id)}><Icon name="conversation" /><span>{copy.full}</span></button>
         <button type="button" className="header-icon-button" aria-label={resizeLabel} title={`${resizeLabel} (M)`}
-          aria-pressed={maximized} onClick={onMaximize}><Icon name={maximized ? "copy" : "stop"} /></button>
+          aria-pressed={maximized} onClick={onMaximize}><Icon name={maximized ? "minimize" : "expand"} /></button>
         <button type="button" className="header-icon-button" aria-label={copy.close} title={copy.close} onClick={onClose}>
           <Icon name="x" size={16} />
         </button>
@@ -177,10 +180,19 @@ export function BoardPanel({ card, previews, anchor, maximized, onMaximize, onCl
             <CardApprovals card={card} expanded onOpen={onOpen} />
           </section>}
           {state !== "offline" && !!session.uncollectedCodexResults?.length && <BoardCodexResults key={card.id} session={session} />}
-          {prompt && <section><h3>{copy.prompt}</h3><p>{prompt}</p></section>}
+          {prompt && <section><h3>{copy.prompt}</h3><p>{isCollectPrompt(prompt) ? <CollectTag /> : prompt}</p></section>}
           {reply && <section>
             <h3>{session.lastTurnMarker === "completed" ? copy.reply : copy.latest}</h3>
             <div className="board-panel-reply"><Markdown value={reply} /></div>
+          </section>}
+          {actions.length > 0 && <section>
+            <h3>{copy.actions}</h3>
+            <ol className="board-panel-actions">
+              {actions.map(({ at, text }, index) => <li key={index}>
+                {at && <time dateTime={at}>{exactTime(at, now)}</time>}
+                <ActionText value={text} />
+              </li>)}
+            </ol>
           </section>}
           {card.children.length > 0 && <PanelChildren card={card} previews={previews} onOpen={onOpen} />}
         </div>

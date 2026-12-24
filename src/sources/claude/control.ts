@@ -210,7 +210,13 @@ export class ClaudeControl implements SourceControl {
     const session: Session = { id: randomUUID(), request: { ...request }, busy: false, interrupted: false, approvals: new Map(), backgroundTasks: new Map(), taskCalls: new Map(), buffer: "", stderr: "" };
     this.sessions.set(session.id, session);
     this.started.set(session.id, session.request);
-    try { return await this.begin(session, request.prompt, false); }
+    try {
+      const handle = await this.begin(session, request.prompt, false);
+      // `claude -p` never titles a session by itself; `persist` writes the ai-title record the source already reads.
+      const description = request.prompt?.trim().slice(0, 2000);
+      if (request.generateTitle && description) void this.control(session, { subtype: "generate_session_title", description, persist: true }).catch(() => {});
+      return handle;
+    }
     catch (error) { if (session.child) await terminate(session.child); this.sessions.delete(session.id); this.started.delete(session.id); throw error; }
   }
   async send(nativeId: string, text: string, policy: TurnPolicy = {}): Promise<TurnHandle> {
@@ -694,6 +700,8 @@ export class ClaudeControl implements SourceControl {
     const mainTurn = message.type === "system" && message.subtype === "init" || !message.parent_tool_use_id &&
       (message.type === "assistant" || message.type === "stream_event" && object(message.event).type === "message_start");
     if (mainTurn) clearTimeout(session.inputResultTimer);
+    // Long turns consume quota before their result, so output refreshes the limits too.
+    if (message.type === "assistant") this.refreshLimits(session);
     if (mainTurn && !session.busy && !session.autonomous) {
       clearTimeout(session.idleTimer);
       session.autonomous = true; session.interrupted = false;
@@ -758,7 +766,7 @@ export class ClaudeControl implements SourceControl {
     } else if (message.type === "result") {
       const model = session.effective?.model ?? undefined, window = resultContextWindow(message, model);
       if (window || model) this.options.usage?.(session.id, { ...(model ? { model } : {}), ...(window ? { contextWindow: window } : {}) });
-      this.refreshLimits(session);
+      this.refreshLimits(session, true);
       let result = claudeTurnResult(message, session.interrupted);
       let ids = Array.isArray(message.user_message_uuids) ? message.user_message_uuids.filter((id): id is string => typeof id === "string") : undefined;
       let lastId = string(message.user_message_uuid);
@@ -839,8 +847,8 @@ export class ClaudeControl implements SourceControl {
     if (message.subtype === "informational") this.options.hookReply?.(session.id, reply, id && input ? { uuid: id, content: input.content } : undefined);
   }
   private limitsRequestedAt = 0;
-  private refreshLimits(session: Session): void {
-    if (session.request.profile === "deepseek" || !this.options.limits || !session.child || Date.now() - this.limitsRequestedAt < 60_000) return;
+  private refreshLimits(session: Session, turnEnded = false): void {
+    if (session.request.profile === "deepseek" || !this.options.limits || !session.child || !turnEnded && Date.now() - this.limitsRequestedAt < 5_000) return;
     this.limitsRequestedAt = Date.now();
     // Older CLIs reject the request; the statusline report remains their only source.
     void this.control(session, { subtype: "get_usage" }, 10_000).then(response => {

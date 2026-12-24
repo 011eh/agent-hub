@@ -11,7 +11,9 @@ export const continuationPrompt = "The previous run was interrupted by a transie
 export const jobStates: JobState[] = ["queued", "running", "completed", "failed", "cancelled"];
 const kinds: string[] = ["codex", "claude", "agy"];
 const optionalText = ["parentSessionId", "tag", "clientRequestId"] as const;
-export const codexActions: SessionAction[] = ["compact", "review", "fork", "rename", "undo"];
+export const codexActions: SessionAction[] = ["compact", "review", "fork", "rename", "undo", "goal"];
+/** The Codex TUI answers `/init` by sending a prompt; app-server has no method for it. */
+export const codexInitPrompt = "Generate a file named AGENTS.md that serves as a contributor guide for this repository. Inspect the repository first, then describe its structure, the build, test and development commands, coding style, testing and commit conventions. Keep it concise and specific to this repository. If AGENTS.md already exists, do not overwrite it; say so instead.";
 const nonempty = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 
 type JobAction = { action: SessionAction; actionArgs?: unknown };
@@ -24,7 +26,7 @@ function slashAction(kind: string, prompt: string, items?: InputItem[]): JobActi
   if (!codexActions.includes(action)) return undefined;
   const args = match[2]?.trim();
   if (action === "rename" && !args) throw new ControlError("invalid", "rename requires a name");
-  if (args && action !== "rename" && action !== "review") throw new ControlError("invalid", `/${action} takes no arguments`);
+  if (args && action !== "rename" && action !== "review" && action !== "goal") throw new ControlError("invalid", `/${action} takes no arguments`);
   return { action, actionArgs: args };
 }
 
@@ -103,6 +105,8 @@ export class JobRunner {
   private immediateJobs = new Set<Job>();
   private closing = new Map<string, Promise<void>>();
   private interruptions = new Map<string, Promise<void>>();
+  /** 被父会话自己的插话指令取代的任务；取消时不再回报给它。 */
+  private superseded = new Set<string>();
   private rejectedExternalInputs = new Map<string, string | undefined>();
   private externalSettings = new Map<string, TurnPolicy>();
   private externalEffectiveSettings = new Map<string, TurnPolicy>();
@@ -268,7 +272,7 @@ export class JobRunner {
     if (kind === "agy" && (body.model !== undefined || body.effort !== undefined || items?.length)) throw new ControlError("invalid", "agy does not support model, effort or items");
     if (!sessionId && kind !== "agy") this.control(kind);
     const job: Job = {
-      id: randomUUID(), kind: kind as JobKind, state: "queued", prompt: body.prompt,
+      id: randomUUID(), kind: kind as JobKind, state: "queued", prompt: kind === "codex" && !items?.length && /^\s*\/init\s*$/i.test(body.prompt) ? codexInitPrompt : body.prompt,
       cwd: sessionId ? undefined : body.cwd as string, sessionId, attempts: 0, createdAt: new Date().toISOString(),
       ...(reportForJobId ? { reportForJobId } : {}),
     };
@@ -319,6 +323,9 @@ export class JobRunner {
     const job = this.dispatch(input, !immediate, action);
     if (!immediate) return job;
     const target = job.sessionId!;
+    const replaced = job.parentSessionId ? this.list("running", Number.MAX_SAFE_INTEGER)
+      .filter(other => other.sessionId === target && other.parentSessionId === job.parentSessionId).map(other => other.id) : [];
+    for (const id of replaced) this.superseded.add(id);
     this.immediateJobs.add(job);
     try {
       await this.withdrawDeferredInputs(target);
@@ -342,6 +349,9 @@ export class JobRunner {
         !sessionBusy(this.store.sessions.get(target)) &&
         ![...this.active.values()].some(active => active.sessionIds.has(target) && active.turnRunning);
       if (!finished) {
+        for (const id of replaced) this.superseded.delete(id);
+        // 调用方已从本次调用拿到错误，撤销的新任务无需再回报。
+        this.superseded.add(job.id);
         if (this.get(job.id).state === "queued") this.cancelQueued(this.get(job.id));
         throw error;
       }
@@ -1329,7 +1339,10 @@ export class JobRunner {
   private finish(job: Job, state: JobState, exitCode: number, error?: string, members?: Job[]): void {
     Object.assign(job, { state, exitCode, endedAt: new Date().toISOString(), error, retry: undefined });
     const completedMembers = members ?? this.active.get(job.id)?.mergedJobs ?? [];
-    for (const finished of [job, ...completedMembers]) this.store.adoptParent(finished);
+    for (const finished of [job, ...completedMembers]) {
+      this.store.adoptParent(finished);
+      if (this.superseded.delete(finished.id) && state === "cancelled") finished.parentReportState = "handled";
+    }
     if (job.parentSessionId && state === "cancelled" && job.endedAt && this.store.parentCancelledJob(job.id, job.parentSessionId, job.endedAt)) {
       job.parentReportState = "handled";
     } else if (job.parentSessionId && !job.reportForJobId && !job.parentReportState) job.parentReportState = "pending";
@@ -1455,7 +1468,7 @@ export class JobRunner {
           : nativeId && job.kind !== "agy"
           ? await this.control(job.kind).send(nativeId, continuing ? continuationPrompt : active.mergedPrompt ?? job.prompt, ...this.turnPolicy(job, active))
           : await driver.start({ cwd: job.cwd!, prompt: job.prompt, model: job.model, effort: job.effort,
-            ...(job.items ? { items: job.items } : {}), ...(job.permissionMode ? { permissionMode: job.permissionMode } : {}),
+            ...(job.items ? { items: job.items } : {}), ...(job.tag?.trim() ? {} : { generateTitle: true }), ...(job.permissionMode ? { permissionMode: job.permissionMode } : {}),
             ...(job.profile ? { profile: job.profile } : {}),
             ...(job.approvalPolicy !== undefined ? { approvalPolicy: job.approvalPolicy } : {}),
             ...(job.sandbox !== undefined ? { sandbox: job.sandbox } : {}) });

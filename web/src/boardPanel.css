@@ -114,6 +114,9 @@
 .board-panel-recovery .sc-problem { display: block; white-space: pre-wrap; }
 .board-panel-recovery .sc-warning { white-space: normal; }
 .board-panel-recovery .sc-buttons { flex-wrap: wrap; }
+.board-panel-actions { margin: 0; padding: 0; list-style: none; }
+.board-panel-actions li { display: flex; align-items: baseline; gap: var(--space-3); min-width: 0; padding-block: 1px; }
+.board-panel-actions time { flex: none; color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
 .board-panel-child {
   display: flex;
   align-items: center;

@@ -42,10 +42,47 @@ export function replySummary(reply: string) {
   return singleLine(plainReply(reply).trim().split(/\r?\n/, 1)[0], 160);
 }
 
+/** A follow-up the hub wrote itself (src/core/codex-results.ts); cards label it instead of quoting it as the user's words. */
+export function isCollectPrompt(prompt: string | undefined): boolean {
+  return !!prompt?.trimStart().startsWith("The following delegated jobs finished and their results remain uncollected");
+}
+
+// A quoted argument counts as one path only when it starts like one and carries no flags; otherwise its words are read.
+const pathToken = /(["'])(?=[a-z]:[\\/]|[\\/~.])(?:(?! -)(?!\1)[^])+\1|[^\s"'`;|&<>(),=]+/gi;
+const absolutePath = /^(?:[a-z]:[\\/]|[\\/~])/i;
+const fileName = /[\\/][^\\/]*\.\w{1,8}(?::\d+)*$/;
+
+/** Splits an action line around a path, so the card can shorten what precedes the file name and keep the name. */
+export function splitActionPath(text: string): { lead: string; directory: string; name: string; rest?: string } | undefined {
+  // toolAction joins the tool name and its target with two spaces; singleLine leaves no other double space.
+  const separator = text.indexOf("  ");
+  const start = separator < 0 ? 0 : separator + 2;
+  const target = text.slice(start);
+  const cutOf = (path: string) => Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  const split = (from: number, to: number) => {
+    const path = target.slice(from, to);
+    const cut = cutOf(path);
+    const rest = target.slice(to);
+    return { lead: text.slice(0, start), directory: target.slice(0, from + cut), name: path.slice(cut), ...(rest ? { rest } : {}) };
+  };
+  // A target that is one absolute file path may contain unquoted spaces.
+  if (absolutePath.test(target) && !/ -/.test(target) && fileName.test(target) && cutOf(target) > 0) return split(0, target.length);
+  const paths = [...target.matchAll(pathToken)].map(match => {
+    const quote = match[1] ? 1 : 0;
+    const from = match.index + quote, to = match.index + match[0].length - quote;
+    return { from, to, path: target.slice(from, to) };
+  }).filter(({ path }) => cutOf(path) > 0 && cutOf(path) < path.length - 1);
+  const found = paths.findLast(({ path }) => fileName.test(path)) ??
+    paths.findLast(({ path, to }) => to === target.length || absolutePath.test(path));
+  return found && split(found.from, found.to);
+}
 function toolAction(event: Extract<HubEvent, { type: "tool_call" }>): string {
   const block: ToolCall = { ...event, key: event.callId, k: "tool", status: "running", output: "" };
   const kind = toolKind(block.name);
-  const target = kind === "command" ? toolCommand(block) :
+  // Shell and agent calls often say what they are for; elsewhere "description" can be a payload.
+  const input = block.input as { description?: unknown } | undefined;
+  const description = (kind === "command" || kind === "agent") && typeof input?.description === "string" ? input.description.trim() : "";
+  const target = description ? description : kind === "command" ? toolCommand(block) :
     (kind === "search" && toolQualifier(block)) || toolPath(block) || block.title || "";
   const name = singleLine(event.name ?? "");
   const detail = singleLine(target);

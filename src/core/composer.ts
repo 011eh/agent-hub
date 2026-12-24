@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { ControlError, isApprovalPolicy, isSandboxMode, type ComposerCommand, type ComposerConfiguration, type ComposerModel, type ControlSettings, type RewindFilesResult, type SessionAction, type SessionMeta } from "../model/index.ts";
+import { ControlError, isApprovalPolicy, isSandboxMode, type ComposerCommand, type ComposerConfiguration, type ComposerModel, type ControlSettings, type RewindFilesResult, type SessionAction, type SessionGoal, type SessionMeta } from "../model/index.ts";
 import type { HubStore } from "./store.ts";
 import { codexActions, type JobRunner } from "./jobs.ts";
 import { imageMime } from "./inputs.ts";
@@ -11,7 +11,7 @@ import { pickFolder, type FolderPicker } from "./folder-dialog.ts";
 
 export interface Upload { id: string; name: string; path: string; size: number; mime: string; image: boolean }
 const skipped = new Set([".git", "node_modules", "dist", "build", "target", "out", ".idea"]);
-const actions: SessionAction[] = ["compact", "review", "fork", "rename", "undo", "rewind"];
+const actions: SessionAction[] = ["compact", "review", "fork", "rename", "undo", "rewind", "goal"];
 const directoryLimit = 500;
 
 function outside(path: string, cwd: string): boolean {
@@ -222,6 +222,7 @@ export class ComposerService {
     let source: ComposerCommand[] = [];
     try { source = await control.commands?.(cwd || process.cwd(), session?.nativeId) ?? []; }
     catch (error) { if (!(error instanceof ControlError) || error.code !== "unavailable") throw error; }
+    if (kind === "codex") source = [{ name: "init", description: "Create an AGENTS.md contributor guide", group: "command", source: "builtin" }, ...source.filter(command => command.name !== "init")];
     const hubNames = new Set(hub.map(command => command.name));
     return [...hub, ...source.filter(command => !hubNames.has(command.name))];
   }
@@ -250,7 +251,7 @@ export class ComposerService {
     for (const [key, value] of Object.entries(session?.controlSettings ?? {})) Object.assign(effective, { [key]: value ?? defaults[key as keyof ControlSettings] });
     return { defaults: structuredClone(defaults), effective: structuredClone(effective) };
   }
-  async action(id: string, input: unknown): Promise<{ jobId?: string; sessionId?: string; rewind?: RewindFilesResult }> {
+  async action(id: string, input: unknown): Promise<{ jobId?: string; sessionId?: string; rewind?: RewindFilesResult; goal?: SessionGoal | null }> {
     const session = this.session(id);
     if (session.staleReason === "cached") throw new ControlError("not_controllable", "Session source has not confirmed this session");
     const body = input as { action?: SessionAction; args?: unknown } | null;
@@ -271,6 +272,11 @@ export class ComposerService {
     if (session.kind !== "codex" || body.action === "rewind") throw new ControlError("invalid", "Unsupported session action");
     const control = this.store.source(session.kind)?.control;
     if (!control?.action || !control.controllable(session.nativeId)) throw new ControlError("unavailable", "Session actions unavailable");
+    // Never queued as a job: pausing has to reach a goal whose turns keep the session busy.
+    if (body.action === "goal") {
+      const { goal } = await control.action(session.nativeId, "goal", body.args);
+      return goal === undefined ? {} : { goal };
+    }
     if (body.action === "compact" || body.action === "review" || session.status === "running" || session.status === "waiting_approval" || session.status === "compacting") {
       const args = typeof body.args === "string" ? body.args : "";
       const job = await this.jobs.dispatchChecked({ sessionId: id, prompt: `/${body.action}${args ? ` ${args}` : ""}` }, { action: body.action!, actionArgs: body.args });

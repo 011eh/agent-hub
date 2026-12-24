@@ -1,15 +1,15 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BoardLayoutPicker } from "./BoardLayoutPicker";
-import { buildCards, compareCards, countCards, matchesCardStatus, needsYou, runningChildCards, type CardInput } from "./cardModel";
+import { buildCards, compareCards, countCards, isOldAttention, matchesCardStatus, needsYou, runningChildCards, type CardInput } from "./cardModel";
 import { derivePreview, useCardPreviews } from "./cardPreview";
 import { markCompletionSeen, useAcknowledgeCompletion, useUnseenCompletion } from "./completionAcknowledgment";
 import { api, useCatalog } from "./data";
 import { isStallDismissed, useDismissedStalls } from "./stallAcknowledgment";
 import type { HubEvent, Page } from "./model";
-import { StatusDot } from "./components";
 import { Icon } from "./icons";
 import { composerText, labels, locale, text } from "./strings";
 import { SessionCard } from "./SessionCard";
+import { BoardAttention } from "./BoardAttention";
 import { BoardDock } from "./BoardDock";
 import { BoardPanel } from "./BoardPanel";
 import { useBoardGrid } from "./boardGrid";
@@ -17,11 +17,11 @@ import { useBoardGrid } from "./boardGrid";
 const copy = locale === "zh" ? {
   view: "会话视图", list: "列表", board: "卡片", attention: "需要你", unread: "未读",
   sidebar: "会话侧栏", scope: "会话范围", child: "子会话等待审批", childError: "子会话出错",
-  layout: "卡片排布", cols: "列数", rows: "行数", colUnit: "列", rowUnit: "行", auto: "自动", resultsReady: "Codex 结果待收取", cards: "张卡片", shown: "已显示 / 全部",
+  layout: "卡片排布", cols: "列数", rows: "行数", colUnit: "列", rowUnit: "行", auto: "自动", resultsReady: "Codex 结果待收取", older: "更早 {n} 条", more: "另有 {n} 条", cards: "张卡片", shown: "已显示 / 全部",
 } : {
   view: "Session view", list: "List", board: "Cards", attention: "Needs you", unread: "Unread",
   sidebar: "Session sidebar", scope: "Session scope", child: "Subsession awaiting approval", childError: "Child error",
-  layout: "Card layout", cols: "Columns", rows: "Rows", colUnit: "cols", rowUnit: "rows", auto: "Auto", resultsReady: "Codex results ready", cards: "cards", shown: "Shown / total",
+  layout: "Card layout", cols: "Columns", rows: "Rows", colUnit: "cols", rowUnit: "rows", auto: "Auto", resultsReady: "Codex results ready", older: "{n} older", more: "{n} more", cards: "cards", shown: "Shown / total",
 };
 
 async function loadPreview(id: string, signal: AbortSignal) {
@@ -113,6 +113,9 @@ export function SessionBoard({ status, onStatus, onOpen, now, scope, onScope, si
   }), [sessions, machines, jobs, isUnread, now, recentWindowHours, scope, stalls]);
   const counts = useMemo(() => countCards(catalog), [catalog]);
   const attention = useMemo(() => needsYou(catalog), [catalog]);
+  const [showOlder, setShowOlder] = useState(false);
+  const recentAttention = attention.filter(card => !isOldAttention(card, clock));
+  const older = attention.length - recentAttention.length;
   const childCards = useMemo(() => status === "running" ? runningChildCards(catalog, now) : [], [status, catalog, now]);
   const current = [...catalog, ...childCards].find(card => card.id === selected && (status !== "running" || card.state === "running" || card.runningChildren.length > 0));
   const expanded = current && anchor;
@@ -243,21 +246,8 @@ export function SessionBoard({ status, onStatus, onOpen, now, scope, onScope, si
             {!query && <kbd>/</kbd>}
           </label>
         </div>
-        <div className="board-attention" data-empty={!attention.length}>
-          <div><strong>{copy.attention}</strong>
-            {attention.map(card => {
-              const error = card.attention === "error" || card.attention === "child-error";
-              const ready = card.attention === "results-ready";
-              const label = ready ? copy.resultsReady : card.attention === "child-error" ? copy.childError : error ? labels.error :
-                card.attention === "child-approval" ? copy.child : labels.waiting;
-              return <button type="button" key={card.id} data-error={error} onClick={() => reveal(card.id)}
-                title={(card.session.title || text.untitled) + " · " + label}>
-                {ready ? <Icon name="alert" size={14} /> : <StatusDot status={error ? "error" : "waiting_approval"} />}
-                <span>{card.session.title || text.untitled}</span><small>{label}</small>
-              </button>;
-            })}
-          </div>
-        </div>
+        <BoardAttention cards={showOlder ? attention : recentAttention} empty={!attention.length} older={older}
+          showOlder={showOlder} onToggleOlder={() => setShowOlder(value => !value)} onReveal={reveal} copy={copy} />
         <section className="board-scroll" aria-label={copy.board}>
           <div className="board-grid" ref={grid} {...gridEvents}>
             {ordered.map(card => <div className="board-cell" key={card.id} data-cell={card.id}

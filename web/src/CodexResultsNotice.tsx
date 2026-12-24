@@ -86,14 +86,14 @@ function CodexResults({ session, continueDisabledReason, dismissDisabledReason, 
       {results.map(result => {
         const target = locate(result);
         return <Fragment key={result.job}>
-          {target && <button type="button" className="codex-result-locate" {...target} aria-label={`${t.locateSession} · ${result.tag || result.job}`}><Icon name="list" size={13} /></button>}
+          {target && <button type="button" className="codex-result-locate" {...target} aria-label={`${t.locateSession} · ${result.tag || result.job}`}><Icon name="locate" size={13} /></button>}
           {result.nativeId && <CopyButton value={result.nativeId}
             accessibleLabel={`${text.copySessionId} · ${result.tag || result.job}`}
             title={`${text.copySessionId}\n${result.nativeId}`} />}
         </Fragment>;
       })}
     </> :
-      <div className="codex-results-summary"><Icon name="alert" size={14} /><strong>{t.uncollectedCodexResults}</strong>
+      <div className="codex-results-summary"><Icon name="inbox" size={14} /><strong>{t.uncollectedCodexResults}</strong>
         <ul>{results.map(result => {
           const target = locate(result);
           const label = result.state === "completed" ? t.jobResultCompleted

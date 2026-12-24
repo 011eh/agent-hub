@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ClaudeProfile, Job, JobKind, MachineMeta, SessionMeta } from "./model";
 import { useCatalog } from "./data";
 import { Composer, JobRetryNotice } from "./Composer";
@@ -31,8 +31,9 @@ export function StartingConversation({ prompt, job, tokens = [], cwd, clientRequ
   </div>;
 }
 
-export function NewConversation({ cwd, kind, profile, directories, target, machine, sessions, sessionChildren, onLocation, onSelect, onCreated, onBack }: {
+export function NewConversation({ cwd, kind, profile, directories, target, machine, sessions, sessionChildren, fileToggle, onLocation, onSelect, onCreated, onBack }: {
   cwd: string; kind: JobKind; profile?: ClaudeProfile; directories: string[]; target?: string; machine?: MachineMeta; sessions: SessionMeta[];
+  fileToggle?: ReactNode;
   sessionChildren: ChildrenMap;
   onLocation: (cwd: string, kind: JobKind, profile?: ClaudeProfile) => void;
   onSelect: (id: string) => void;
@@ -55,6 +56,7 @@ export function NewConversation({ cwd, kind, profile, directories, target, machi
   const reason = !state.controlAllowed ? t.denied : state.connection.state !== "connected" ? t.disconnected : remoteReason ?? (!cwd ? t.cwdRequired : active ? t.runningReason : undefined);
   return <section className={`new-conversation ${starting !== undefined ? "has-started" : ""}`}>
     <button type="button" className="mobile-back" aria-label={text.back} onClick={onBack}><Icon name="arrowLeft" /></button>
+    {fileToggle ? <div className="new-conversation-filebar">{fileToggle}</div> : null}
     <div className="new-conversation-body">
       {starting !== undefined ? <StartingConversation prompt={starting} job={job} tokens={tokens} cwd={cwd} clientRequestId={clientRequestId} machine={target} /> : <h2>{c.startIn.replace("{dir}", directoryName(cwd))}</h2>}
       <div className="new-conversation-composer">

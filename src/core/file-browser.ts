@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
-import { platform } from "node:os";
+import { homedir, platform, tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { ControlError } from "../model/index.ts";
+import { openInForeground } from "./foreground.ts";
 
 export const fileListLimit = 500;
 export const fileContentChunkSize = 1024 * 1024;
@@ -26,6 +28,16 @@ export interface FileListResult {
   entries: FileEntry[];
   truncated: boolean;
 }
+
+export interface FileSearchResult {
+  path: string;
+  entries: FileEntry[];
+  truncated: boolean;
+}
+
+export const fileSearchResultLimit = 200;
+const fileSearchScanLimit = 30_000;
+const fileSearchTimeLimit = 1_500;
 
 export interface FileContentResult {
   path: string;
@@ -51,6 +63,21 @@ export interface FileOpenResult {
 
 export type FileBrowserLauncher = (request: FileLaunch) => Promise<void>;
 
+/** agent 和终端常用的写法：file:// 链接、~、开头的环境变量，以及 Windows 上的 Git Bash 路径。 */
+export function expandPath(requested: string, os = platform()): string {
+  if (/^file:\/\//i.test(requested)) {
+    try { return fileURLToPath(requested); } catch { return requested; }
+  }
+  let path = requested.replace(/^~(?=$|[\\/])/, () => homedir())
+    .replace(/^(?:%(\w+)%|\$env:(\w+)|\$\{(\w+)\}|\$(\w+))(?=$|[\\/])/i, (match, ...names: (string | undefined)[]) =>
+      process.env[names.slice(0, 4).find(Boolean)!] ?? match);
+  if (os === "win32") {
+    path = path.replace(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?=\/|$)/i, (_, drive: string) => `${drive.toUpperCase()}:${path.endsWith(`/${drive}`) ? "/" : ""}`)
+      .replace(/^\/tmp(?=\/|$)/, () => tmpdir());
+  }
+  return path;
+}
+
 function requestPath(cwd: string, requested = ""): string {
   if (!cwd || !isAbsolute(cwd)) throw new ControlError("not_found", "Session working directory is unavailable");
   if (requested.includes("\0")) throw new ControlError("invalid", "Invalid file path");
@@ -65,7 +92,8 @@ const exists = (path: string) => stat(path).then(() => true, () => false);
  * agent 给出的相对路径常常相对于仓库根或某个子目录，或者只有文件名。cwd 下不存在时，
  * 先逐级向上查到仓库根，再在仓库内按路径后缀查找；同名时优先 cwd 内、层级浅的文件。
  */
-async function locatePath(cwd: string, requested: string): Promise<string> {
+async function locatePath(cwd: string, input: string): Promise<string> {
+  const requested = expandPath(input);
   const direct = requestPath(cwd, requested);
   if (!requested || isAbsolute(requested) || await exists(direct)) return direct;
   const segments = requested.split(/[\\/]+/).filter(part => part && part !== ".");
@@ -96,7 +124,7 @@ async function locatePath(cwd: string, requested: string): Promise<string> {
       entries.sort((a, b) => cmpNames(a.name, b.name));
       for (const entry of entries) {
         const path = join(queue[position]!, entry.name);
-        if (entry.isFile() && fold(path).endsWith(suffix)) return path;
+        if ((entry.isFile() || entry.isDirectory()) && fold(path).endsWith(suffix)) return path;
         // 上一轮搜过的子目录不再重复。
         if (entry.isDirectory() && !searchSkipped.has(entry.name.toLowerCase()) && path !== ancestors[index - 1]) queue.push(path);
       }
@@ -117,7 +145,7 @@ function cmpNames(a: string, b: string): number {
 }
 
 export async function listFiles(cwd: string, requested = ""): Promise<FileListResult> {
-  const path = requestPath(cwd, requested);
+  const path = await locatePath(cwd, requested);
   let directory;
   try { directory = await realpath(path); }
   catch (error) { return asFileBrowserError(error, path); }
@@ -137,6 +165,45 @@ export async function listFiles(cwd: string, requested = ""): Promise<FileListRe
   }
   entries.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "directory" ? -1 : 1) || cmpNames(a.name, b.name));
   return { path: directory, entries: entries.slice(0, fileListLimit), truncated: entries.length > fileListLimit };
+}
+
+/**
+ * 按名称或相对路径搜索整个浏览根目录。广度优先，跳过依赖和构建目录；
+ * 不跟随符号链接，因此结果不会越出根目录。
+ */
+export async function searchFiles(cwd: string, query = ""): Promise<FileSearchResult> {
+  const needle = query.trim().replaceAll("\\", "/").toLowerCase();
+  if (needle.length > 200 || needle.includes("\0")) throw new ControlError("invalid", "Invalid search query");
+  const path = requestPath(cwd);
+  let root: string;
+  try { root = await realpath(path); }
+  catch (error) { return asFileBrowserError(error, path); }
+  const entries: FileEntry[] = [];
+  if (!needle) return { path: root, entries, truncated: false };
+  const deadline = Date.now() + fileSearchTimeLimit;
+  const queue = [{ directory: root, relative: "" }];
+  let scanned = 0;
+  for (let position = 0; position < queue.length; position++) {
+    if (scanned >= fileSearchScanLimit || Date.now() > deadline) return { path: root, entries, truncated: true };
+    const { directory, relative } = queue[position]!;
+    let children;
+    try { children = await readdir(directory, { withFileTypes: true }); } catch { continue; }
+    scanned += children.length;
+    children.sort((a, b) => cmpNames(a.name, b.name));
+    for (const child of children) {
+      const isDirectory = child.isDirectory();
+      if (!isDirectory && !child.isFile()) continue;
+      const childPath = join(directory, child.name);
+      const childRelative = relative ? `${relative}/${child.name}` : child.name;
+      // 查询里带分隔符时匹配相对路径，否则只匹配名称，避免目录命中带出整棵子树。
+      if ((needle.includes("/") ? childRelative : child.name).toLowerCase().includes(needle)) {
+        if (entries.length >= fileSearchResultLimit) return { path: root, entries, truncated: true };
+        entries.push({ name: child.name, path: childPath, kind: isDirectory ? "directory" : "file", size: null });
+      }
+      if (isDirectory && !searchSkipped.has(child.name.toLowerCase())) queue.push({ directory: childPath, relative: childRelative });
+    }
+  }
+  return { path: root, entries, truncated: false };
 }
 
 type Decoding = { encoding: "utf-8" | "utf-16le" | "utf-16be" | "gb18030"; bom: number; unit: number };
@@ -238,22 +305,17 @@ const textScriptExtensions = new Set([
 ]);
 const revealExtensions = new Set([".exe", ".com", ".lnk", ".url", ".msi", ".jar", ".desktop", ".app", ".msc"]);
 
-/**
- * `windowsApp` 用于资源管理器和记事本：不能隐藏它们的窗口；资源管理器即使成功退出码也是 1；
- * 记事本会一直运行到用户将其关闭，因此进程已启动是唯一可用的成功标志。
- */
-export async function launchDetached(command: string, args: string[], windowsApp = false): Promise<void> {
+export async function launchDetached(command: string, args: string[]): Promise<void> {
   await new Promise<void>((resolveLaunch, rejectLaunch) => {
-    const child = spawn(command, args, { detached: true, stdio: "ignore", shell: false, windowsHide: !windowsApp });
+    const child = spawn(command, args, { detached: true, stdio: "ignore", shell: false, windowsHide: true });
     let started = false;
     let running: NodeJS.Timeout | undefined;
     child.once("error", rejectLaunch);
     child.once("spawn", () => {
       started = true;
       child.unref();
-      if (windowsApp) resolveLaunch();
       // 有些启动器会与所打开的应用一起停留在前台。
-      else running = setTimeout(resolveLaunch, 2_000);
+      running = setTimeout(resolveLaunch, 2_000);
     });
     child.once("close", (code, signal) => {
       clearTimeout(running);
@@ -262,6 +324,15 @@ export async function launchDetached(command: string, args: string[], windowsApp
       else rejectLaunch(new Error(`The application launcher exited with ${signal ? `signal ${signal}` : `code ${code}`}`));
     });
   });
+}
+
+async function launchInForeground(request: FileLaunch, command: string, args: string[]): Promise<void> {
+  // 资源管理器要求 `/select,"路径"` 整体作为参数，由脚本按原样传入，避免再次加引号。
+  const argumentLine = args[0] === "/select," ? `/select,"${request.path}"` : `"${request.path}"`;
+  const folder = command !== "explorer.exe" ? ""
+    : request.action === "reveal" ? dirname(request.path)
+    : (await stat(request.path)).isDirectory() ? request.path : "";
+  await openInForeground(command, argumentLine, folder);
 }
 
 export function defaultLaunchArguments(request: FileLaunch, os = platform()): { command: string; args: string[]; textEditor: boolean } {
@@ -276,7 +347,6 @@ export function defaultLaunchArguments(request: FileLaunch, os = platform()): { 
 }
 
 async function launchTextEditor(path: string, os = platform()): Promise<void> {
-  if (os === "win32") return launchDetached("notepad.exe", [path], true);
   if (os === "darwin") return launchDetached("open", ["-t", path]);
   let lastError: unknown;
   for (const editor of ["code", "gedit", "kate", "mousepad", "xed", "pluma", "geany", "kwrite", "leafpad"]) {
@@ -287,9 +357,10 @@ async function launchTextEditor(path: string, os = platform()): Promise<void> {
 }
 
 export async function launchWithDefaultApp(request: FileLaunch, os = platform()): Promise<void> {
-  if (request.text) return launchTextEditor(request.path, os);
+  if (request.text && os !== "win32") return launchTextEditor(request.path, os);
   const { command, args } = defaultLaunchArguments(request, os);
-  return launchDetached(command, args, os === "win32");
+  if (os === "win32") return launchInForeground(request, command, args);
+  return launchDetached(command, args);
 }
 
 function pathexts(os: string): Set<string> {
@@ -307,6 +378,7 @@ export class FileBrowser {
   }
 
   list(cwd: string, path = ""): Promise<FileListResult> { return listFiles(cwd, path); }
+  search(cwd: string, query = ""): Promise<FileSearchResult> { return searchFiles(cwd, query); }
   content(cwd: string, path = "", offset = 0): Promise<FileContentResult> { return readFileContent(cwd, path, offset); }
 
   async open(cwd: string, requested: string, action: "open" | "reveal"): Promise<FileOpenResult> {

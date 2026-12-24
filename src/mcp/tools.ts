@@ -448,11 +448,14 @@ export class HubTools {
       const target = typeof request.sessionId === "string" ? request.sessionId : undefined;
       const identified = !!(caller.codexThreadId || caller.claudeToolUseId);
       // 后续跟进不会移动已有父会话的会话。
-      const needsParent = !request.parentSessionId && !(target && this.hub.sessionParent(target));
+      const parent = target ? this.hub.sessionParent(target) : undefined;
+      const needsParent = !request.parentSessionId && !parent;
+      // 父会话自己发的后续指令也要记录父会话，否则该任务结束时不会回报。
+      const fromParent = !request.parentSessionId && !!parent && identified;
       const needsCwd = !target && !request.cwd;
-      const callerId = needsParent || needsCwd
+      const callerId = needsParent || needsCwd || fromParent
         ? identified ? await this.hub.callerSession(caller) : await this.hub.dispatchParent(request.prompt, target) : undefined;
-      if (needsParent && callerId && callerId !== target) input = { ...request, parentSessionId: callerId };
+      if (callerId && callerId !== target && (needsParent || fromParent && callerId === parent)) input = { ...request, parentSessionId: callerId };
       if (needsCwd) {
         defaultCwd = callerId && this.hub.sessionCwd(callerId);
         if (!defaultCwd) throw new Error("cwd is required because the calling session could not be identified");

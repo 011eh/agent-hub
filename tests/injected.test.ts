@@ -82,6 +82,15 @@ test("Codex classifies a <skill> injection as skill context and keeps the typed 
   assert.equal(parts[0]!.text, "抖音是否已经有cli了?");
 });
 
+test("Codex classifies goal continuation context as injected, including stored events", () => {
+  const text = "<codex_internal_context source=\"goal\">\nContinue working toward the active thread goal.\n</codex_internal_context>";
+  assert.deepEqual(codex(text).map(part => part.injected), [{ kind: "other", label: "目标自动续作" }]);
+  assert.equal(codex(text.replace("goal", "other"))[0]!.injected?.label, "Codex 内部上下文");
+  assert.equal(codexPrompt(text), "");
+  const stored: HubEvent = { sessionId: "test:codex:id", seq: 1, ts: "2026-01-01", type: "message", role: "user", text };
+  assert.equal((codexStored(stored) as Extract<HubEvent, { type: "message" }>).injected?.label, "目标自动续作");
+});
+
 test("delegated reports are injected spans while adjacent user text remains a prompt", () => {
   const report = "A delegated hub job finished. Job id: child-1. Child sessionId: local:codex:child. State: completed. Exit code: 0. finalText: arbitrary\nCall get_job with id child-1 for the full result. Call get_resume_context with id local:codex:child for its conversation context.";
   const combined = `Please inspect this result\n\n${report}\n\nA delegated hub job finished. Job id: child-2. Child sessionId: unavailable (agy jobs do not create sessions). State: failed. Exit code: 1. finalText: text\nCall get_job with id child-2 for the full result. This agy job has no child session context.`;

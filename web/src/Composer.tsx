@@ -200,6 +200,12 @@ export function Composer({ variant: variantProp, session, kind, profile, cwd, di
   const picker = useRef<HTMLInputElement>(null);
   const slashMenu = useRef<SlashMenuHandle>(null);
   const [slash, setSlash] = useState<SlashTrigger>();
+  const [notice, setNotice] = useState<{ key: string; text: string }>();
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(undefined), 4000);
+    return () => clearTimeout(timer);
+  }, [notice]);
   const [activeOption, setActiveOption] = useState<string>();
   const [dragging, setDragging] = useState(false);
   const [actionJob, setActionJob] = useState<{ id: string; name: HubActionName }>();
@@ -423,6 +429,28 @@ export function Composer({ variant: variantProp, session, kind, profile, cwd, di
     setSlash(undefined);
     trigger.current = element; setMenu(menu === next ? undefined : next);
   };
+  /** `/goal` changes thread state directly, so it runs even while the goal's own turns are running. */
+  const runGoal = async (sessionId: string, args?: string) => {
+    const submittedKey = currentKey.current, typed = draftRef.current.text;
+    const post = (value: string) => controlApi<{ goal?: { objective: string; status: string } | null }>(`/api/sessions/${encodeURIComponent(sessionId)}/actions`, {
+      method: "POST", body: JSON.stringify({ action: "goal", args: value }),
+    });
+    markSending(submittedKey, true); setError(""); setSlash(undefined); setNotice(undefined);
+    try {
+      let value = args ?? "";
+      if (!value) {
+        const { goal } = await post("");
+        value = window.prompt(goal ? `${a.goalPrompt} (${goal.status})` : a.goalPrompt, goal?.objective ?? "")?.trim() ?? "";
+        if (value === goal?.objective) value = "";
+      }
+      if (value) await post(value);
+      changeDraft(draft => ({ ...draft, text: draft.text === typed ? "" : draft.text }), submittedKey);
+      const command = value.toLowerCase();
+      if (value && mounted.current) setNotice({ key: submittedKey, text: command === "pause" ? a.goalPaused : command === "clear" ? a.goalCleared : command === "resume" ? a.goalResumed : a.goalSet });
+    } catch (failure) {
+      if (mounted.current && currentKey.current === submittedKey) setError(message(failure));
+    } finally { markSending(submittedKey, false); }
+  };
   const submit = async (confirmed = false, immediate = false, resend?: Job) => {
     if (inFlight.current.has(key) || composing.current) return;
     if (resend) {
@@ -442,12 +470,13 @@ export function Composer({ variant: variantProp, session, kind, profile, cwd, di
       return;
     }
     if (command && !session) { setError(a.actionNeedsSession); return; }
-    if (command?.args && command.action !== "rename" && command.action !== "review") { setError(a.actionNoArgs.replace("{name}", command.action)); return; }
+    if (command?.args && command.action !== "rename" && command.action !== "review" && command.action !== "goal") { setError(a.actionNoArgs.replace("{name}", command.action)); return; }
     if (command?.action === "rename" && !command.args) {
       const name = window.prompt(a.rename, session?.title ?? "")?.trim();
       if (!name) return;
       updateDraft(`/rename ${name}`);
     }
+    if (command?.action === "goal" && session) { await runGoal(session.sessionId, command.args); return; }
     if (!confirmed && session && (serverTerminalOpen || terminalNeedsConfirmation(session))) { setConfirm(true); return; }
     const interrupt = immediate && session && !catalog.value.jobs.some(job => job.sessionId === session.sessionId && job.state === "running" && job.retry);
     const submittedKey = currentKey.current;
@@ -572,6 +601,7 @@ export function Composer({ variant: variantProp, session, kind, profile, cwd, di
       </div> : null}
     </div>
     <ComposerActionStatus session={session} jobs={catalogState.jobs} />
+    {notice?.key === key ? <div className="composer-action-status action-completed" role="status"><Icon name="check" size={14} /><span className="composer-action-label">{notice.text}</span></div> : null}
     <ClaudeCacheNotice session={session} />
     <form ref={form} className={`composer ${dragging ? "composer-dragging" : ""}`} data-variant={variant} aria-label={session ? t.followUp : c.newConversation} onSubmit={event => { event.preventDefault(); void submit(); }}
       onMouseDown={event => {

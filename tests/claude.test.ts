@@ -347,6 +347,22 @@ test("Claude transcript heuristic requires end_turn and no pending calls and exp
   } finally { await source.stop(); await f.close(); }
 });
 
+test("a freshly written rewind fork stays idle although a kept tool call has no result", async () => {
+  const f = await setup();
+  try {
+    await f.source.start(() => {});
+    const path = join(dirname(f.path), "forked.jsonl");
+    // 并行工具调用的部分结果位于旁支上，截断后只剩调用。
+    await append(path, [
+      { type: "assistant", uuid: "call", sessionId: "forked", timestamp: new Date().toISOString(), message: { content: [{ type: "tool_use", id: "orphan", name: "Read", input: {} }], stop_reason: "tool_use" } },
+      { type: "assistant", uuid: "reply", sessionId: "forked", timestamp: new Date().toISOString(), message: { content: "Synthetic reply", stop_reason: "end_turn" } },
+    ]);
+    await (f.source as unknown as { controlForked(id: string, path: string, cwd: string, settings: object): Promise<void> }).controlForked("forked", path, f.root, {});
+    await f.source.refresh();
+    assert.equal((await f.source.listSessions()).find(meta => meta.nativeId === "forked")?.status, "idle");
+  } finally { await f.close(); }
+});
+
 test("Claude installer is idempotent and preserves foreign hook order and values through uninstall", async () => {
   const original = JSON.parse(await readFile(join(fixtures, "settings.json"), "utf8"));
   const merged = installer.mergeSettings(original);

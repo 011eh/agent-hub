@@ -6,7 +6,7 @@ import { agenthubHome } from "../../home.ts";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import type { AgentSource, CompactionReference, HubEvent, Page, AccountLimits, ClaudeHealth, SessionContext, SessionMeta, SessionStatus, SessionError, TurnMarker, TurnResult, SourceSettings, PendingApproval, ControlStartRequest, ControlSettings, ApprovalAnswers, ApprovalDecision } from "../../model/index.ts";
+import type { AgentSource, CompactionReference, HubEvent, Page, AccountLimits, RateLimitWindow, ClaudeHealth, SessionContext, SessionMeta, SessionStatus, SessionError, TurnMarker, TurnResult, SourceSettings, PendingApproval, ControlStartRequest, ControlSettings, ApprovalAnswers, ApprovalDecision } from "../../model/index.ts";
 import type { SourceContext } from "../index.ts";
 import { apiError, boundedRaw, clipped, compactionReferences, exportToolOutput, followCompaction, hasConversationContent, inCompaction, interrupted, object, promptHookReply, realPrompt, startsTurn, storedEvent, string, taskNotificationOnly, textContent, transcriptEvents, turnPrompt, userPrompt, toolTitle } from "./mapping.ts";
 import { hasSessionContent } from "../../model/session.ts";
@@ -82,6 +82,23 @@ function timestamp(value: unknown, fallback: number): string {
   return new Date(Number.isFinite(parsed) ? parsed : fallback).toISOString();
 }
 function absent(error: unknown): boolean { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+
+/**
+ * A terminal's statusLine repeats the limits of its own last response, so an idle one reports old values.
+ * Usage only grows within a window: keep the newer window and the higher value.
+ */
+function freshLimits(previous: AccountLimits | undefined, next: AccountLimits): AccountLimits {
+  let stale = false;
+  const pick = (old: RateLimitWindow | undefined, value: RateLimitWindow | undefined) => {
+    if (!old?.resetsAt || !value?.resetsAt) return value ?? old;
+    const later = Date.parse(value.resetsAt) - Date.parse(old.resetsAt);
+    if (later > 60_000 || later >= -60_000 && value.usedPercent >= old.usedPercent) return value;
+    stale = true;
+    return old;
+  };
+  const primary = pick(previous?.primary, next.primary), secondary = pick(previous?.secondary, next.secondary);
+  return { ...next, primary, secondary, ...(stale ? { updatedAt: previous!.updatedAt } : {}) };
+}
 
 export class ClaudeSource implements AgentSource {
   readonly kind = "claude";
@@ -188,6 +205,11 @@ export class ClaudeSource implements AgentSource {
       // 没有这些设置，分叉会话的下一个回合会丢失 DeepSeek 配置并回退到默认模型。
       state.meta.controlSettings = settings;
       state.meta.status = "idle";
+      // 分叉文件由 hub 刚写出，并没有回合在运行。不这样标记的话，状态轮询会因为文件刚被写入
+      // 而在 runningWindowMs 内把它判为 running，回退后立刻发送的消息会被拒绝。
+      state.lastConversation = "assistant";
+      state.stopReason = "end_turn";
+      state.pending = [];
       this.save(state);
       this.upsert?.(state.meta);
     });
@@ -356,7 +378,7 @@ export class ClaudeSource implements AgentSource {
         if (state.meta.context) state.meta.context.window = size;
       }
       if (value.rate_limits !== undefined) {
-        this.saveLimits(accountLimits(value.rate_limits, this.machine, this.kind, at));
+        this.saveLimits(freshLimits(this.limits, accountLimits(value.rate_limits, this.machine, this.kind, at)));
       }
       this.save(state);
       this.upsert?.(state.meta);

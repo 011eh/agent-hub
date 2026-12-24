@@ -19,7 +19,7 @@ The registry defaults `dataDir` to the directory containing the configured hub d
 
 ## Context window
 
-Terminal sessions get the window size from the statusLine report. Hub-started `claude -p` sessions read it from `modelUsage` in the stream-json `result`. They also refresh account limits with the experimental `get_usage` control request after a turn, at most once a minute. Otherwise it falls back to the `contextWindows` setting.
+Terminal sessions get the window size from the statusLine report. Hub-started `claude -p` sessions read it from `modelUsage` in the stream-json `result`. They also refresh account limits with the experimental `get_usage` control request while output streams (at most every 5 seconds) and after every turn. Otherwise it falls back to the `contextWindows` setting.
 
 ## Transcripts and sequence cursors
 
@@ -49,7 +49,7 @@ Background tasks never keep the session `running`; an `end_turn` with an open ba
 
 `readTaskOutput(nativeId, taskId, since, limit)` serves `GET /api/sessions/:id/tasks/:taskId/output?since=&limit=` (local sessions only; remote returns 404 `unavailable`). The client never sends a path: the task is looked up by id, its `outputPath` must be absolute, named `<taskId>.output` inside a `tasks` directory, resolve with `realpath` under the real `os.tmpdir()` or `homeDir`, and be a regular file. `since=0` beyond `limit` (max 65536) returns the last `limit` bytes cut at a UTF-8 boundary with `truncatedHead`. `outputPath` is stripped from public session metadata, SSE frames, events and MCP output.
 
-Native `ai-title` records use `aiTitle`. `summary`, `custom-title`, and `title` records are also supported. They take precedence over the first real user prompt. Command output, command wrappers, caveats, system reminders, metadata prompts, compaction summaries, and tool-result-only user records do not supply fallback titles. Structural records such as file history, API requests, cost, and queue records are skipped. Compaction boundaries produce one folded `other` event.
+Native `ai-title` records use `aiTitle`. `summary`, `custom-title`, and `title` records are also supported. They take precedence over the first real user prompt. `claude -p` writes no title by itself, so a hub-started session without a dispatch tag sends one `generate_session_title` control request (`persist: true`) with its first prompt; this is one extra small-model call, and a failure leaves the prompt as the title. Command output, command wrappers, caveats, system reminders, metadata prompts, compaction summaries, and tool-result-only user records do not supply fallback titles. Structural records such as file history, API requests, cost, and queue records are skipped. Compaction boundaries produce one folded `other` event.
 
 ## Hooks and spool rotation
 

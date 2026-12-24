@@ -12,7 +12,7 @@
 .session-tabs::-webkit-scrollbar { display: none; }
 .session-view { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }
 /* Stands in for the timeline while a cached session loads, so the composer footer stays pinned to the bottom instead of jumping up under it. */
-.session-view > .session-pending { flex: 1; min-height: 0; }
+.session-pending { flex: 1; min-height: 0; }
 .detail-kind { display: flex; align-items: center; gap: 5px; }
 .detail-kind .kind-icon { width: 13px; height: 13px; flex-basis: 13px; }
 .kind-icon.brand-agy { color: var(--text-2); }
@@ -189,6 +189,7 @@
   .top-bar .brand strong, .top-bar .system-button span { display: none; }
   .top-bar .system-button, .top-bar .connection { padding-inline: var(--space-1); }
   .top-spacer > .header-actions { padding-inline-end: var(--space-1); gap: 2px; }
+  .top-bar > .file-panel-toggle { width: 24px; margin-inline-start: calc(-1 * var(--space-1)); }
 }
 @media (721px <= width <= 1300px), (max-width: 560px) {
   .top-bar .counters { gap: 3px; }

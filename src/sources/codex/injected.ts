@@ -21,8 +21,12 @@ function classifyBase(value: string): UserMessagePart[] {
     system_reminder: { kind: "system_reminder", label: "系统提醒" },
     "system-reminder": { kind: "system_reminder", label: "系统提醒" },
     skill: { kind: "skill", label: "技能内容" },
+    codex_internal_context: { kind: "other", label: "Codex 内部上下文" },
   });
   return parts.flatMap(part => {
+    // `/goal` repeats this block on every automatic continuation turn.
+    if (part.injected && /^<codex_internal_context\s+source="goal"/i.test(part.text))
+      return [{ ...part, injected: { kind: "other" as const, label: "目标自动续作" } }];
     if (part.injected?.kind === "skill") {
       const name = /<name>\s*([^<\r\n]+?)\s*<\/name>/i.exec(part.text)?.[1];
       return [name ? { ...part, injected: { kind: "skill" as const, label: `使用技能：${name}` } } : part];

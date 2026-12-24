@@ -1555,3 +1555,13 @@ test("closing Claude with an unanswered question records cancellation", async t 
     assert.ok(request?.type === "approval_request" && request.questions?.length === 2);
   } finally { await source.stop(); }
 });
+
+test("a new session without another name asks Claude for a persisted title once", async t => {
+  const f = await setup(t);
+  const titleRequests = async () => (await f.messages()).filter(message => message.request?.subtype === "generate_session_title").map(message => message.request);
+  await (await f.control.start({ cwd: f.root, prompt: "Name already known" })).done;
+  const turn = await f.control.start({ cwd: f.root, prompt: "  Shorten the sidebar time  ", generateTitle: true });
+  await turn.done;
+  await (await f.control.send(turn.nativeId, "follow up")).done;
+  assert.deepEqual(await titleRequests(), [{ subtype: "generate_session_title", description: "Shorten the sidebar time", persist: true }]);
+});

@@ -137,3 +137,14 @@ test("peer file previews use the peer token and map public session and job ident
   assert.equal(head.status, 200);
   assert.equal(await head.text(), "");
 });
+
+test("the local file panel previews images outside the session directory; LAN and unmarked requests do not", async t => {
+  const hub = await setup(t);
+  const outside = join(hub.root, "still.png");
+  await writeFile(outside, "outside");
+  const panel = { sessionId: hub.id, panel: "1" };
+  assert.equal((await fetch(imageUrl(hub.url, panel, outside))).status, 200);
+  assert.equal((await fetch(imageUrl(hub.url, { sessionId: hub.id }, outside))).status, 403);
+  assert.equal((await fetch(imageUrl(`http://127.0.0.1:${hub.lanPort}`, panel, outside), { headers: { authorization: "Bearer image-token" } })).status, 403);
+  assert.equal((await fetch(imageUrl(hub.url, { cwd: hub.cwd, panel: "1" }, outside))).status, 403);
+});

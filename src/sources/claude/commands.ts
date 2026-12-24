@@ -18,9 +18,30 @@ function frontMatterText(front: string, key: string): string | undefined {
   return value.replace(/^(["'])(.*)\1$/, "$2");
 }
 
-// Non-interactive commands and bundled prompt skills documented at
-// https://code.claude.com/docs/en/commands . Interactive pickers are omitted.
-export const claudeBuiltins = ["compact", "context", "cost", "init", "review", "security-review", "simplify", "batch", "debug", "claude-api"];
+// Commands and bundled skills that Claude Code 2.1.354 reports for a headless (stream-json) session.
+// New conversations have no running process to ask, so the useful ones are listed here.
+export const claudeBuiltins: { name: string; description: string; args?: string }[] = [
+  { name: "compact", description: "Summarize the conversation to free up context", args: "[instructions]" },
+  { name: "context", description: "Show current context usage" },
+  { name: "usage", description: "Show session cost and plan usage" },
+  { name: "goal", description: "Keep working until the condition is met", args: "[condition | clear]" },
+  { name: "init", description: "Initialize a CLAUDE.md file" },
+  { name: "rename", description: "Rename the current conversation", args: "[name]" },
+  { name: "code-review", description: "Review the current diff for bugs", args: "[effort] [--fix] [target]" },
+  { name: "security-review", description: "Security review of the pending changes" },
+  { name: "simplify", description: "Simplify the changed code", args: "[target]" },
+  { name: "verify", description: "Verify that a change does what it should" },
+  { name: "run", description: "Launch the app to see a change working" },
+  { name: "batch", description: "Plan and run a large change in parallel", args: "<instruction>" },
+  { name: "debug", description: "Debug the current session", args: "[issue]" },
+  { name: "insights", description: "Report on your Claude Code sessions" },
+  { name: "fewer-permission-prompts", description: "Add a permission allowlist from past transcripts" },
+  { name: "update-config", description: "Configure settings.json" },
+  { name: "schedule", description: "Manage scheduled cloud tasks" },
+  { name: "claude-api", description: "Claude API and SDK reference" },
+];
+// Reported by a running session, but they change terminal display, replace the session or duplicate composer controls.
+const hidden = new Set(["agents", "clear", "color", "config", "effort", "extra-usage", "fast", "focus", "heapdump", "model", "output-style"]);
 
 export async function markdownCommands(root: string, source: ComposerCommand["source"], skill = false, namespace = ""): Promise<ComposerCommand[]> {
   const result: ComposerCommand[] = [];
@@ -74,11 +95,11 @@ export async function claudeCommands(homeDir: string, cwd: string, running?: str
       }
     }
   }
-  result.push(...claudeBuiltins.map(name => ({ name, description: "", group: "command" as const, source: "builtin" as const })));
+  result.push(...claudeBuiltins.map(command => ({ ...command, group: "command" as const, source: "builtin" as const })));
   const names = new Set(result.map(command => command.name));
   for (const value of running ?? []) {
     const name = value.replace(/^\//, "");
-    if (!names.has(name)) result.push({ name, description: "", group: "command", source: "plugin" });
+    if (!names.has(name) && !hidden.has(name) && !name.startsWith("__")) result.push({ name, description: "", group: "command", source: "plugin" });
   }
   return result.filter((command, index) => result.findIndex(other => other.name === command.name) === index);
 }

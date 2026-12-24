@@ -89,6 +89,14 @@ test("Claude details and account limits persist, omit secrets and ignore unknown
   assert.equal(source.accountLimits()?.secondary?.usedPercent, 62.5);
   const db = new DatabaseSync(join(root, "data", "claude.sqlite"), { readOnly: true });
   try { assert.doesNotMatch(JSON.stringify(db.prepare("SELECT body FROM sessions").all()), /SECRET|base_url|api_key|http_headers/i); } finally { db.close(); }
+  const fiveHour = async (used_percentage: number, resets_at: number) => {
+    await source.reportContext({ ...report, rate_limits: { five_hour: { used_percentage, resets_at } } });
+    return source.accountLimits()?.primary?.usedPercent;
+  };
+  assert.equal(await fiveHour(40, 1806409800), 40);
+  assert.equal(await fiveHour(30, 1806409800), 40, "an idle terminal cannot lower usage within a window");
+  assert.equal(await fiveHour(90, 1806391800), 40, "an expired window is ignored");
+  assert.equal(await fiveHour(5, 1806427800), 5, "a new window starts over");
 });
 
 test("Codex rollout fixture provides parity, keeps null quota empty and follows appended totals", async t => {

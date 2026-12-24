@@ -20,6 +20,8 @@
   background: transparent;
 }
 .board-toolbar .board-sidebar-button:hover { background: var(--hover); }
+/* 宽屏用工具栏按钮收起侧边栏；窄屏侧边栏占满页面，只能靠这个关闭按钮返回。 */
+@media (min-width: 901px) { .sidebar-title .board-sidebar-close { display: none; } }
 .board-view:not(.with-sidebar) > .session-sidebar { display: none; }
 .board-view > .main-pane { background: var(--bg); container-type: inline-size; }
 .board-view:not(.with-sidebar) > .main-pane { display: flex; border: none; box-shadow: none; }
@@ -66,7 +68,8 @@
 .board-search kbd { font: 12px var(--font-mono); border: 1px solid var(--border); padding: 0 4px; border-radius: 4px; }
 .board-attention { display: grid; grid-template-rows: 1fr; transition: grid-template-rows var(--motion-dialog) var(--ease), opacity var(--motion-short) var(--ease); }
 .board-attention[data-empty=true] { grid-template-rows: 0fr; opacity: 0; }
-.board-attention > div { min-height: 0; overflow: auto hidden; scrollbar-width: thin; padding-inline: var(--board-gap); }
+.board-attention { position: relative; }
+.board-attention > .board-attention-row { position: relative; min-width: 0; min-height: 0; overflow: hidden; padding-inline: var(--board-gap); }
 .board-attention strong { font-size: var(--text-sm); white-space: nowrap; }
 .board-attention button {
   --tone: var(--warning);
@@ -80,8 +83,25 @@
 }
 .board-attention button[data-error=true] { --tone: var(--error); }
 .board-attention button:hover { border-color: var(--tone); }
+.board-attention button.board-older { --tone: var(--muted); color: var(--muted); font-size: 12px; white-space: nowrap; }
 .board-attention button span:not(.status-dot) { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
 .board-attention small, .board-attention .icon { color: var(--tone); font-size: 12px; }
+/* The most urgent chip is always on the line, so it gives way on a narrow board. */
+.board-attention-row:not(.is-measuring) > button[data-chip]:first-of-type { flex: 0 1 auto; min-width: 0; }
+.board-attention-row > button[data-chip].is-overflow { position: absolute; left: 0; top: 0; visibility: hidden; }
+/* The fit calculation reserves this width. */
+.board-attention button.board-attention-more { --tone: var(--muted); width: 52px; padding: 0; }
+.board-attention-menu {
+  position: absolute; top: 100%; z-index: 30; width: min(320px, calc(100% - 16px)); max-height: min(320px, 50vh);
+  overflow-y: auto; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); box-shadow: 0 8px 24px rgb(0 0 0 / .16);
+}
+.board-attention .board-attention-menu button { display: flex; width: 100%; justify-content: flex-start; margin: 0; border-color: transparent; border-radius: 6px; background: transparent; }
+.board-attention .board-attention-menu button:is(:hover, :focus-visible) { background: var(--hover); border-color: var(--tone); }
+.board-attention .board-attention-menu button span:not(.status-dot) { flex: 1; min-width: 0; max-width: none; text-align: left; }
+@container (max-width: 470px) {
+  .board-attention-row small { display: none; }
+}
 .board-scroll { flex: 1; position: relative; overflow: auto; overscroll-behavior: contain; padding: 10px var(--board-gap) 18px; scroll-padding: 10px; }
 .board-grid { display: grid; grid-template-columns: repeat(var(--board-cols, 3), minmax(0, 1fr)); gap: 16px; }
 .board-cell { position: relative; min-width: 0; height: var(--board-cell-h, 186px); container: board-card / size; }

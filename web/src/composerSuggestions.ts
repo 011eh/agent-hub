@@ -1,7 +1,7 @@
 import type { ComposerCommand } from "./model";
 
 export interface SlashTrigger { start: number; end: number; caret: number; prefix: string; query: string }
-export type HubActionName = "compact" | "review" | "fork" | "rename" | "undo";
+export type HubActionName = "compact" | "review" | "fork" | "rename" | "undo" | "goal";
 export interface HubActionText { action: HubActionName; args?: string }
 export type Suggestion = Omit<ComposerCommand, "group" | "source"> & {
   group: ComposerCommand["group"] | "file";
@@ -25,7 +25,7 @@ export function hubActionText(text: string, kind: string): HubActionText | undef
   const match = /^\/([a-z][a-z0-9_-]*)(?:[ \t]+([\s\S]*?))?$/i.exec(text.trim());
   if (!match) return undefined;
   const action = match[1]!.toLowerCase() as HubActionName;
-  if (!["compact", "review", "fork", "rename", "undo"].includes(action)) return undefined;
+  if (!["compact", "review", "fork", "rename", "undo", "goal"].includes(action)) return undefined;
   const args = match[2]?.trim();
   if (kind === "claude" && (action !== "compact" || args)) return undefined;
   return args ? { action, args } : { action };

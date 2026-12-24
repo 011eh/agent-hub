@@ -1,7 +1,7 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
+import { useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent } from "react";
 import { KindIcon } from "./brandIcons";
 import type { CardModel } from "./cardModel";
-import type { CardPreview } from "./cardPreview";
+import { currentReply, isCollectPrompt, splitActionPath, type CardPreview } from "./cardPreview";
 import { BoardCodexResults } from "./CodexResultsNotice";
 import { ContextRing, Markdown, StatusDot } from "./components";
 import { TerminalConfirm } from "./Composer";
@@ -13,8 +13,8 @@ import { CLAUDE_QUIET_SECONDS, QUIET_LATE_SECONDS, QUIET_SHOW_SECONDS, quietSeco
 import { Icon } from "./icons";
 import { MachineBadge, machineDisplayName } from "./MachineBadge";
 import type { SessionMeta } from "./model";
-import { controlText, labels, locale, statusText, subsessionCount, text } from "./strings";
-import { exactTime, formatSeconds, newClientId, readableError, sessionRelativeTime } from "./utils";
+import { controlText, dateLocale, labels, locale, statusText, subsessionCount, text } from "./strings";
+import { exactTime, formatSeconds, newClientId, readableError, relativeTime, sessionRelativeTime } from "./utils";
 import "./sessionCard.css";
 
 const zh = locale === "zh";
@@ -22,13 +22,13 @@ const copy = zh ? {
   expand: "展开卡片详情", read: "标记已读", open: "打开完整对话", retry: "重试上一条", idle: "空闲",
   longRequest: "请求较长，展开查看完整内容后才能允许", stalled: "可能卡住", interrupt: "中断",
   wait: "继续等待", waiting: "正在等待新输出", offline: "已离线 · 缓存数据", you: "你：", elapsed: "已运行",
-  took: "耗时", cwd: "工作目录",
+  took: "耗时", finished: "完成于", cwd: "工作目录", collect: "收取委派结果",
   missingPrompt: "无法确认上一条提示，请打开完整对话", queued: "条已排队",
 } : {
   expand: "Expand card details", read: "Mark as read", open: "Open full conversation", retry: "Retry last message", idle: "Idle",
   longRequest: "Expand to review the full request before allowing it", stalled: "Possibly stalled", interrupt: "Interrupt",
   wait: "Keep waiting", waiting: "Waiting for new output", offline: "Offline · Cached data", you: "You: ", elapsed: "Running for",
-  took: "Took", cwd: "Working directory",
+  took: "Took", finished: "Completed at", cwd: "Working directory", collect: "Collect delegated results",
   missingPrompt: "Open the full conversation to check the last prompt", queued: "queued",
 };
 
@@ -60,6 +60,27 @@ function noOutput(duration: string) {
 
 export function TurnElapsed({ session, now }: { session: SessionMeta; now: number }) {
   return <>{copy.elapsed} <strong>{elapsed(now - Date.parse(turnStart(session) ?? ""))}</strong></>;
+}
+
+// Minutes are enough on a card; the date appears only when it was not today.
+function finishedAt(at: number, now: number) {
+  const date = new Date(at);
+  const time = { hour: "2-digit", minute: "2-digit", hour12: false } as const;
+  return date.toDateString() === new Date(now).toDateString() ? date.toLocaleTimeString(dateLocale, time)
+    : date.toLocaleString(dateLocale, { month: "numeric", day: "numeric", ...time });
+}
+
+// A path keeps its file name: what precedes it is shortened, and what follows takes the room left over.
+export function ActionText({ value, code = false }: { value?: string; code?: boolean }) {
+  const Tag = code ? "code" : "span";
+  const parts = value ? splitActionPath(value) : undefined;
+  return <Tag className={"sc-line sc-mono" + (parts ? " sc-path" : "")} title={value}>
+    {parts ? <><span className="sc-path-dir">{parts.lead}{parts.directory}</span><span className="sc-path-name">{parts.name}</span><span className="sc-path-rest">{parts.rest}</span></> : value}
+  </Tag>;
+}
+
+export function CollectTag() {
+  return <span className="sc-tag">{copy.collect}</span>;
 }
 
 export function cardStatusLabel({ state, session }: CardModel) {
@@ -100,7 +121,7 @@ export function handleApprovalKey(event: KeyboardEvent<HTMLElement>): boolean {
     if (expanded.length !== 1) return false;
     request = expanded[0];
   }
-  const button = request.querySelector<HTMLButtonElement>(":scope > .approval-actions > .approval-" + decision);
+  const button = request.querySelector<HTMLButtonElement>(":scope > .approval-footer > .approval-actions > .approval-" + decision);
   if (!button) return false;
   event.preventDefault();
   if (!button.disabled) button.click();
@@ -191,8 +212,8 @@ export function CardRecovery({ card: { session, id, state }, preview, now, onOpe
     </strong>}
     {(error || !stalled) && <div className="sc-problem" title={message} role="status">{message}</div>}
     {expanded ? preview?.recent.slice(-2).map(({ text }, index) =>
-      <code className="sc-line sc-mono" key={index} title={text}>{text}</code>
-    ) : stalled && !error && <span className="sc-line sc-mono">{preview?.currentAction}</span>}
+      <ActionText code key={index} value={text} />
+    ) : stalled && !error && <ActionText value={preview?.currentAction} />}
     <div className="sc-buttons">
       {stalled ? <>
         <button type="button" className="approval-action approval-accept_session" disabled={waiting || submitted} onClick={() => setWaiting(true)}>{copy.wait}</button>
@@ -216,16 +237,26 @@ function CardReply({ preview, fallback }: { preview?: CardPreview; fallback?: st
 function CardBody({ card, previews, now, onOpen }: Pick<CardProps, "card" | "previews" | "now" | "onOpen">) {
   const { state, session, activeChildren, childApproval } = card;
   const preview = previews.get(card.id);
-  const prompt = preview?.lastPrompt && <span className="sc-line sc-prompt" title={preview.lastPrompt}><b>{copy.you}</b>{preview.lastPrompt}</span>;
+  const collect = isCollectPrompt(preview?.lastPrompt);
+  const prompt = preview?.lastPrompt && (collect
+    ? <span className="sc-line sc-prompt"><CollectTag /></span>
+    : <span className="sc-line sc-prompt" title={preview.lastPrompt}><b>{copy.you}</b>{preview.lastPrompt}</span>);
   switch (state) {
     case "running": {
       const seconds = quietSeconds(session, now);
       const quiet = seconds !== undefined && (session.kind === "claude" ? seconds >= CLAUDE_QUIET_SECONDS : seconds > QUIET_SHOW_SECONDS);
-      const action = preview?.currentAction || statusText[session.status];
+      // The tail also holds earlier turns; their actions are not what is running now.
+      const since = Date.parse(turnStart(session) ?? "");
+      const current = preview?.recent.filter(item => !(Date.parse(item.at ?? "") < since)) ?? [];
+      // Newest first: the stylesheet stacks rows bottom-up and drops the ones that do not fit whole.
+      const rows: CardPreview["recent"] = current.length ? current.reverse() : [{ text: statusText[session.status] }];
       return <>
         {prompt}
-        <div className="sc-action">
-          <span className="sc-mono sc-line" title={action}>{action}</span>
+        <div className="sc-timeline" style={{ "--sc-rows": rows.length } as CSSProperties}>
+          {rows.map(({ at, text }, index) => <div key={index} className={index ? "sc-step" : "sc-step sc-action"}>
+            {at && <time dateTime={at} title={exactTime(at, now)}>{relativeTime(at, now)}</time>}
+            <ActionText value={text} />
+          </div>)}
         </div>
         <div className="sc-details"><TurnElapsed session={session} now={now} />
           {quiet && <span className={seconds > QUIET_LATE_SECONDS ? "sc-warning" : ""}> · {noOutput(elapsed(seconds * 1000))}</span>}
@@ -241,11 +272,12 @@ function CardBody({ card, previews, now, onOpen }: Pick<CardProps, "card" | "pre
           const action = waiting ? labels.waiting : previews.get(child.sessionId)?.currentAction;
           return <div key={child.sessionId} className="sc-child" data-waiting={waiting}>
             <b className="sc-line" title={titleOf(child)}>{titleOf(child)}</b>
-            <span className="sc-line sc-mono" title={action}>{action}</span>
+            <ActionText value={action} />
             <span>{elapsed(now - Date.parse(turnStart(child) ?? ""))}</span>
           </div>;
         })}
         {children.length > 2 && <span className="sc-details">+{subsessionCount(children.length - 2)}</span>}
+        {currentReply(session, preview) && <CardReply preview={preview} />}
       </>;
     }
     case "waiting": return <CardApprovals card={card} expanded={false} onOpen={onOpen} />;
@@ -253,7 +285,7 @@ function CardBody({ card, previews, now, onOpen }: Pick<CardProps, "card" | "pre
     case "error": return <CardRecovery key={session.lastTurnMarkerAt ?? session.lastPromptAt} card={card} now={now} preview={preview} onOpen={onOpen} />;
     case "offline": return <>
       <strong className="sc-details">{copy.offline}</strong>
-      <CardReply preview={preview} fallback={preview?.lastPrompt} />
+      {collect && !preview?.finalReply ? <CollectTag /> : <CardReply preview={preview} fallback={preview?.lastPrompt} />}
     </>;
     case "idle": return <CardReply preview={preview} fallback={cardStatusLabel(card)} />;
     case "completed": {
@@ -262,8 +294,10 @@ function CardBody({ card, previews, now, onOpen }: Pick<CardProps, "card" | "pre
       return <>
         {prompt}
         <CardReply preview={preview} fallback={labels.completed} />
-        {/* The meta row already shows when it finished; only the duration is new here. */}
-        {ms >= 0 && <span className="sc-line sc-details sc-result">{copy.took} {elapsed(ms)}</span>}
+        {/* The meta row shows how long ago it finished; this line adds the duration and the clock time. */}
+        {Number.isFinite(end) && <span className="sc-line sc-details sc-result">
+          {ms >= 0 && <>{copy.took} {elapsed(ms)} · </>}{copy.finished} {finishedAt(end, now)}
+        </span>}
       </>;
     }
   }
@@ -275,14 +309,17 @@ export function SessionCard({ card, previews, now, selected, expanded, onSelect,
   const machine = machines.find(item => item.name === session.machine);
   const title = titleOf(session);
   const childMessage = childError && childErrorSummary(childError);
-  const time = session.lastPromptAt ?? session.startedAt ?? session.updatedAt;
+  const time = state === "completed" ? session.lastTurnMarkerAt ?? session.updatedAt
+    : session.lastPromptAt ?? session.startedAt ?? session.updatedAt;
   const context = session.context;
   const offline = state === "offline";
   const showResults = !offline && !childError && !!session.uncollectedCodexResults?.length;
   // A delegating card already lists its children, so its footer only adds the queue length.
   const showChildren = children.length > 0 && state !== "delegating";
+  const activity = !showChildren || offline || !activeChildren.length ? undefined
+    : activeChildren.some(child => child.status === "waiting_approval" || child.pendingApprovals?.length) ? "waiting_approval" : "running";
   const counts = showChildren || queuedCount ? <>
-    {showChildren && <span>{subsessionCount(children.length)}</span>}
+    {showChildren && <span>{subsessionCount(children.length)}{activity && <StatusDot status={activity} />}</span>}
     {showChildren && queuedCount > 0 && " · "}
     {queuedCount > 0 && <span>{queuedCount} {copy.queued}</span>}
   </> : null;

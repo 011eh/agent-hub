@@ -245,17 +245,29 @@ export function matchesSessionQuery(session: SessionMeta, needle: string): boole
     Boolean(value?.toLocaleLowerCase().includes(needle) || value && normalizePath(value).includes(needle.replaceAll("\\", "/"))));
 }
 
+/** Claude subagents are listed only below their parent: one left at the top level is dropped. */
+function withoutLooseSubagents(groups: DirectoryGroup[], reveal?: string): DirectoryGroup[] {
+  return groups.flatMap(group => {
+    const directories = group.directories && withoutLooseSubagents(group.directories, reveal);
+    const sessions = directories ? directories.flatMap(directory => directory.sessions)
+      : group.sessions.filter(session => session.kind !== "claude" || !session.subagentOf || session.sessionId === reveal);
+    return sessions.length ? [{ ...group, sessions, ...(directories ? { directories } : {}) }] : [];
+  });
+}
+
 /** Apply visibility first, so filtered or hidden parents leave their children reachable. */
 export function groupSessions(sessions: SessionMeta[], machine: string, frozenOrder?: string[], options: GroupingOptions = {}): DirectoryGroup[] {
+  return withoutLooseSubagents(groupCatalog(sessions, machine, frozenOrder, options), options.reveal);
+}
+
+function groupCatalog(sessions: SessionMeta[], machine: string, frozenOrder: string[] | undefined, options: GroupingOptions): DirectoryGroup[] {
   // A rewound conversation continues in its fork, so the session it was forked from is not listed separately.
   // The origin stays listed while the fork has no content yet, and when it is open or revealed.
   const superseded = new Set(sessions.filter(session => session.rewoundFrom && session.empty !== true).map(session => session.rewoundFrom!));
   sessions = sessions.filter(session => !superseded.has(session.sessionId) || session.sessionId === options.reveal || session.sessionId === options.selected);
-  sessions = sessions.filter(session => session.sessionId === options.reveal || (
-    (session.kind !== "claude" || !session.subagentOf) &&
-    (session.empty !== true || isActiveSession(session) || session.sessionId === options.selected ||
-      options.filter === "in_progress" && options.statuses?.includes(session.status))
-  ));
+  sessions = sessions.filter(session => session.sessionId === options.reveal ||
+    session.empty !== true || isActiveSession(session) || session.sessionId === options.selected ||
+    options.filter === "in_progress" && options.statuses?.includes(session.status));
   // Filter and hide the complete catalog first. This keeps children reachable when their
   // parent is absent, then nests only links whose two endpoints are visible together.
   const groups = groupDirectorySessions(sessions, machine, frozenOrder, options);

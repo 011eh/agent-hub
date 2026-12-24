@@ -250,6 +250,21 @@ test("composer catalogs and session actions expose supported operations and pres
   assert.equal((await f.post("/api/jobs", { sessionId: f.session.sessionId, prompt: "", items: [{ type: "image", path: "relative.png" }] })).status, 400);
 });
 
+test("goal actions bypass the job queue on a busy session and /init sends the AGENTS.md prompt", async t => {
+  const f = await fixture(t);
+  const sessionId = f.session.sessionId;
+  const commands = await (await fetch(`${f.url}/api/commands?kind=codex&cwd=${encodeURIComponent(f.root)}`)).json();
+  for (const name of ["goal", "init"]) assert.ok(commands.some((command: { name: string }) => command.name === name));
+  const init = await (await f.post("/api/jobs", { sessionId, prompt: "/init" })).json();
+  await waitFor(() => f.server.jobs.get(init.id).state === "completed");
+  assert.match(f.sends[0]!.text, /AGENTS\.md/);
+  f.store.upsertSession({ ...f.session, status: "running" });
+  const response = await f.post(`/api/sessions/${encodeURIComponent(sessionId)}/actions`, { action: "goal", args: "pause" });
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), {});
+  assert.deepEqual(f.actions, [{ nativeId: "external", action: "goal", args: "pause" }]);
+});
+
 test("typed Codex session commands dispatch actions and preserve ordinary slash prompts", async t => {
   const f = await fixture(t);
   const sessionId = f.session.sessionId;

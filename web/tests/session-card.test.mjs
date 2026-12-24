@@ -5,6 +5,9 @@ import { chromium, expect } from "@playwright/test";
 import { HubStore } from "../../src/core/store.ts";
 import { HubHttpServer } from "../../src/http/server.ts";
 
+// The automatic layout stretches a few cards to fill the board; layout assertions need the minimum height.
+const minimumHeight = page => page.addStyleTag({ content: ".board-cell { --board-cell-h: 186px !important; }" });
+
 async function fixture(t, populate) {
   const store = new HubStore(":memory:", []);
   const server = new HubHttpServer(store, { machine: "test", port: 0, database: ":memory:", ringSize: 100,
@@ -121,7 +124,8 @@ test("a panel targets its focused child request and leaves read-only approvals a
   await expect(card("read-only").locator(".approval-action")).toHaveCount(0);
   await card("read-only").press("y");
   await expect(card("parent").locator(".status-delegating")).toBeVisible();
-  await expect(card("parent").locator(".sc-footer .status-waiting_approval")).toBeVisible();
+  // The waiting children are listed in the card body; a delegating card has no status footer.
+  await expect(card("parent").locator('.sc-child[data-waiting="true"]')).toContainText(["Waiting for approval", "Waiting for approval"]);
   await card("parent").press("e");
   const panel = page.getByRole("dialog", { name: "parent" });
   await expect(panel).toBeFocused();
@@ -200,7 +204,8 @@ test("expanded recovery shows only the last two actions and keeps confirmation a
   await card("problem").press("e");
   await expect(recovery).toContainText("Connection lost");
   await expect(recovery.locator("code")).toHaveText(["Read file-2", "Read file-3"]);
-  await expect(panel).not.toContainText(/file-1|Recent tool calls/);
+  // The recovery block holds the last two; the recent actions section only adds the older one.
+  await expect(panel.locator(".board-panel-actions .sc-mono")).toHaveText(["Read file-1"]);
   await retry.click();
   await expect(recovery.locator("dialog")).toBeVisible();
   assert.equal(posts.length, 0);
@@ -236,7 +241,8 @@ test("running panel hides an earlier reply until the current turn responds", { t
   await card("running").press("e");
   await expect(panel).toContainText("Initial prompt");
   await expect(panel.locator(".board-panel-meta")).toContainText(/Running for \d+s/);
-  await expect(panel).not.toContainText(/Latest reply|Previous answer|Latest turn duration|notes.md/);
+  await expect(panel).not.toContainText(/Latest reply|Previous answer|Latest turn duration/);
+  await expect(panel.locator(".board-panel-actions")).toContainText("notes.md");
   await expect(panel.locator(".board-panel-reply")).toHaveCount(0);
   store.append({ sessionId, seq: 6, ts: new Date().toISOString(), type: "message", role: "assistant", text: "**New answer**" });
   await expect(panel.locator(".board-panel-reply strong")).toHaveText("New answer", { timeout: 10000 });
@@ -256,6 +262,7 @@ test("a failed descendant appears on the completed card, in the error filter and
     store.append({ sessionId, seq: 1, ts: at, type: "message", role: "user", text: "Review changes" });
     store.append({ sessionId, seq: 2, ts: at, type: "message", role: "assistant", text: "Review complete. ".repeat(50) });
   });
+  await minimumHeight(page);
   const parent = card("parent");
   await expect(parent).toHaveAttribute("data-state", "completed");
   await expect(parent.locator(".sc-reply")).toContainText("Review complete");
@@ -286,7 +293,7 @@ test("a failed descendant appears on the completed card, in the error filter and
 });
 
 test("completed cards fit the prompt, three reply lines, timing and footer in 186px", { timeout: 60000 }, async t => {
-  const { card } = await fixture(t, ({ add, at, store }) => {
+  const { page, card } = await fixture(t, ({ add, at, store }) => {
     const meta = { status: "idle", lastTurnMarker: "completed", lastTurnMarkerAt: at };
     add("done", meta);
     add("worker", { ...meta, parentSessionId: "test:codex:done" });
@@ -295,6 +302,7 @@ test("completed cards fit the prompt, three reply lines, timing and footer in 18
     for (const name of ["done", "no-prompt"]) store.append({ sessionId: "test:codex:" + name, seq: 2, ts: at,
       type: "message", role: "assistant", text: "All checks passed. ".repeat(50) });
   });
+  await minimumHeight(page);
   const done = card("done");
   await expect(done.locator(".sc-prompt")).toContainText("You: Review this");
   await expect(done.locator(".sc-prompt")).toHaveCSS("white-space", "nowrap");
@@ -304,8 +312,126 @@ test("completed cards fit the prompt, three reply lines, timing and footer in 18
     const reply = node.querySelector(".sc-reply");
     const body = node.querySelector(".sc-body");
     return [node.offsetHeight, node.scrollHeight - node.clientHeight, body.scrollHeight - body.clientHeight,
-      reply.offsetHeight / parseFloat(getComputedStyle(reply).lineHeight)];
+      Math.floor(reply.offsetHeight / parseFloat(getComputedStyle(reply).lineHeight))];
   }), [186, 0, 0, 3]);
   await expect(card("no-prompt")).toContainText("All checks passed");
   await expect(card("no-prompt").locator(".sc-prompt")).toHaveCount(0);
+});
+
+test("running cards list whole recent actions and label the hub's collect prompt", { timeout: 60000 }, async t => {
+  const { page, card } = await fixture(t, ({ add, at, store }) => {
+    add("busy", { status: "running" });
+    add("child", { status: "idle", parentSessionId: "test:codex:busy" });
+    const sessionId = "test:codex:busy";
+    store.append({ sessionId, seq: 1, ts: at, type: "message", role: "user",
+      text: "The following delegated jobs finished and their results remain uncollected. Collect each result." });
+    for (let i = 1; i <= 8; i++) store.append({ sessionId, seq: i + 1, ts: at, type: "tool_call",
+      callId: String(i), name: "Read", input: { file_path: "step-" + i } });
+  });
+  await minimumHeight(page);
+  const busy = card("busy");
+  await expect(busy.locator(".sc-prompt")).toHaveText("Collect delegated results");
+  await expect(busy.locator(".sc-action")).toContainText("step-8");
+  const visible = () => busy.locator(".sc-timeline").evaluate(box => {
+    const bounds = box.getBoundingClientRect();
+    const rows = [...box.children].map(row => row.getBoundingClientRect()).filter(row => row.left < bounds.right - 1);
+    return { count: rows.length, whole: rows.every(row => row.top >= bounds.top - .5 && row.bottom <= bounds.bottom + .5),
+      newestLast: rows.every(row => row.top <= rows[0].top) };
+  });
+  const small = await visible();
+  assert.ok(small.count >= 2 && small.count < 8, String(small.count));
+  assert.deepEqual([small.whole, small.newestLast], [true, true]);
+  await expect(busy.locator(".sc-details").filter({ hasText: "Running for" })).toBeInViewport({ ratio: 1 });
+  await page.addStyleTag({ content: ".board-cell { --board-cell-h: 400px !important; }" });
+  await expect.poll(async () => (await visible()).count).toBe(8);
+});
+
+test("completed cards show the completion time and reserve green for work in progress", { timeout: 60000 }, async t => {
+  const { card } = await fixture(t, ({ add, at, store }) => {
+    const asked = new Date(Date.parse(at) - 3 * 3600_000).toISOString();
+    add("done", { status: "idle", lastPromptAt: asked, lastTurnMarker: "completed", lastTurnMarkerAt: at });
+    store.append({ sessionId: "test:codex:done", seq: 1, ts: asked, type: "message", role: "assistant", text: "Done." });
+  });
+  const done = card("done");
+  await expect(done.locator(".sc-meta time")).toHaveText(/just now|1 ?m/i);
+  await expect(done.locator(".sc-result")).toHaveText(/^Took 3h .* · Completed at .*\d\d:\d\d$/);
+  const look = () => done.evaluate(node => {
+    const style = getComputedStyle(node);
+    const token = name => style.getPropertyValue(name).trim();
+    return [token("--sc-stripe") === token("--accent"), token("--sc-stripe") === token("--running"),
+      getComputedStyle(node.querySelector("h2")).fontWeight];
+  });
+  await expect(done).toHaveClass(/is-unread/);
+  assert.deepEqual(await look(), [true, false, "700"]);
+  await done.getByRole("button", { name: "Mark as read" }).click();
+  await expect(done).not.toHaveClass(/is-unread/);
+  assert.deepEqual(await look(), [false, false, "400"]);
+});
+
+test("action lines shorten the directory and keep the whole file name", { timeout: 60000 }, async t => {
+  const file = "D:/project/" + "a-rather-long-directory-name/".repeat(6) + "important-report.final.md";
+  const { page, card } = await fixture(t, ({ add, at, store }) => {
+    add("busy", { status: "running" });
+    store.append({ sessionId: "test:codex:busy", seq: 1, ts: at, type: "tool_call", callId: "1", name: "Read", input: { file_path: file } });
+  });
+  const line = card("busy").locator(".sc-action .sc-mono");
+  await expect(line).toHaveAttribute("title", "Read  " + file);
+  const layout = () => line.evaluate(node => {
+    const bounds = node.getBoundingClientRect();
+    const name = node.querySelector(".sc-path-name"), directory = node.querySelector(".sc-path-dir");
+    return [name.textContent, name.scrollWidth <= name.clientWidth, name.getBoundingClientRect().right <= bounds.right + .5,
+      directory.scrollWidth > directory.clientWidth];
+  });
+  assert.deepEqual(await layout(), ["/important-report.final.md", true, true, true]);
+  await card("busy").press("e");
+  await expect(page.getByRole("dialog", { name: "busy" }).locator(".board-panel-actions .sc-path-name")).toBeInViewport({ ratio: 1 });
+});
+
+
+test("a path in the middle of a command keeps its file name visible", { timeout: 60000 }, async t => {
+  const command = "Get-Content D:\\project\\" + "a-rather-long-directory-name\\".repeat(6) + "important-report.ts -Tail 5";
+  const { card } = await fixture(t, ({ add, at, store }) => {
+    add("busy", { status: "running" });
+    store.append({ sessionId: "test:codex:busy", seq: 1, ts: at, type: "tool_call", callId: "1", name: "Bash", input: { command } });
+  });
+  const line = card("busy").locator(".sc-action .sc-mono");
+  await expect(line).toHaveAttribute("title", "Bash  " + command);
+  assert.deepEqual(await line.evaluate(node => {
+    const bounds = node.getBoundingClientRect();
+    const name = node.querySelector(".sc-path-name"), directory = node.querySelector(".sc-path-dir");
+    return [name.textContent, name.scrollWidth <= name.clientWidth, name.getBoundingClientRect().right <= bounds.right + .5,
+      directory.scrollWidth > directory.clientWidth];
+  }), ["\\important-report.ts", true, true, true]);
+});
+
+test("the footer's subsession count carries a dot only while one is active", { timeout: 60000 }, async t => {
+  let update;
+  const { card } = await fixture(t, ({ add }) => {
+    update = add;
+    for (const [name, status] of [["busy", "running"], ["asking", "waiting_approval"], ["quiet", "idle"]]) {
+      add(name, { status: "running" });
+      add(name + "-child", { status, parentSessionId: "test:codex:" + name });
+    }
+  });
+  const count = name => card(name).locator(".sc-footer > span");
+  for (const name of ["busy", "asking", "quiet"]) await expect(count(name)).toHaveText("1 subsession");
+  await expect(count("busy").locator(".status-running")).toBeVisible();
+  await expect(count("asking").locator(".status-waiting_approval")).toBeVisible();
+  await expect(count("quiet").locator(".status-dot")).toHaveCount(0);
+  update("busy-child", { status: "idle", parentSessionId: "test:codex:busy" });
+  await expect(count("busy").locator(".status-dot")).toHaveCount(0);
+});
+
+
+test("a narrow child row gives up the tool name before the file name", { timeout: 60000 }, async t => {
+  const { card } = await fixture(t, ({ add, at, store }) => {
+    add("parent", { status: "idle", lastTurnMarker: "completed", lastTurnMarkerAt: at });
+    add("child", { title: "a child session with a long title", status: "running", parentSessionId: "test:codex:parent" });
+    store.append({ sessionId: "test:codex:child", seq: 1, ts: at, type: "tool_call", callId: "1", name: "PowerShell",
+      input: { command: "Get-Content D:\\project\\web\\tests\\card-preview.test.mjs -Tail 5" } });
+  });
+  const name = card("parent").locator(".sc-child .sc-path-name");
+  await expect(name).toHaveText("\\card-preview.test.mjs");
+  await expect.poll(() => name.evaluate(node => node.scrollWidth <= node.clientWidth &&
+    node.getBoundingClientRect().right <= node.parentElement.getBoundingClientRect().right + .5)).toBe(true);
 });

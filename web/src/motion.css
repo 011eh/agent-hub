@@ -67,9 +67,9 @@
   .system-section:nth-of-type(4) { animation-delay: 120ms; }
   .system-section:nth-of-type(n + 5) { animation-delay: 160ms; }
 
-  /* Keep session tabs and full-width activity toggles steady when pressed. */
+  /* Keep session tabs, full-width activity toggles and everything in the conversation view steady when pressed. */
   button:not(:disabled) { transition-property: background-color, color, border-color, box-shadow, transform; }
-  button:not(:disabled):not(.session-tab-item button, .block-toggle):active { transform: scale(0.96); }
+  button:not(:disabled):not(.session-tab-item button, .block-toggle, .session-view button):active { transform: scale(0.96); }
   /* Full-width list rows and headings must not shrink under the pointer; hover/selection colour is the feedback. */
   .session-sidebar button:not(:disabled):not(.session-tab-item button):active { transform: none; }
 

@@ -36,7 +36,7 @@ async function setup(t: TestContext, controlRecoverMs?: number, locks: Record<st
       if (startup.rejectCompact) peer.send({ id: message.id, error: { message: "Compaction unavailable" } });
       else peer.send({ id: message.id, result: {} });
     }
-    if (["review/start", "thread/name/set", "thread/revert"].includes(message.method ?? "")) peer.send({ id: message.id, result: {} });
+    if (["review/start", "thread/name/set", "thread/revert", "thread/goal/set", "thread/goal/clear"].includes(message.method ?? "")) peer.send({ id: message.id, result: {} });
     if (message.method === "thread/turns/list") peer.send({ id: message.id, result: { data: [{ id: "external-turn" }] } });
     if (message.method === "thread/resume") {
       if (threadId === "dispatched" && unloadedBeforeFirstTurn) peer.send({ id: message.id, error: { message: `no rollout found for thread id ${threadId}` } });
@@ -842,6 +842,21 @@ test("Codex resumes idle threads before compacting and reports native turn progr
   f.complete(threadId, "review-1", "completed", null, [{ id: "review-item", type: "exitedReviewMode", review: "Review result" }]);
   assert.deepEqual(await review.done, { outcome: "completed", finalText: "Review result" });
   await waitFor(() => f.events.find(event => event.type === "message" && event.text === "Review result"));
+});
+
+test("Codex goal commands apply during a turn and resume the thread only to activate a goal", async t => {
+  const f = await setup(t);
+  const threadId = "rollout-only";
+  const sent = () => f.peer.received.filter(message => message.params?.threadId === threadId);
+  await f.control.action(threadId, "goal", "pause");
+  await f.control.action(threadId, "goal", "clear");
+  assert.deepEqual(sent().map(message => [message.method, message.params?.status]), [["thread/goal/set", "paused"], ["thread/goal/clear", undefined]]);
+  await f.control.action(threadId, "goal", "Ship the release");
+  assert.deepEqual(sent().slice(2).map(message => message.method), ["thread/resume", "thread/goal/set"]);
+  assert.deepEqual(sent().at(-1)?.params, { threadId, status: "active", objective: "Ship the release" });
+  f.peer.send({ method: "turn/started", params: { threadId, turn: { id: "goal-1", status: "inProgress" } } });
+  await f.control.action(threadId, "goal", "resume");
+  assert.deepEqual(sent().at(-1)?.params, { threadId, status: "active" });
 });
 
 test("a rejected compaction RPC releases the idle subscription and reports its error", async t => {

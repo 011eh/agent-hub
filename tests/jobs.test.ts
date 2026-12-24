@@ -2462,3 +2462,24 @@ test("follow-ups reapply the session's approval policy and sandbox after a hub r
   for (let wait = 0; source.sends.length === sends && wait < 100; wait++) await delay(10);
   assert.deepEqual(source.sends.at(-1), { nativeId: "session:plain", text: "no settings" });
 });
+
+for (const byParent of [true, false]) {
+  test(`an interrupting follow-up ${byParent ? "from the parent silences" : "from elsewhere keeps"} the cancelled job report`, async t => {
+    const { source, store, runner } = fixture(t, 2);
+    const parentId = "local:codex:session:interrupting-parent";
+    store.upsertSession({ sessionId: parentId, machine: "local", kind: "codex", nativeId: "session:interrupting-parent", status: "running", capabilities: source.capabilities });
+    const child = runner.dispatch({ ...request("child work"), parentSessionId: parentId });
+    await waitJob(store, child.id, job => job.state === "running" && !!job.sessionId);
+    const sessionId = runner.get(child.id).sessionId!;
+    store.upsertSession({ sessionId, machine: "local", kind: "codex", nativeId: sessionId.slice("local:codex:".length), status: "running", capabilities: source.capabilities });
+    const next = await runner.dispatchChecked({ sessionId, prompt: "correction", interrupt: true, ...(byParent ? { parentSessionId: parentId } : {}) });
+    await waitJob(store, child.id);
+    assert.equal(store.getJob(child.id)?.state, "cancelled");
+    assert.equal(store.getJob(child.id)?.parentReportState, byParent ? "handled" : "direct");
+    store.upsertSession({ ...store.sessions.get(sessionId)!, status: "idle" });
+    await waitJob(store, next.id, job => job.state === "running");
+    source.complete(sessionId.slice("local:codex:".length), { outcome: "completed", finalText: "corrected" });
+    await waitJob(store, next.id);
+    assert.equal(store.getJob(next.id)?.parentReportState, byParent ? "direct" : undefined);
+  });
+}
