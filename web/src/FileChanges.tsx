@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { KeyboardEvent } from "react";
 import type { FileChange, FileChangesResponse, FileDiffResponse } from "./fileDiff.ts";
 import { FilePanelRequestError, fileError, fileRequest } from "./fileRequest";
+import { FileActions } from "./FileActions";
 import { Icon } from "./icons";
 import { text } from "./strings";
 
@@ -64,7 +65,8 @@ export function useFileDiff(sessionId: string | undefined, cwd: string | undefin
 
 const letters = { modified: "M", added: "A", deleted: "D", renamed: "R", untracked: "U" } as const;
 
-export function FileChanges({ changes, selected, onOpen, onRefresh }: {
+export function FileChanges({ sessionId, changes, selected, onOpen, onRefresh }: {
+  sessionId?: string;
   changes: ReturnType<typeof useFileChanges>;
   selected: (path: string) => boolean;
   onOpen: (file: FileChange) => void;
@@ -78,8 +80,8 @@ export function FileChanges({ changes, selected, onOpen, onRefresh }: {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     event.preventDefault();
     event.stopPropagation();
-    const row = event.currentTarget.parentElement;
-    (event.key === "ArrowDown" ? row?.nextElementSibling : row?.previousElementSibling)?.querySelector("button")?.focus();
+    const row = event.currentTarget.closest("li");
+    (event.key === "ArrowDown" ? row?.nextElementSibling : row?.previousElementSibling)?.querySelector<HTMLButtonElement>(".file-change")?.focus();
   };
   return <>
     <div className="file-changes-toolbar">
@@ -90,14 +92,16 @@ export function FileChanges({ changes, selected, onOpen, onRefresh }: {
       {files.map(file => {
         const at = file.relative.lastIndexOf("/");
         const status = text.fileChangeStatuses[file.status];
-        return <li key={file.path}><button type="button" className={`file-change${selected(file.path) ? " is-selected" : ""}`} data-status={file.status}
+        const row = <button type="button" className={`file-change${selected(file.path) ? " is-selected" : ""}`} data-status={file.status}
           aria-current={selected(file.path) || undefined} title={`${status} · ${file.oldRelative ? `${file.oldRelative} → ` : ""}${file.relative}`}
           onClick={() => onOpen(file)} onKeyDown={move}>
           <span className="file-change-status" role="img" aria-label={status}>{letters[file.status]}</span>
           <span className="file-change-name">{file.relative.slice(at + 1)}</span>
           <span className="file-change-directory">{at < 0 ? "" : file.relative.slice(0, at)}</span>
           {file.binary ? <span className="file-change-counts">{text.fileChangeBinary}</span> : <ChangeCounts additions={file.additions} deletions={file.deletions} />}
-        </button></li>;
+        </button>;
+        return <li key={file.path}>{file.status === "deleted" ? row
+          : <FileActions path={file.path} name={file.relative.slice(at + 1)} sessionId={sessionId}>{row}</FileActions>}</li>;
       })}
     </ul>
     {error ? <p className="inline-error file-tree-state" role="alert">{error}</p>

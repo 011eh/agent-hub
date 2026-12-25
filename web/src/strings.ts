@@ -245,6 +245,15 @@ const zhText = {
   delegatedBy: "父会话：{title}",
   selectedDelegation: "当前会话在这些子会话中",
   activeDelegation: "在进行中视图展开后，可看到符合筛选条件的子会话",
+  fileActions: "文件操作",
+  addToContext: "添加到对话上下文",
+  addedToContext: "已添加到上下文",
+  addContextUnavailable: "当前对话无法添加文件",
+  addLinesToContext: "添加第 {lines} 行到上下文",
+  copyLineReference: "复制路径和行号",
+  clearLineSelection: "清除选择",
+  excerptTooLarge: "选中内容过大，请缩小行范围",
+  browseFiles: "浏览文件",
 };
 const zhContextText = {
   cacheExpired: "≈{n} 未缓存", cacheExpiredDetail: "提示词缓存预计已过期",
@@ -402,6 +411,8 @@ const enText: typeof zhText = {
   olderDirectories: "Older directories", temporaryDirectories: "Temporary and tool directories", systemPage: "System",
   markdownTable: "Table, scroll horizontally", markdownImage: "Image link", delegated: "{n} subsessions", delegatedBy: "Parent: {title}",
   selectedDelegation: "The selected session is among these subsessions", activeDelegation: "Expand to see the subsessions that match the In progress filter",
+  fileActions: "File actions", addToContext: "Add to conversation context", addedToContext: "Added to context", addContextUnavailable: "This conversation cannot take files",
+  addLinesToContext: "Add to context: line(s) {lines}", copyLineReference: "Copy path with lines", clearLineSelection: "Clear selection", excerptTooLarge: "Selection is too large; select fewer lines", browseFiles: "Browse files",
 };
 const enContextText: typeof zhContextText = {
   cacheExpired: "~{n} uncached", cacheExpiredDetail: "Prompt cache likely expired",

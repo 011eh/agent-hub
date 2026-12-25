@@ -1,4 +1,8 @@
-import { Fragment, memo, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { maxExcerptChars } from "../../src/model/index";
+import { copyText } from "./clipboard";
+import { useFeedback } from "./FileActions";
+import { addFileContext } from "./fileContext";
 import type { ReactNode, RefObject } from "react";
 import { ChangeCounts, type useFileDiff } from "./FileChanges";
 import { markersByLine, pairRows, sideText, type DiffRow, type DiffHunk, type GutterMarker, type LineMarker } from "./fileDiff.ts";
@@ -158,7 +162,67 @@ function GutterOriginal({ marker, onClose, onOpenDiff }: { marker: GutterMarker;
   </span>;
 }
 
-export function FileSource({ path, content, complete, target, hunks, wrap, onOpenDiff }: {
+interface LineRange { anchor: number; head: number }
+
+/** Line of the source row holding a DOM position. */
+function lineAt(node: Node, offset: number): number | undefined {
+  const at = node instanceof Element ? node.childNodes[offset] ?? node : node;
+  const element = at instanceof Element ? at : at.parentElement;
+  const line = element?.closest<HTMLElement>("[data-file-line]")?.dataset.fileLine;
+  return line ? Number(line) : undefined;
+}
+
+/** Lines covered by a text selection inside `container`. */
+function selectedLines(container: HTMLElement): LineRange | undefined {
+  const selection = document.getSelection();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return undefined;
+  const range = selection.getRangeAt(0);
+  if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) return undefined;
+  const anchor = lineAt(range.startContainer, range.startOffset);
+  let head = lineAt(range.endContainer, range.endOffset);
+  if (anchor === undefined || head === undefined) return undefined;
+  // A selection ending before the first character of a line does not cover that line.
+  const code = container.querySelector(`[data-file-line="${head}"] > code`);
+  if (head > anchor && code) {
+    const before = document.createRange();
+    before.selectNodeContents(code);
+    if (range.compareBoundaryPoints(Range.START_TO_END, before) <= 0) head--;
+  }
+  return { anchor, head };
+}
+
+function LineSelectionBar({ start, end, path, sessionId, excerpt, onClear }: {
+  start: number;
+  end: number;
+  path: string;
+  sessionId: string | undefined;
+  excerpt: string;
+  onClear: () => void;
+}) {
+  const [feedback, show] = useFeedback();
+  const lines = start === end ? String(start) : `${start}-${end}`;
+  const tooLarge = excerpt.length > maxExcerptChars;
+  const add = () => {
+    const added = addFileContext(sessionId, { path, name: path.split(/[\\/]/).at(-1) || path, excerpt: { start, end, text: excerpt } });
+    show(added ? text.addedToContext : text.addContextUnavailable, !added);
+  };
+  const copy = async () => {
+    const copied = await copyText(`${path}:${lines}`);
+    show(copied ? text.copied : text.copyFailed, !copied);
+  };
+  return <div className="file-line-bar" role="toolbar" aria-label={text.fileActions}>
+    <button type="button" className="file-line-add" disabled={tooLarge} onClick={add}><Icon name="plus" size={13} />{text.addLinesToContext.replace("{lines}", lines)}</button>
+    <button type="button" title={`${path}:${lines}`} onClick={() => void copy()}><Icon name="copy" size={13} />{text.copyLineReference}</button>
+    <button type="button" onClick={onClear}><Icon name="x" size={13} />{text.clearLineSelection}</button>
+    {tooLarge ? <span className="inline-error" role="alert">{text.excerptTooLarge}</span> : null}
+    {feedback ? <span className={feedback.error ? "inline-error" : "file-line-feedback"} role="status">{feedback.text}</span> : null}
+  </div>;
+}
+
+export function FileSource({ path, content, complete, target, hunks, wrap, onOpenDiff, sessionId, absolute }: {
+  sessionId?: string;
+  /** Absolute form of `path`; lines cannot be offered to a conversation without it. */
+  absolute?: string;
   path: string;
   content: string;
   complete: boolean;
@@ -170,13 +234,72 @@ export function FileSource({ path, content, complete, target, hunks, wrap, onOpe
   const lines = useMemo(() => highlightSource(path, content).lines, [path, content]);
   const marks = useMemo(() => markersByLine(hunks ?? [], lines.length, complete), [hunks, lines.length, complete]);
   const [opened, setOpened] = useState<{ mark: LineMarker; line: number }>();
-  return <pre className={`file-preview-code${wrap ? " is-wrapped" : ""}`}>{lines.map((line, index) => {
+  // The last line of a partially loaded file may be cut off.
+  const selectable = complete ? lines.length : lines.length - 1;
+  const source = useRef<HTMLPreElement>(null);
+  const dragging = useRef(false);
+  const [selection, setSelection] = useState<LineRange & { path: string; content: string }>();
+  // Loading more appends to the content and keeps the selection; a reload or another file drops it.
+  const current = selection && selection.path === path && content.startsWith(selection.content) ? selection : undefined;
+  if (selection && !current) setSelection(undefined);
+  const start = current ? Math.min(current.anchor, current.head) : 0;
+  const end = current ? Math.max(current.anchor, current.head) : 0;
+  const excerpt = useMemo(() => start ? content.split("\n").slice(start - 1, end).join("\n").replace(/\r$/, "") : "", [content, start, end]);
+  const select = (anchor: number, head: number) => {
+    if (selectable < 1) return;
+    setSelection({ anchor: Math.min(anchor, selectable), head: Math.min(head, selectable), path, content });
+  };
+  const latest = useRef(select);
+  latest.current = select;
+  useEffect(() => {
+    const changed = () => {
+      const range = source.current && !dragging.current ? selectedLines(source.current) : undefined;
+      if (range) latest.current(range.anchor, range.head);
+    };
+    const release = () => { dragging.current = false; };
+    document.addEventListener("selectionchange", changed);
+    document.addEventListener("mouseup", release);
+    return () => {
+      document.removeEventListener("selectionchange", changed);
+      document.removeEventListener("mouseup", release);
+    };
+  }, []);
+  const selected = Boolean(current);
+  useEffect(() => {
+    if (!selected) return;
+    const keydown = (event: KeyboardEvent) => {
+      // Fields and open change markers handle their own Escape first.
+      if (event.key !== "Escape" || event.defaultPrevented || event.target instanceof Element && event.target.closest("input, textarea, .file-gutter-mark, .file-gutter-original")) return;
+      event.preventDefault();
+      document.getSelection()?.removeAllRanges();
+      setSelection(undefined);
+    };
+    // Capture, so the file panel does not also close the preview tab.
+    window.addEventListener("keydown", keydown, true);
+    return () => window.removeEventListener("keydown", keydown, true);
+  }, [selected]);
+  const clear = () => {
+    document.getSelection()?.removeAllRanges();
+    setSelection(undefined);
+  };
+  return <><pre ref={source} className={`file-preview-code${wrap ? " is-wrapped" : ""}`}>{lines.map((line, index) => {
     const number = index + 1;
     const group = marks.get(number);
     const original = opened?.line === number && group?.includes(opened.mark) ? opened.mark : undefined;
     return <Fragment key={number}>
-      <span className={`file-preview-line${target === number ? " is-target" : ""}`} data-file-line={number}>
-        <b aria-hidden="true">{number}</b>
+      <span className={`file-preview-line${target === number ? " is-target" : ""}${number >= start && number <= end ? " is-selected-line" : ""}`} data-file-line={number}
+        onMouseEnter={event => {
+          if (!dragging.current) return;
+          if (event.buttons & 1) select(current?.anchor ?? number, number);
+          else dragging.current = false;
+        }}>
+        <b aria-hidden="true" onMouseDown={event => {
+          if (event.button !== 0 || number > selectable) return;
+          event.preventDefault();
+          document.getSelection()?.removeAllRanges();
+          dragging.current = true;
+          select(event.shiftKey && current ? current.anchor : number, number);
+        }}>{number}</b>
         {group?.map(mark => {
           const open = opened?.mark.marker === mark.marker;
           return <GutterMark key={mark.change} mark={mark} open={open} onToggle={() => setOpened(open ? undefined : { mark, line: number })} />;
@@ -185,5 +308,7 @@ export function FileSource({ path, content, complete, target, hunks, wrap, onOpe
       </span>
       {original && <GutterOriginal marker={original.marker} onClose={() => setOpened(undefined)} onOpenDiff={() => onOpenDiff(original.change)} />}
     </Fragment>;
-  })}</pre>;
+  })}</pre>
+  {current && absolute ? <LineSelectionBar key={`${start}-${end}`} start={start} end={end} path={absolute} sessionId={sessionId} excerpt={excerpt} onClear={clear} /> : null}
+  </>;
 }

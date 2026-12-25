@@ -4,6 +4,7 @@ import { clip, withoutFileMentions, type Block } from "./timeline.ts";
 import { isCompactionJob } from "./compaction.ts";
 import { clip as codexClip, MAX_TEXT } from "../../src/sources/codex/text.ts";
 import { hasVisibleText, prefixedPrompt } from "../../src/model/session.ts";
+import { lineSuffix, messageFile, type MessageFile } from "../../src/model/excerpts.ts";
 
 export interface PendingSend {
   id: string;
@@ -103,15 +104,19 @@ function fileImageSrc(path: string, context: MessageAttachmentContext): string |
 export function composerImages(tokens: ComposerToken[], context: MessageAttachmentContext = {}): { src: string; alt?: string; file?: string }[] {
   return tokens.flatMap(token => {
     const item = token.item;
-    if (item?.type !== "image" && (item?.type !== "file" || !imageFile.test(item.path))) return [];
+    if (item?.type !== "image" && (item?.type !== "file" || item.excerpt || !imageFile.test(item.path))) return [];
     const src = token.src ?? (item.type === "image" ? inputItemToken(item, token.id).src : undefined) ?? fileImageSrc(item.path, context);
     return src ? [{ src, ...(item.type === "file" ? { alt: item.name, file: item.path } : {}) }] : [];
   });
 }
 
+export function tokenFiles(tokens: ComposerToken[]): MessageFile[] {
+  return tokens.flatMap(token => token.item?.type === "file" ? [messageFile(token.item)] : []);
+}
+
 export function messageAttachments({ text, files = [], images = [], tokens = [], ...context }: MessageAttachmentContext & {
   text: string;
-  files?: { name: string; path: string }[];
+  files?: MessageFile[];
   images?: { src: string; alt?: string; file?: string }[];
   tokens?: ComposerToken[];
 }) {
@@ -120,12 +125,10 @@ export function messageAttachments({ text, files = [], images = [], tokens = [],
     const absolute = (path: string) => /^(?:[a-z]:[\\/]|[\\/])/i.test(path) || !context.cwd ? path : `${context.cwd}/${path}`;
     return sameDirectory(absolute(a), absolute(b));
   };
-  const addFile = (file: { name: string; path: string }) => {
-    if (!attachments.some(existing => sameFile(existing.path, file.path))) attachments.push(file);
+  const addFile = (file: MessageFile) => {
+    if (!attachments.some(existing => lineSuffix(existing.lines) === lineSuffix(file.lines) && sameFile(existing.path, file.path))) attachments.push(file);
   };
-  for (const token of tokens) {
-    if (token.item?.type === "file") addFile({ name: token.item.name, path: token.item.path });
-  }
+  tokenFiles(tokens).forEach(addFile);
   // A standalone mention can include unquoted spaces, as in native Claude input.
   for (const line of text.split("\n")) {
     const mention = /^\s*@(.+?)\s*$/.exec(line)?.[1];
@@ -140,7 +143,7 @@ export function messageAttachments({ text, files = [], images = [], tokens = [],
   }
   const previews = images.length ? [...images] : composerImages(tokens, context);
   for (const file of attachments) {
-    if (!imageFile.test(file.path)) continue;
+    if (file.lines || !imageFile.test(file.path)) continue;
     const src = fileImageSrc(file.path, context);
     const included = previews.findIndex(image => {
       if (image.src === src || sameFile(image.src, file.path) || image.file && sameFile(image.file, file.path)) return true;
@@ -160,7 +163,8 @@ function inputItems({ job, send }: Input) {
 
 function inputFiles(input: Input, includeSkills = false) {
   const items = inputItems(input);
-  return items.flatMap(item => item.type === "file" || includeSkills && item.type === "skill" ? [{ name: item.name, path: item.path }] : []);
+  return items.flatMap(item => item.type === "file" ? [messageFile(item)]
+    : includeSkills && item.type === "skill" ? [{ name: item.name, path: item.path }] : []);
 }
 
 /** 拆出消息开头的 `/名称`，页面把它们显示为标签；`/home/x` 这类路径不算。 */
@@ -189,19 +193,28 @@ function sentText(members: Input[]) {
 // （通常是换行）在从转录返回时会变成单个空格。
 const commandText = (text: string) => text.trim().replace(/^(\/[^\s/]+)\s+/, "$1 ");
 
+function sameFiles(left: MessageFile[], right: MessageFile[]) {
+  return left.length === right.length && left.every((file, i) =>
+    lineSuffix(file.lines) === lineSuffix(right[i]!.lines) && sameDirectory(file.path, right[i]!.path));
+}
+
 function matchesInputText(block: UserMessage, prompt: string, files: NonNullable<UserMessage["files"]>) {
-  const native = block.files;
-  if (native?.length && (native.length !== files.length || native.some((file, i) => !sameDirectory(file.path, files[i]!.path)))) return false;
+  const whole = files.filter(file => !file.lines);
+  if (block.files?.length) {
+    // Excerpts are always parsed back from the transcript, which may lack the whole files.
+    const native = block.files.filter(file => !file.lines);
+    if (!sameFiles(block.files.filter(file => file.lines), files.filter(file => file.lines)) || native.length && !sameFiles(native, whole)) return false;
+  }
   const expected = commandText(prompt);
   if (commandText(block.text) === expected) return true;
-  if (!files.length) return false;
-  const stripped = withoutFileMentions(block.text, files);
+  if (!whole.length) return false;
+  const stripped = withoutFileMentions(block.text, whole);
   if (commandText(stripped) !== expected) return false;
   // Older Claude transcripts can carry file paths only in trailing @mentions.
   const mentions = block.text.slice(stripped.length).split("\n").map(line => line.trim()).filter(Boolean);
-  return mentions.length === files.length && mentions.every((line, i) => {
+  return mentions.length === whole.length && mentions.every((line, i) => {
     const path = line.slice(1);
-    return !/^(?:[a-z]:[\\/]|[\\/])/i.test(path) || sameDirectory(path, files[i]!.path);
+    return !/^(?:[a-z]:[\\/]|[\\/])/i.test(path) || sameDirectory(path, whole[i]!.path);
   });
 }
 

@@ -4,6 +4,7 @@ import { labels, text } from "./strings.ts";
 import { isCodexToolCallText } from "../../src/model/tool-call-text.ts";
 import { failureMessage, genericFailure, sameFailure, type Failure } from "../../src/model/failures.ts";
 import { hasVisibleText } from "../../src/model/session.ts";
+import type { MessageFile } from "../../src/model/excerpts.ts";
 
 type Base = { key: string; ts: string; seq: number; endTs?: string; endSeq?: number };
 // Compacted events retain the first completion's sequence for equal timestamps.
@@ -24,7 +25,7 @@ export type Block = Base &
         injected?: InjectedContext;
         claudeCommandRecord?: { uuid: string; parentUuid?: string };
         images?: { src: string }[];
-        files?: { name: string; path: string }[];
+        files?: MessageFile[];
         questions?: ApprovalQuestion[];
         delivery?: "async";
         /** Claude 合并到该消息中的其他排队输入的 UUID。 */
@@ -77,7 +78,9 @@ export const emptyTimeline = (): Timeline => ({
 });
 const MAX_EVENTS = 5000;
 /** Claude receives attached files as trailing "@path" lines; the file chips already show them. */
-export function withoutFileMentions(text: string, files?: { name?: string; path?: string }[]): string {
+export function withoutFileMentions(text: string, files?: Partial<MessageFile>[]): string {
+  // Excerpts are not mentioned by path.
+  files = files?.filter(file => !file.lines);
   if (!files?.length) return text;
   const normalize = (value: string) => {
     const path = value.replace(/\\/g, "/").replace(/\/+$/, "");

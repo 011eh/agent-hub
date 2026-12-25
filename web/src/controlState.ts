@@ -1,7 +1,8 @@
 import type { ApprovalPolicy, ClaudeProfile, ComposerConfiguration, ComposerModel, ComposerSettings, InputItem, Job, JobKind, MachineMeta, SessionMeta } from "./model";
 import { isApprovalPolicy, isSandboxMode } from "./model.ts";
 import { attachmentText as a, composerText as c, controlText as t } from "./strings.ts";
-import { readPreference, savePreference } from "./utils.ts";
+import { newClientId, readPreference, savePreference } from "./utils.ts";
+import { lineSuffix, messageFile, splitExcerpts } from "../../src/model/excerpts.ts";
 import { sameFailure, type Failure } from "../../src/model/failures.ts";
 
 export function activeJob(job: Job): boolean {
@@ -246,7 +247,7 @@ export interface ComposerToken {
 export type Draft = { text: string; items?: InputItem[]; tokens?: ComposerToken[] };
 
 export function inputItemToken(item: InputItem, id: string): ComposerToken {
-  if ("name" in item) return { id, name: item.name, item };
+  if ("name" in item) return { id, name: item.type === "file" ? item.name + lineSuffix(messageFile(item).lines) : item.name, item };
   const upload = /(?:^|[/\\])uploads[/\\]\d{4}-\d{2}-\d{2}[/\\]([a-f0-9-]{36})-([^/\\]+)$/i.exec(item.path);
   return { id, name: upload?.[2] ?? directoryName(item.path), item, src: upload ? "/api/uploads/" + upload[1] : undefined };
 }
@@ -259,10 +260,13 @@ export function loadDraft(key: string): Draft {
   if (pendingDrafts.size) flushDrafts();
   const draft = readPreference<Record<string, Draft>>("drafts", {})[key] ?? { text: "" };
   const tokens = draft.tokens ?? draft.items?.map((item, index) => inputItemToken(item, "legacy-" + index));
-  return { text: draft.text, tokens: tokens?.map(token => ({ ...token,
+  // A rewound prompt comes back as the text the agent received, with its excerpts inline.
+  const { text, items } = splitExcerpts(draft.text);
+  const excerpts = items.map(item => inputItemToken(item, newClientId()));
+  return { text, tokens: tokens || excerpts.length ? [...(tokens ?? []).map(token => ({ ...token,
     src: token.src?.startsWith("blob:") ? undefined : token.src,
     ...(token.uploading ? { uploading: false, error: a.uploadInterrupted } : {}),
-  })) };
+  })), ...excerpts] : undefined };
 }
 
 // Typing updates the draft on every keystroke. Rewriting the whole drafts record to

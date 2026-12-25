@@ -27,7 +27,7 @@ import { useActivityDetail, type ActivityDetail } from "./activityDetail";
 import { compactionBlocks } from "./compaction";
 import { hasVisibleText } from "../../src/model/session.ts";
 import { timelineMotionStateFor, unseenTimelineRowKeys } from "./timelineMotion";
-import { composerImages } from "./sessionSends";
+import { composerImages, tokenFiles } from "./sessionSends";
 import { prefixedPrompt } from "../../src/model/session.ts";
 import type { FileOpenResult } from "./FilePanel";
 import { insertEchoesAtSendBoundary } from "./echoOrder";
@@ -333,14 +333,14 @@ export function TimelineView({
         if (block.k !== "msg") return block;
         const images = block.images?.length ? block.images : block.key === firstPrompt?.key ? composerImages(initialTokens, { sessionId: id }) : delivery?.rowImages.get(block.key);
         const files = block.files?.length ? block.files : block.key === firstPrompt?.key
-          ? initialTokens.flatMap(token => token.item?.type === "file" ? [{ name: token.item.name, path: token.item.path }] : []) : delivery?.rowFiles.get(block.key);
+          ? tokenFiles(initialTokens) : delivery?.rowFiles.get(block.key);
         return images?.length || files?.length ? { ...block, images, files } : block;
       });
       if (pendingPrompt) blocks.unshift({ k: "msg", role: "user", streaming: false, key: initialKey, seq: 0, ts: tasks.session?.startedAt ?? tasks.session?.updatedAt ?? new Date().toISOString(),
         // Claude 的技能和命令以 `/名称` 前缀进入转录，回显保持一致。
         text: tasks.session?.kind === "claude" ? prefixedPrompt(initialPrompt, initialTokens.flatMap(token => token.item?.type === "skill" || token.item?.type === "command" ? [token.item] : []), true) : initialPrompt,
         images: composerImages(initialTokens, { sessionId: id }),
-        files: initialTokens.flatMap(token => token.item?.type === "file" ? [{ name: token.item.name, path: token.item.path }] : []) });
+        files: tokenFiles(initialTokens) });
       if (delivery?.echoes.length) blocks = insertEchoesAtSendBoundary(blocks, delivery.echoes);
       const failure = tasks.session?.lastError;
       if (catalog.sourcesReady && data.settled && tasks.session?.status === "error" && failure &&

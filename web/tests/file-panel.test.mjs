@@ -91,7 +91,7 @@ test("file panel opens from the session header, previews tree and tool paths, is
     await panel.waitFor();
     const firstChip = page.getByRole("button", { name: `Preview file in the file panel: ${firstFile}` });
     await firstChip.waitFor();
-    const chipDefault = firstChip.locator("xpath=..").getByRole("button", { name: `Open file with the default app: ${firstFile}` });
+    const chipDefault = page.locator(".message-file-item").filter({ has: firstChip }).getByRole("button", { name: `Open file with the default app: ${firstFile}` });
     await chipDefault.hover();
     await page.waitForFunction(element => getComputedStyle(element).pointerEvents === "auto", await chipDefault.elementHandle());
     const chipOpen = waitForFileOpen();
@@ -197,7 +197,7 @@ test("file panel opens from the session header, previews tree and tool paths, is
     await panel.waitFor();
     await firstChip.click();
     const treeFirst = panel.locator(".file-tree-item").filter({ hasText: "first.txt" });
-    assert.equal(await treeFirst.locator("button").count(), 1, "default-app action remains separate from tree selection");
+    assert.equal(await treeFirst.locator(".file-tree-row button").count(), 0, "row actions remain separate from tree selection");
     const treeOpen = waitForFileOpen();
     await treeFirst.getByRole("button", { name: `Open file with the default app: ${firstFile}` }).click();
     assert.equal((await treeOpen).status(), 200);

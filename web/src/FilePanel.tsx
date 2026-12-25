@@ -10,6 +10,7 @@ import { Markdown } from "./components";
 import "./filePanel.css";
 import { FileChanges, useFileChanges, useFileDiff } from "./FileChanges";
 import { FileDiff, FileSource } from "./FileDiff.tsx";
+import { absolutePath, FileActions, FileLinkContext } from "./FileActions";
 
 export interface FileOpenRequest {
   sessionId: string;
@@ -99,7 +100,7 @@ export function FileOpenButton({ path, openAllowed, onOpenDefaultFile, className
           else if (result.action === "reveal") setFeedback({ text: text.fileRevealSuccess, error: false });
         } catch { setFeedback({ text: text.fileOpenFailed, error: true }); }
         finally { setBusy(false); }
-      }}><Icon name="externalOpen" size={14} /></button> : null}
+      }}><Icon name="externalOpen" size={13} /></button> : null}
     {feedback ? <span className={feedback.error ? "file-open-feedback inline-error" : "file-open-feedback file-panel-action-status"} role={feedback.error ? "alert" : "status"}>{feedback.text}</span> : null}
   </span>;
 }
@@ -1019,7 +1020,10 @@ export function FilePanel({ sessionId, cwd, browseCwd, request, openAllowed, onO
             {isDirectory ? <Icon name="folder" size={14} /> : <FileTypeIcon name={entry.name} />}<span className="file-tree-name">{entry.name}</span>
             {!isDirectory && entry.size !== null ? <span className="file-tree-size">{formatSize(entry.size)}</span> : null}
           </div>
-          {!isDirectory ? <FileOpenButton path={entry.path} openAllowed={openAllowed} onOpenDefaultFile={onOpenDefaultFile} className="file-tree-open" /> : null}
+          {!isDirectory ? <>
+            <FileOpenButton path={entry.path} openAllowed={openAllowed} onOpenDefaultFile={onOpenDefaultFile} className="file-tree-open" />
+            <FileActions path={entry.path} name={entry.name} sessionId={sessionId}>{null}</FileActions>
+          </> : null}
         </div>
         {isDirectory && isExpanded ? <ul className="file-tree-children" role="group">
           {loadingDirs[entry.path] && !result ? <li className="file-tree-note" role="none"><span role="status">{text.loading}</span></li> : null}
@@ -1069,7 +1073,7 @@ export function FilePanel({ sessionId, cwd, browseCwd, request, openAllowed, onO
           <button type="button" aria-pressed={!showChanges} onClick={() => setShowChanges(false)}>{text.fileTree}</button>
           <button type="button" aria-pressed={showChanges} onClick={() => setShowChanges(true)}>{text.fileChanges}</button>
         </div>
-        {showChanges ? <FileChanges changes={changes} selected={path => samePath(previewPath, path)}
+        {showChanges ? <FileChanges sessionId={sessionId} changes={changes} selected={path => samePath(previewPath, path)}
           onOpen={file => openPreview(file.path, undefined, 0)} onRefresh={refreshChanges} /> : <>
         <div className="file-tree-filter">
           <div className="file-tree-filter-input">
@@ -1097,12 +1101,13 @@ export function FilePanel({ sessionId, cwd, browseCwd, request, openAllowed, onO
         {results ? <div className="file-search-results" role="listbox" aria-label={text.fileSearchResults}>
           {results.entries.map((entry, index) => {
             const directory = relativeDirectory(entry.path, root?.path ?? treeRoot!).replaceAll("\\", "/");
-            return <button type="button" key={entry.path} id={`file-search-result-${index}`} role="option" aria-selected={index === searchIndex} aria-label={entry.name}
+            const row = <button type="button" key={entry.path} id={`file-search-result-${index}`} role="option" aria-selected={index === searchIndex} aria-label={entry.name}
               className="file-search-result" title={entry.path} onClick={() => { setSearchIndex(index); openSearchResult(entry); }}>
               {entry.kind === "directory" ? <Icon name="folder" size={14} /> : <FileTypeIcon name={entry.name} />}
               <span className="file-search-name"><Highlighted value={entry.name} query={normalizedFilter} /></span>
               <span className="file-search-directory">{directory}</span>
             </button>;
+            return entry.kind === "directory" ? row : <FileActions key={entry.path} path={entry.path} name={entry.name} sessionId={sessionId}>{row}</FileActions>;
           })}
           {!results.entries.length ? <p className="file-tree-state" role="status">{text.fileNoFilterMatches}</p> : null}
           {results.truncated ? <p className="file-tree-state" role="status">{text.fileSearchTruncated}</p> : null}
@@ -1177,10 +1182,12 @@ export function FilePanel({ sessionId, cwd, browseCwd, request, openAllowed, onO
             <button type="button" className="file-preview-back" onClick={() => showChanges ? activateTab(undefined) : closeTab(preview.id)}>
               <Icon name="arrowLeft" size={14} />{showChanges ? text.fileBackToChanges : text.fileBackToTree}
             </button>
-            <div className="file-preview-path">
-              <strong title={previewData?.path ?? preview.path}>{fileName(previewData?.path ?? preview.path)}</strong>
-              {previewDirectory ? <CompactPath className="file-preview-relative" path={previewDirectory} title={previewPath} /> : null}
-            </div>
+            <FileActions key={previewPath} path={absolutePath(previewPath, browseRoot) ?? previewPath} name={fileName(previewPath)} sessionId={sessionId}>
+              <div className="file-preview-path">
+                <strong title={previewData?.path ?? preview.path}>{fileName(previewData?.path ?? preview.path)}</strong>
+                {previewDirectory ? <CompactPath className="file-preview-relative" path={previewDirectory} title={previewPath} /> : null}
+              </div>
+            </FileActions>
             <div className="file-preview-actions">
               {comparing || (status && status !== "unchanged") ? <button type="button" className="header-icon-button file-preview-diff" aria-pressed={comparing}
                 aria-label={deleted && comparing ? text.fileChangeStatuses.deleted : comparing ? text.fileDiffHide : text.fileDiffShow} title={deleted ? text.fileChangeStatuses.deleted : comparing ? text.fileDiffHide : text.fileDiffShow}
@@ -1217,9 +1224,9 @@ export function FilePanel({ sessionId, cwd, browseCwd, request, openAllowed, onO
             <img src={image.url} alt={fileName(previewData.path)} onLoad={() => setImageReady(true)} onError={() => setImageFailed(true)} /></button></div> : null}
           {zoomed && imageSrc && previewData ? <ImageViewer images={[{ src: imageSrc, alt: fileName(previewData.path) }]} initial={0} onClose={() => setZoomed(false)} /> : null}
           {previewData && !previewData.binary && !imageReady ? isMarkdown && !preview.markdownSource
-            ? <div key={-preview.id} data-scroll-key={-preview.id} className="file-markdown-preview" ref={previewScroll} onScroll={event => { scrollPositions.current.set(-preview.id, event.currentTarget.scrollTop); }}><Markdown value={previewData.content} onOpenFile={openPreview} /></div>
+            ? <div key={-preview.id} data-scroll-key={-preview.id} className="file-markdown-preview" ref={previewScroll} onScroll={event => { scrollPositions.current.set(-preview.id, event.currentTarget.scrollTop); }}><FileLinkContext.Provider value={{ sessionId, cwd: browseRoot }}><Markdown value={previewData.content} onOpenFile={openPreview} /></FileLinkContext.Provider></div>
             : <div key={preview.id} data-scroll-key={preview.id} className="file-preview-scroll" ref={previewScroll} onScroll={event => { scrollPositions.current.set(preview.id, event.currentTarget.scrollTop); }}>
-              <FileSource path={previewData.path} content={previewData.content} target={preview.line} complete={previewData.nextOffset === null}
+              <FileSource sessionId={sessionId} absolute={absolutePath(previewData.path, browseRoot)} path={previewData.path} content={previewData.content} target={preview.line} complete={previewData.nextOffset === null}
                 hunks={comparison.diff?.hunks} wrap={wrapLines} onOpenDiff={toggleDiff} />
             </div> : null}
           {previewData && !previewData.binary && previewData.nextOffset !== null ? <div className="file-preview-more"><p role="status">{text.fileContentTruncated}</p><button type="button" className="file-load-more" disabled={previewLoading} onClick={() => void loadMore()}>{previewLoading ? text.loading : text.fileLoadMore}</button></div> : null}

@@ -1,0 +1,52 @@
+/* The action group floats over its surroundings, so revealing it never moves anything. */
+.file-actions { position: relative; display: inline-flex; min-width: 0; max-width: 100%; align-items: center; vertical-align: baseline; }
+.file-actions-group { position: absolute; z-index: 6; right: 0; bottom: calc(100% - 4px); display: flex; gap: 1px; padding: 1px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); box-shadow: var(--shadow-sm); white-space: nowrap; opacity: 0; pointer-events: none; }
+.file-actions:hover > .file-actions-group, .file-actions:focus-within > .file-actions-group { opacity: 1; pointer-events: auto; }
+.file-actions-group > button { display: inline-grid; flex: none; place-items: center; width: 22px; height: 22px; min-height: 0; padding: 0; border: 0; border-radius: var(--radius-sm); color: var(--muted); background: transparent; cursor: pointer; }
+.file-actions-group > button:hover, .file-actions-group > button:focus-visible { color: var(--accent-text); background: var(--accent-soft); }
+.file-actions-group > button:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: -1px; }
+.file-actions-feedback { position: absolute; z-index: 7; top: calc(100% + 2px); right: 0; width: max-content; max-width: min(320px, 80vw); padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-2); background: var(--surface); box-shadow: var(--shadow-sm); font: var(--font-small) var(--font-sans); white-space: normal; }
+.file-actions-feedback.inline-error { color: var(--error); }
+
+/* Rows: the group sits inside the row's right end, because scrolling lists clip anything above it. */
+.file-changes > li > .file-actions, .file-search-results > .file-actions { display: flex; width: 100%; }
+.file-changes > li > .file-actions > .file-actions-group,
+.file-search-results > .file-actions > .file-actions-group,
+.file-preview-header > .file-actions > .file-actions-group { top: 50%; right: 3px; bottom: auto; transform: translateY(-50%); }
+.file-preview-header > .file-actions > .file-preview-path { flex: 1; }
+
+/* The tree row and the tool row are targeted by child selectors, so their actions are siblings. */
+.file-tree-item > .file-actions { position: absolute; z-index: 3; top: 0; right: 27px; bottom: 0; }
+.file-tree-item > .file-actions > .file-actions-group { position: static; gap: 2px; padding: 0; border: 0; background: transparent; box-shadow: none; }
+.file-tree-item:hover > .file-actions > .file-actions-group,
+.file-tree-entry:focus-visible > .file-tree-item > .file-actions > .file-actions-group { opacity: 1; pointer-events: auto; }
+/* Tree buttons match the sidebar row actions: bare icons with a neutral hover. */
+.file-tree-item > .file-tree-open > .file-open-default { flex-basis: 22px; width: 22px; height: 22px; }
+.file-tree-item > .file-actions > .file-actions-group > button:is(:hover, :focus-visible),
+.file-tree-item > .file-tree-open > .file-open-default:is(:hover, :focus-visible) { color: var(--text); background: var(--hover); }
+/* Without a box behind them, the row has to leave room so the name and size do not run under the icons. */
+@media (hover: hover) and (pointer: fine) {
+  .file-tree-entry > .file-tree-item.has-default-open:is(:hover, :focus-within) > .file-tree-row,
+  .file-tree-entry:focus-visible > .file-tree-item.has-default-open > .file-tree-row { padding-right: 78px; }
+}
+.tool-block.has-file-actions { position: relative; }
+.tool-block > .file-actions { position: absolute; top: 0; right: 0; }
+.tool-block > .block-toggle:hover + .file-actions > .file-actions-group,
+.tool-block > .block-toggle:focus-visible + .file-actions > .file-actions-group { opacity: 1; pointer-events: auto; }
+
+/* Without hover the buttons are always shown and take their own space. */
+@media (hover: none), (pointer: coarse) {
+  .file-actions-group, .file-preview-header > .file-actions > .file-actions-group,
+  .file-changes > li > .file-actions > .file-actions-group,
+  .file-search-results > .file-actions > .file-actions-group { position: static; flex: none; transform: none; box-shadow: none; opacity: 1; pointer-events: auto; }
+  .file-actions-group > button { width: 28px; height: 28px; }
+  .file-tree-item > .file-actions { right: 33px; }
+  .file-tree-item > .file-tree-open > .file-open-default { flex-basis: 28px; width: 28px; height: 28px; }
+  .file-tree-item.has-default-open > .file-tree-row { padding-right: 96px; }
+  .tool-block > .file-actions { top: 50%; transform: translateY(-50%); }
+  .tool-block:has(> .tool-body) > .file-actions { top: 0; transform: none; }
+  .tool-block.has-file-actions > .block-toggle { padding-right: 64px; }
+  /* The chip's default-app button is positioned over the item's right end, after the actions. */
+  .message-file-item:has(> .message-file-open-default) { padding-right: 32px; }
+  .message-file-item:has(> .message-file-open-default) .message-file-button { padding-right: var(--space-2); }
+}

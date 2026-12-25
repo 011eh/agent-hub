@@ -1,22 +1,25 @@
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import type { ComponentProps } from "react";
 import { createPortal } from "react-dom";
 import { authHeaders } from "./data";
 import { attachmentText as a, text } from "./strings";
 import { Icon } from "./icons";
 import type { FileOpenResult } from "./FilePanel";
+import { absolutePath, FileActions, FileLinkContext } from "./FileActions";
+import { TaskContext } from "./TaskContext";
+import { lineSuffix, type MessageFile } from "../../src/model/excerpts.ts";
 import "./messageAttachments.css";
 
 export { messageAttachments } from "./sessionSends";
 
 export interface MessageImage { src: string; alt?: string; file?: string }
-export interface MessageFile { name: string; path: string }
+export type { MessageFile };
 
 // 显示为缩略图的文件不需要名称标签；如果缩略图加载失败，标签会重新出现。
 export function useFileChips(files: MessageFile[] = [], images: MessageImage[] = []) {
   const [failed, setFailed] = useState<Set<string>>(() => new Set());
   return {
-    chips: files.filter(file => !images.some(image => image.file === file.path && !failed.has(image.src))),
+    chips: files.filter(file => file.lines || !images.some(image => image.file === file.path && !failed.has(image.src))),
     onImageFailure: (src: string) => setFailed(value => value.has(src) ? value : new Set(value).add(src)),
   };
 }
@@ -223,20 +226,25 @@ export function MessageImages({ images = [], onFailure }: { images?: MessageImag
 
 export function MessageFiles({ files = [], onOpenFile, onOpenDefaultFile, openAllowed = false }: {
   files?: MessageFile[];
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: (path: string, line?: number) => void;
   onOpenDefaultFile?: (path: string) => Promise<FileOpenResult>;
   openAllowed?: boolean;
 }) {
   const [feedback, setFeedback] = useState<Record<string, { text: string; error: boolean }>>({});
+  const { session } = useContext(TaskContext);
+  const { sessionId, cwd } = useContext(FileLinkContext) ?? { sessionId: session?.sessionId, cwd: session?.cwd };
   if (!files.length) return null;
   return <div className="message-files">{files.map((file, index) => {
     const key = `${file.path}-${index}`;
     const result = feedback[key];
+    const lines = lineSuffix(file.lines);
     return <span key={key} className="message-file-item">
-      <button type="button" className="message-file message-file-button" title={file.path}
-        aria-label={`${text.fileOpenPreview}: ${file.path}`} onClick={() => onOpenFile?.(file.path)}>
-        <Icon name="file" /><span>{file.name}</span>
-      </button>
+      <FileActions path={absolutePath(file.path, cwd) ?? file.path} name={file.name} sessionId={sessionId}>
+        <button type="button" className="message-file message-file-button" title={file.path + lines}
+          aria-label={`${text.fileOpenPreview}: ${file.path}${lines}`} onClick={() => file.lines ? onOpenFile?.(file.path, file.lines.start) : onOpenFile?.(file.path)}>
+          <Icon name="file" /><span>{file.name}{lines}</span>
+        </button>
+      </FileActions>
       {openAllowed && onOpenDefaultFile ? <button type="button" className="file-open-default message-file-open-default" aria-label={`${text.fileOpenDefault}: ${file.path}`} title={`${text.fileOpenDefault}: ${file.path}`}
         onClick={async event => {
           event.stopPropagation();

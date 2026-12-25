@@ -26,7 +26,10 @@ import { CompactionRow } from "./CompactionRow";
 import { FileOpenButton, parseFileReference, type FileOpenResult } from "./FilePanel";
 import { isCompaction, withoutFileMentions } from "./timeline";
 import { hasVisibleText } from "../../src/model/session.ts";
+import { absolutePath, FileActions, FileLinkContext } from "./FileActions";
 import "./delegatingStatus.css";
+
+const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 
 export function ContextRing({ context, compact = false, onClick, expanded }: { context?: SessionContext; compact?: boolean; onClick?: () => void; expanded?: boolean }) {
   if (!context) return null;
@@ -139,7 +142,7 @@ function safeHref(value: string): string | undefined {
 }
 const markdownPlugins = [remarkGfm];
 function markdownComponents(onOpenFile?: (path: string, line?: number) => void,
-  onOpenDefaultFile?: (path: string) => Promise<FileOpenResult>, fileOpenAllowed = false): Components {
+  onOpenDefaultFile?: (path: string) => Promise<FileOpenResult>, fileOpenAllowed = false, sessionId?: string, cwd?: string): Components {
   return {
   a({ href, title, children }) {
     const safe = safeHref(href ?? "");
@@ -176,7 +179,9 @@ function markdownComponents(onOpenFile?: (path: string, line?: number) => void,
     if (reference && onOpenFile) {
       const button = <button type="button" className="markdown-file-reference" title={reference.path}
         aria-label={`${text.fileOpenPreview}: ${reference.path}`} onClick={() => onOpenFile(reference.path, reference.line)}><code>{children}</code></button>;
-      return onOpenDefaultFile ? <span className="markdown-file-reference-wrap">{button}<FileOpenButton path={reference.path} openAllowed={fileOpenAllowed} onOpenDefaultFile={onOpenDefaultFile} /></span> : button;
+      const link = onOpenDefaultFile ? <span className="markdown-file-reference-wrap">{button}<FileOpenButton path={reference.path} openAllowed={fileOpenAllowed} onOpenDefaultFile={onOpenDefaultFile} /></span> : button;
+      const full = /[\\/]$/.test(reference.path) ? undefined : absolutePath(reference.path, cwd);
+      return full ? <FileActions path={full} name={baseName(full)} sessionId={sessionId}>{link}</FileActions> : link;
     }
     return <code className={className}>{children}</code>;
   },
@@ -191,7 +196,11 @@ export const Markdown = memo(function Markdown({ value, onOpenFile, onOpenDefaul
   onOpenDefaultFile?: (path: string) => Promise<FileOpenResult>;
   fileOpenAllowed?: boolean;
 }) {
-  const components = useMemo(() => markdownComponents(onOpenFile, onOpenDefaultFile, fileOpenAllowed), [onOpenFile, onOpenDefaultFile, fileOpenAllowed]);
+  const { session } = useContext(TaskContext);
+  const link = useContext(FileLinkContext);
+  const sessionId = link ? link.sessionId : session?.sessionId;
+  const cwd = link ? link.cwd : session?.cwd;
+  const components = useMemo(() => markdownComponents(onOpenFile, onOpenDefaultFile, fileOpenAllowed, sessionId, cwd), [onOpenFile, onOpenDefaultFile, fileOpenAllowed, sessionId, cwd]);
   return (
     <div className="markdown">
       <ReactMarkdown remarkPlugins={markdownPlugins} components={components} urlTransform={value => safeHref(value) ?? ""}>
@@ -314,14 +323,21 @@ const PlainToolBlock = memo(function PlainToolBlock({ block, views, onLayoutChan
     typeof block.input.command === "string" && /shell|powershell|bash|exec|command/i.test(block.name);
   const input = commandOnly ? String((block.input as { command: string }).command) : pretty(block.input);
   const command = toolCommand(block) || input.replace(/\s+/g, " ");
-  const path = toolKind(block.name) === "command" ? "" : toolPath(block);
+  const kind = toolKind(block.name);
+  const path = kind === "command" ? "" : toolPath(block);
+  const { session } = useContext(TaskContext);
+  // Search and list targets are directories, and a patch passed as a string is not a path.
+  const fileInput = typeof block.input === "object" && block.input !== null &&
+    ["file_path", "filePath", "target_file"].some(key => (block.input as Record<string, unknown>)[key] === path);
+  const file = path && !/[\r\n]|[\\/]$/.test(path) && kind !== "search" && kind !== "list" && (fileInput || kind === "read" || kind === "edit")
+    ? absolutePath(path, session?.cwd) : undefined;
   function update(next: BlockViewState, reveal = false) {
     onLayoutChange(article.current!, reveal);
     views.set(block.key, next);
     setView(next);
   }
   return (
-    <article ref={article} className={`timeline-block tool-block tool-${failed ? "failed" : block.status}${compactTool(block) ? " tool-compact" : ""}`}>
+    <article ref={article} className={`timeline-block tool-block tool-${failed ? "failed" : block.status}${compactTool(block) ? " tool-compact" : ""}${file ? " has-file-actions" : ""}`}>
       <button className="block-toggle" onClick={() => update({ ...view, open: !expanded }, expanded)} aria-expanded={expanded}>
         <span className="tool-icon" aria-label={failed ? text.failed : block.status === "running" ? statusText.running : labels.completed}>
           {failed ? <Icon name="x" size={13} /> : block.status === "running" ? <Spinner size={13} /> : <Icon name="check" size={13} />}
@@ -333,6 +349,7 @@ const PlainToolBlock = memo(function PlainToolBlock({ block, views, onLayoutChan
         <span className="tool-duration">{duration(block.ts, block.endTs)}</span>
         <Timestamp ts={block.ts} />
       </button>
+      {file ? <FileActions path={file} name={baseName(file)} sessionId={session?.sessionId}>{null}</FileActions> : null}
       {expanded ? <ToolDetails block={block} view={view} onChange={update} /> : null}
     </article>
   );

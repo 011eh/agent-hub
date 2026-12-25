@@ -88,6 +88,18 @@
   .file-diff-row > code { padding-inline: 4px; }
 }
 
+/* 行选择 */
+.file-preview-line > b { cursor: pointer; }
+.file-preview-line.is-selected-line { background: var(--accent-soft); }
+.file-preview-line.is-selected-line > b { color: var(--accent-text); box-shadow: inset 3px 0 var(--accent); }
+.file-line-bar { position: sticky; bottom: 0; left: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; box-sizing: border-box; width: 100cqw; padding: 4px 8px; border-top: 1px solid var(--border-strong); background: var(--surface); box-shadow: var(--shadow-sm); font: var(--font-small) var(--font-sans); user-select: none; -webkit-user-select: none; }
+.file-line-bar > button { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-2); background: var(--surface-2); font: inherit; cursor: pointer; }
+.file-line-bar > button:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+.file-line-bar > button.file-line-add { border-color: var(--accent-ring); color: var(--accent-text); background: var(--accent-soft); }
+.file-line-bar > button:disabled { opacity: .5; cursor: default; }
+.file-line-bar > button:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 1px; }
+.file-line-feedback { color: var(--muted); }
+
 /* 普通预览行号旁的改动标记 */
 .file-preview-line > b { grid-area: 1 / 1; }
 .file-preview-line > code { grid-area: 1 / 2; }

@@ -5,7 +5,7 @@ import type { ClaudeProfile, ComposerConfiguration, ComposerJobRequest, Composer
 import { cancelJob, catalog, ControlRequestError, controlApi, createJob, retryJob, unqueueJob, useCatalog, useSessionFailures } from "./data";
 import { sameFailure, type Failure } from "../../src/model/failures.ts";
 import { useComposerConfiguration, useComposerModels } from "./composerCatalog";
-import { composerModel, conversationApiPath, defaultSettings, directoryName, draftKey, effectiveComposerSettings, inputItemToken, loadDraft, newConversationHash, permissionPreset, permissionPresets, presetSettings, rememberSettings, rememberTerminalConsent, requestSettings, rulesPolicy, sendsPrompt, storeDraftLater, terminalBusyReason, terminalNeedsConfirmation } from "./controlState";
+import { composerModel, conversationApiPath, defaultSettings, directoryName, draftKey, effectiveComposerSettings, inputItemToken, loadDraft, newConversationHash, permissionPreset, permissionPresets, presetSettings, rememberSettings, rememberTerminalConsent, requestSettings, rulesPolicy, sameDirectory, sendsPrompt, storeDraftLater, terminalBusyReason, terminalNeedsConfirmation } from "./controlState";
 import type { ComposerToken, Draft } from "./controlState";
 import { agentDisplayNames, attachmentText as a, composerText as c, controlText as t } from "./strings";
 import { KindIcon } from "./brandIcons";
@@ -20,6 +20,9 @@ import { ComposerActionStatus } from "./ComposerActionStatus";
 import { DirectoryDialog } from "./DirectoryDialog";
 import { AttachmentImage, ImageViewer, messageAttachments } from "./MessageAttachments";
 import { newClientId } from "./utils";
+import { useFileContextReceiver } from "./fileContext";
+import { lineSuffix, messageFile, type FileItem } from "../../src/model/excerpts.ts";
+import { maxExcerptChars } from "../../src/model/index.ts";
 import { ClaudeCacheNotice } from "./ClaudeCacheNotice";
 
 function message(error: unknown) {
@@ -380,6 +383,15 @@ export function Composer({ variant: variantProp, session, kind, profile, cwd, di
       startUpload(file, id, currentKey.current);
     }
   };
+  useFileContextReceiver(session?.sessionId, ({ path, name, excerpt }) => {
+    // A new conversation on a peer cannot use paths from this machine.
+    if (kind === "agy" || target || !allowed || !writable || sending || !catalog.value.controlAllowed || excerpt && excerpt.text.length > maxExcerptChars) return false;
+    const item: FileItem = { type: "file", path, name, ...(excerpt ? { excerpt } : {}) };
+    const added = draftRef.current.tokens?.some(({ item: other }) => other?.type === "file" && sameDirectory(other.path, path) &&
+      lineSuffix(messageFile(other).lines) === lineSuffix(messageFile(item).lines) && other.excerpt?.text === excerpt?.text);
+    if (!added) changeDraft(draft => ({ ...draft, tokens: [...draft.tokens ?? [], inputItemToken(item, newClientId())] }));
+    return true;
+  });
   const replaceText = (start: number, end: number, value = "") => {
     const input = textarea.current!;
     input.focus(); input.setSelectionRange(start, end);
@@ -618,7 +630,7 @@ export function Composer({ variant: variantProp, session, kind, profile, cwd, di
       {draft.tokens?.length ? <div className="attachment-strip" aria-label={a.attachments}>{draft.tokens.map(token => <div key={token.id} className={`attachment ${token.src ? "attachment-image" : "attachment-token"} ${token.error ? "attachment-error" : ""}`}>
         {token.src ? <button type="button" className="attachment-preview" aria-label={a.previewAttachment.replace("{name}", token.name)}
           onClick={() => setImagePreview(token.id)}>
-          <AttachmentImage src={token.src} alt={token.name} /></button> : <><Icon name={token.item?.type === "skill" ? "sparkles" : token.item?.type === "command" ? "terminal" : "file"} /><span className="attachment-name" title={token.item && "path" in token.item ? token.item.path : token.name}>{token.name}</span>
+          <AttachmentImage src={token.src} alt={token.name} /></button> : <><Icon name={token.item?.type === "skill" ? "sparkles" : token.item?.type === "command" ? "terminal" : "file"} /><span className="attachment-name" title={token.item?.type === "file" ? token.item.path + lineSuffix(messageFile(token.item).lines) : token.item && "path" in token.item ? token.item.path : token.name}>{token.name}</span>
           {token.size !== undefined ? <small>{token.size < 1024 ? `${token.size} B` : token.size < 1024 * 1024 ? `${(token.size / 1024).toFixed(1)} KiB` : `${(token.size / 1024 / 1024).toFixed(1)} MiB`}</small> : null}</>}
         {token.external ? <small className="attachment-source">{a.external}</small> : null}
         {token.uploading ? <span className="attachment-progress" role="status"><Spinner /><span>{a.uploading.replace("{n}", String(token.progress ?? 0))}</span></span> : null}

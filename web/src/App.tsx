@@ -496,7 +496,7 @@ function KindFilters({ value, counts, onChange }: { value: SessionKindFilter; co
   </div>;
 }
 
-function DirectoryMenu({ directory, onHide, onPin }: { directory: DirectoryGroup; onHide: (key: string) => void; onPin: (key: string) => void }) {
+function DirectoryMenu({ directory, onHide, onPin, onBrowse }: { directory: DirectoryGroup; onHide: (key: string) => void; onPin: (key: string) => void; onBrowse?: () => void }) {
   const [open, setOpen] = useState(false);
   const [above, setAbove] = useState(false);
   const container = useRef<HTMLDivElement>(null);
@@ -580,6 +580,12 @@ function DirectoryMenu({ directory, onHide, onPin }: { directory: DirectoryGroup
             setCopied(await copyText(directory.cwd!) ? text.copied : text.copyFailed);
           }}>
             {text.copyPath}
+          </button> : null}
+          {onBrowse ? <button role="menuitem" onClick={() => {
+            setOpen(false);
+            onBrowse();
+          }}>
+            {text.browseFiles}
           </button> : null}
         </div>
       ) : null}
@@ -810,7 +816,9 @@ function SessionList({
   highlighted, sources, loading, hidden, onHide, pinned, onPin, directoryFilters, recentWindowHours,
   olderAfterDays, directorySessionLimit = DIRECTORY_SESSION_LIMIT, collapseInactiveDirectories,
   onSwitchToActive, statuses, statusLabel, onNew, machineFilter, revealRequest, onRevealGroups, onResetRevealFilters, retained, onToggleFavorite, onOpenFiles,
+  onBrowse,
 }: {
+  onBrowse: (cwd: string, sessions: SessionMeta[], peer?: string) => void;
   sessions: SessionMeta[];
   completionSessions: SessionMeta[];
   sessionChildren: ChildrenMap;
@@ -1140,7 +1148,8 @@ function SessionList({
           {onNew && directory.cwd && machineAllowsNewConversation(machine) ? <button type="button" className={`directory-new-button${peer ? " is-remote" : ""}`}
             title={composerText.newInDirectory} aria-label={[composerText.newInDirectory, directory.cwd, peer && machineDisplayName(peer)].filter(Boolean).join(" · ")}
             onClick={() => onNew(directory.cwd!, peer?.name)}><Icon name="plus" /></button> : null}
-          <DirectoryMenu directory={directory} onHide={onHide} onPin={onPin} />
+          <DirectoryMenu directory={directory} onHide={onHide} onPin={onPin}
+            onBrowse={directory.cwd ? () => onBrowse(directory.cwd!, allSessions, peer?.name) : undefined} />
         </div>
         <div className="directory-body">
           {!collapsed ? sessionView.sessions.map(session => renderSession(session)) : null}
@@ -1899,6 +1908,17 @@ export default function App() {
     setDetailConnection(undefined);
     history.pushState({}, "", hash);
   };
+  // The file panel renders beside a conversation. A local directory can use the new-conversation
+  // page; a peer's working directory is only readable through one of its sessions.
+  const browseDirectory = (cwd: string, sessions: SessionMeta[], peer?: string) => {
+    const current = newConversation ? undefined : sessions.find(item => item.sessionId === selected);
+    const latest = [...sessions].sort((left, right) => timestamp(right) - timestamp(left))[0];
+    if (current) open(current.sessionId);
+    else if (!peer && state.controlAllowed) openNew(cwd);
+    else if (latest) open(latest.sessionId);
+    else return;
+    setFilePanelOpen(true);
+  };
   useEffect(() => {
     if (!openingJob) return;
     const job = state.jobs.find(value => value.id === openingJob.id);
@@ -2145,6 +2165,7 @@ export default function App() {
           <SessionList
             onToggleFavorite={id => void toggleFavorite(id)}
             onOpenFiles={id => { open(id); setFilePanelOpen(true); }}
+            onBrowse={browseDirectory}
             sessions={filteredSessions}
             completionSessions={state.sessions}
             sessionChildren={sessionChildren}

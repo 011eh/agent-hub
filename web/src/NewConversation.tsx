@@ -9,6 +9,7 @@ import { sessionRelativeTime } from "./utils";
 import { Icon } from "./icons";
 import type { ComposerToken } from "./controlState";
 import { messageAttachments, MessageFiles, MessageImages, useFileChips } from "./MessageAttachments";
+import { FileLinkContext } from "./FileActions";
 import { useUnseenCompletion } from "./completionAcknowledgment";
 import { isDelegating, type ChildrenMap } from "./delegatedActivity";
 
@@ -22,7 +23,7 @@ export function StartingConversation({ prompt, job, tokens = [], cwd, clientRequ
     <article className="timeline-block message message-user"><div className="message-main">
       <MessageImages images={attachments.images} onFailure={onImageFailure} />
       <p className="message-text">{prompt}</p>
-      <MessageFiles files={chips} />
+      <FileLinkContext.Provider value={{ cwd }}><MessageFiles files={chips} /></FileLinkContext.Provider>
     </div></article>
     {active && !job?.retry ? <div className="conversation-starting" role="status"><span className="working-indicator" aria-hidden="true"><i /><i /><i /></span>{c.starting}</div> : null}
     {job?.finalText ? <article className="timeline-block message message-assistant"><div className="message-main"><Markdown value={job.finalText} /></div></article> : null}
