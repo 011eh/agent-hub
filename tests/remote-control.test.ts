@@ -201,7 +201,8 @@ test("typed file paths for a peer retain path semantics instead of copying local
   await writeFile(path, "Do not transfer this path");
   // Both machines can use the same absolute uploads root. This UUID exists only on the peer.
   const peerOnlyPath = join(local.root, "uploads", "2026-12-05", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa-remote.png");
-  const items = [{ type: "file", path, name: "typed-local.txt" }, { type: "image", path: peerOnlyPath }];
+  const items = [{ type: "file", path, name: "typed-local.txt" }, { type: "file", path, name: "typed-local.txt", excerpt: { start: 1, end: 9, text: "x".repeat(60_000) + "\n\"quoted\"" } },
+    { type: "image", path: peerOnlyPath }];
   const response = await request(local.url, "/api/peer-conversation/jobs?machine=peer-alias", "POST", {
     kind: "codex", cwd: peer.root, prompt: "typed path", items,
   });

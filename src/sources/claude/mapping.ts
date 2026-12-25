@@ -1,7 +1,8 @@
 import type { CompactionReference, ContextCompaction, HubEvent, TaskStatus } from "../../model/index.ts";
 import { classifyUserMessage } from "./injected.ts";
-import { wholeInjection } from "../injected.ts";
+import { wholeInjection, type UserMessagePart } from "../injected.ts";
 import { hasSessionContent } from "../../model/session.ts";
+import { messageFile, splitExcerpts } from "../../model/excerpts.ts";
 import { attachments, toolAttachmentReferences } from "../attachments.ts";
 import { approvalQuestions, questionResponse, questionTool } from "../../model/questions.ts";
 
@@ -121,7 +122,7 @@ export function taskLaunch(record: RecordValue, content: unknown, kind?: "shell"
 }
 
 export function realPrompt(text: string): string {
-  return classifyUserMessage(text).filter(part => !part.injected).map(part => part.text).join("\n");
+  return classifyUserMessage(splitExcerpts(text).text).filter(part => !part.injected).map(part => part.text).join("\n");
 }
 export function userPrompt(record: RecordValue): string {
   if (record.type !== "user" || record.isSidechain === true || record.isMeta === true || record.isCompactSummary === true) return "";
@@ -137,6 +138,9 @@ export function turnPrompt(record: RecordValue): string {
   if (prompt) return prompt;
   if (record.type !== "user" || record.isSidechain === true || record.isMeta === true || record.isCompactSummary === true) return "";
   const content = object(record.message).content;
+  // A message can consist of file excerpts alone.
+  if ((typeof content === "string" ? [content] : Array.isArray(content) ? content.map(block => string(object(block).text)) : [])
+    .some(text => splitExcerpts(text).items.length)) return "file excerpt";
   const hasReportMarker = typeof content === "string" ? content.includes("A delegated hub job finished. Job id: ")
     : Array.isArray(content) && content.some(block => object(block).type === "text" && string(object(block).text).includes("A delegated hub job finished. Job id: "));
   if (!hasReportMarker) return "";
@@ -243,12 +247,17 @@ export function transcriptEvents(record: RecordValue, launches?: ReadonlyMap<str
     const block = object(value);
     const blockType = string(block.type);
     if (blockType === "text") {
-      const sourceText = string(block.text);
-      const parts = type === "user" ? classifyUserMessage(sourceText, record) : [{ text: sourceText }];
+      // Excerpt content must be removed before injected context is looked for in the text.
+      const { text: sourceText, items: excerpts } = type === "user" && record.isMeta !== true && record.isCompactSummary !== true
+        ? splitExcerpts(string(block.text)) : { text: string(block.text), items: [] };
+      const parts: UserMessagePart[] = type === "user" ? classifyUserMessage(sourceText, record) : [{ text: sourceText }];
+      if (excerpts.length && !parts.some(part => !part.injected)) parts.push({ text: "" });
+      const excerptIndex = excerpts.length ? parts.findIndex(part => !part.injected) : -1;
       return parts.flatMap((part, partIndex): { key: string; body: EventBody }[] => {
-        if (!part.text.trim() || type === "user" && parseTaskNotification(part.text)) return [];
+        const files = partIndex === excerptIndex ? { files: excerpts.map(messageFile) } : undefined;
+        if (!files && !part.text.trim() || type === "user" && parseTaskNotification(part.text)) return [];
         const suffix = partIndex === 0 ? `${index}` : `${index}:part:${partIndex}`;
-        return [{ key: `text:${suffix}`, body: { type: "message", role: type, ...part, itemId: `${string(record.uuid)}:${suffix}` } }];
+        return [{ key: `text:${suffix}`, body: { type: "message", role: type, ...part, ...files, itemId: `${string(record.uuid)}:${suffix}` } }];
       });
     }
     if (blockType === "thinking") {
@@ -276,7 +285,7 @@ export function transcriptEvents(record: RecordValue, launches?: ReadonlyMap<str
     const media = attachments(content, full);
     if (media.images || media.files) {
       const first = events.find(event => event.body.type === "message" && !event.body.injected);
-      if (first) Object.assign(first.body, media);
+      if (first?.body.type === "message") Object.assign(first.body, media, media.files ? { files: [...first.body.files ?? [], ...media.files] } : {});
       else events.unshift({ key: "attachments", body: { type: "message", role: "user", text: "", itemId: `${string(record.uuid)}:attachments`, ...media } });
     }
   }

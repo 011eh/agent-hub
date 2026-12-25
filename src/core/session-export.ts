@@ -1,4 +1,5 @@
 import type { ApprovalQuestion, HubEvent, QuestionResponse, SessionMeta } from "../model/index.ts";
+import { lineSuffix } from "../model/excerpts.ts";
 import { isCodexToolCallText } from "../model/tool-call-text.ts";
 
 export type ExportContent = "full" | "messages" | "compact";
@@ -102,7 +103,7 @@ export function formatExportEvent(event: HubEvent, compact = false): string {
     case "message": {
       const refs = [
         ...(event.images ?? []).map(image => `- Image: ${/^data:/i.test(image.src) ? "[Embedded image]" : image.src}`),
-        ...(event.files ?? []).map(file => `- File: ${withoutInlineMedia(file.name)} (${/^data:/i.test(file.path) ? "[Embedded attachment]" : file.path})`),
+        ...(event.files ?? []).map(file => `- File: ${withoutInlineMedia(file.name)}${lineSuffix(file.lines)} (${/^data:/i.test(file.path) ? "[Embedded attachment]" : file.path})`),
       ];
       if (compact) {
         const label = event.role === "user" ? "U" : event.role === "assistant" ? "A" : event.role[0]!.toUpperCase();

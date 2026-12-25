@@ -200,7 +200,7 @@ export type HubEvent = {
   ts: string;
   raw?: unknown;
 } & (
-  | { type: "message"; role: "user" | "assistant" | "system"; text: string; itemId?: string; injected?: InjectedContext; images?: { src: string }[]; files?: { name: string; path: string }[]; questions?: ApprovalQuestion[]; delivery?: "async"; mergedInputs?: string[] }
+  | { type: "message"; role: "user" | "assistant" | "system"; text: string; itemId?: string; injected?: InjectedContext; images?: { src: string }[]; files?: { name: string; path: string; lines?: { start: number; end: number } }[]; questions?: ApprovalQuestion[]; delivery?: "async"; mergedInputs?: string[] }
   | { type: "subagent_message"; sender: string; recipient: string; messageType?: string; text: string; encrypted?: boolean; itemId?: string }
   | { type: "message_delta"; itemId: string; text: string }
   | { type: "reasoning"; text: string; itemId?: string }
@@ -347,7 +347,10 @@ export interface TerminalState {
   holder?: "terminal" | "app-server" | "other";
   codexSource?: "cli" | "exec" | "subagent";
 }
-export type InputItem = { type: "image"; path: string } | { type: "file"; path: string; name: string } | { type: "skill"; name: string; path: string } | { type: "command"; name: string };
+/** A 1-based inclusive line range of a file, with the text of those lines as the user selected them. */
+export interface FileExcerpt { start: number; end: number; text: string }
+export const maxExcerptChars = 64 * 1024;
+export type InputItem = { type: "image"; path: string } | { type: "file"; path: string; name: string; excerpt?: FileExcerpt } |{ type: "skill"; name: string; path: string } | { type: "command"; name: string };
 export interface ControlSettings {
   model?: string | null;
   effort?: string | null;

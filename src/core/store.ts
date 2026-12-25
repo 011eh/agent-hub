@@ -5,6 +5,7 @@ import { setImmediate } from "node:timers/promises";
 import type { AgentSource, HubEvent, Job, JobState, Page, SessionMeta, SessionStatus, SourceSettings, TaskSubscription, UncollectedCodexResult } from "../model/index.ts";
 import { McpSessionUsage, log } from "./observability.ts";
 import { controlSettings, prefixedPrompt } from "./inputs.ts";
+import { messageFile } from "../model/excerpts.ts";
 import { publicSession } from "../model/tasks.ts";
 import { storedSubagentMessage } from "../model/subagent-messages.ts";
 
@@ -803,7 +804,10 @@ export class HubStore {
       if (!items.length) continue;
       const prompt = members.map(member => member.prompt).join("\n\n");
       if (event.text !== prompt && event.text !== prefixedPrompt(prompt, items, job.kind === "claude")) continue;
-      event.files ??= items.filter(item => item.type === "file").map(item => ({ name: item.name, path: item.path }));
+      const files = items.filter(item => item.type === "file").map(messageFile);
+      // Transcripts can carry the excerpts without the whole files sent alongside them.
+      if (!event.files || event.files.every(file => file.lines && files.some(sent => sent.path === file.path &&
+        sent.lines?.start === file.lines!.start && sent.lines.end === file.lines!.end))) event.files = files;
       event.images ??= items.filter(item => item.type === "image").map(item => ({ src: item.path }));
       break;
     }

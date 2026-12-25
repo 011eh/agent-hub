@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { ContextCompaction, HubEvent, SessionStatus } from "../../model/index.ts";
 import { classifyUserMessage } from "./injected.ts";
 import { codexFileBlock } from "../../core/inputs.ts";
+import { lineSuffix, messageFile, splitExcerpts } from "../../model/excerpts.ts";
 import { wholeInjection } from "../injected.ts";
 import { attachments, toolAttachmentReferences } from "../attachments.ts";
 import { agentStatus, itemTasks, type TaskItem } from "./tasks.ts";
@@ -34,7 +35,7 @@ export function threadSpawn(source: unknown): JsonObject {
 }
 
 export function realPrompt(value: string): string {
-  return classifyUserMessage(value.replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, "").replace(codexFileBlock, "")).filter(part => !part.injected).map(part => part.text).join("\n");
+  return classifyUserMessage(splitExcerpts(value).text.replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, "").replace(codexFileBlock, "")).filter(part => !part.injected).map(part => part.text).join("\n");
 }
 export function storedEvent(event: HubEvent): HubEvent {
   event = storedSubagentMessage(event);
@@ -188,8 +189,10 @@ export function mapItem(value: unknown, completed: boolean, full = false): Mappe
     if (role === "user") {
       // response_item wraps each image in `<image ...>` / `</image>` text blocks; UserMessage carries only the typed
       // text. Drop the wrappers so both copies share a text digest and dedupe by turn.
-      const content = contentText(Array.isArray(raw) ? raw.filter(block => !imageWrapper(block)) : raw).replace(codexFileBlock, "").trimEnd();
+      const { text: source, items: excerpts } = splitExcerpts(contentText(Array.isArray(raw) ? raw.filter(block => !imageWrapper(block)) : raw));
+      const content = source.replace(codexFileBlock, "").trimEnd();
       const media = attachments(item.content ?? item.message, full);
+      if (excerpts.length) media.files = [...media.files ?? [], ...excerpts.map(messageFile)];
       const parts = classifyUserMessage(content);
       if ((media.images || media.files) && !parts.some(part => !part.injected)) parts.push({ text: "" });
       const attachmentIndex = Math.max(0, parts.findIndex(part => !part.injected));
@@ -293,7 +296,9 @@ export function withTurn(events: MappedEvent[], turnId: string): MappedEvent[] {
     if (event.body.type === "message" && event.body.role === "user") {
       // Codex's normalized UserMessage can have a different ID from response_item.
       const part = index ? `:part:${index}` : "";
-      event.aliases.push(`message:user:${turnId}:${digest(event.body.text)}${part}`);
+      // Both copies carry the excerpts, which can be all that distinguishes two messages of a turn.
+      const excerpts = event.body.files?.filter(file => file.lines).map(file => `\n${file.path}${lineSuffix(file.lines)}`).join("") ?? "";
+      event.aliases.push(`message:user:${turnId}:${digest(event.body.text + excerpts)}${part}`);
     }
   }
   return events;

@@ -1,5 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { getEventListeners } from "node:events";
 import { hostname } from "node:os";
@@ -488,6 +489,9 @@ test("MCP dispatch, get_job and cancel_job use the shared job runner", async t =
   const followup = await call(client, "dispatch", { sessionId: found.sessionId, prompt: "next" });
   assert.equal(followup.sessionId, found.sessionId);
   assert.equal(followup.state, "queued");
+  const items = [{ type: "file", path: join(process.cwd(), "source.ts"), name: "source.ts", excerpt: { start: 2, end: 3, text: "two\nthree" } }];
+  const excerpt = await call(client, "dispatch", { sessionId: found.sessionId, prompt: "excerpt", items });
+  assert.deepEqual(server.jobs.get(excerpt.id)?.items, items);
   const cancelled = await call(client, "cancel_job", { id: job.id });
   assert.equal(cancelled.state, "cancelled");
   assert.equal(cancelled.exitCode, 130);

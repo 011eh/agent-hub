@@ -5,7 +5,7 @@ type EventBody = HubEvent extends infer Event ? Event extends HubEvent ? Omit<Ev
 /** 对于带有命令或技能项的消息，agent 实际收到并因此记录下来的文本。 */
 export function prefixedPrompt(text: string, items: InputItem[] = [], claude = false): string {
   const prefixes = items.filter(item => item.type === "command" || claude && item.type === "skill").map(item => `/${"name" in item ? item.name.replace(/^\//, "") : ""}`);
-  const files = claude ? items.filter(item => item.type === "file").map(item => `@${"path" in item ? item.path : ""}`) : [];
+  const files = claude ? items.filter(item => item.type === "file" && !item.excerpt).map(item => `@${"path" in item ? item.path : ""}`) : [];
   return [...prefixes, text, ...files].filter(Boolean).join("\n");
 }
 

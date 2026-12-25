@@ -273,11 +273,12 @@ test("peer session control is forwarded and fails with 503 when the peer is not 
   assert.equal((await post("/api/jobs", { sessionId, prompt: "follow up" })).status, 503);
 });
 
-test("control bodies require JSON, obey the 64 KiB limit and reject invalid inputs", async t => {
+test("control bodies require JSON, obey the size limits and reject invalid inputs", async t => {
   const { url, post } = await fixture(t);
   assert.equal((await fetch(`${url}/api/jobs`, { method: "POST", body: "{}" })).status, 415);
   assert.equal((await fetch(`${url}/api/jobs`, { method: "POST", headers: { "content-type": "application/json" }, body: "{" })).status, 400);
-  assert.equal((await post("/api/jobs", { kind: "codex", cwd: process.cwd(), prompt: "x".repeat(65536) })).status, 413);
+  assert.equal((await post("/api/jobs", { kind: "codex", cwd: process.cwd(), prompt: "x".repeat(1024 * 1024) })).status, 413);
+  assert.equal((await post(`/api/sessions/${encodeURIComponent("local:codex:missing")}/approvals`, { padding: "x".repeat(65536) })).status, 413);
   for (const body of [null, [], {}, { kind: "unknown", cwd: "x", prompt: "x" }, { kind: { toString: "x" }, cwd: "x", prompt: "x" }, { kind: "codex", prompt: "x" }]) assert.equal((await post("/api/jobs", body)).status, 400);
   assert.equal((await post("/api/jobs", { kind: "claude", cwd: process.cwd(), prompt: "x" })).status, 503);
 });

@@ -1,6 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { extname, isAbsolute } from "node:path";
-import { ControlError, type ControlSettings, type InputItem } from "../model/index.ts";
+import { ControlError, maxExcerptChars, type ControlSettings, type InputItem } from "../model/index.ts";
+import { excerptBlocks } from "../model/excerpts.ts";
 import { prefixedPrompt } from "../model/session.ts";
 
 export const controlSettingKeys = ["approvalPolicy", "sandbox", "model", "effort", "permissionMode", "profile"] as const;
@@ -23,6 +24,11 @@ export function validateItems(value: unknown): InputItem[] | undefined {
     if (!item || typeof item !== "object" || Array.isArray(item) || !["image", "file", "skill", "command"].includes(item.type)) throw new ControlError("invalid", "Invalid input item");
     if (item.type !== "command" && (typeof item.path !== "string" || !isAbsolute(item.path))) throw new ControlError("invalid", "Item paths must be absolute");
     if (item.type !== "image" && (typeof item.name !== "string" || !item.name.trim() || /[\r\n]/.test(item.name))) throw new ControlError("invalid", "Item name is required");
+    if (item.excerpt !== undefined) {
+      const { start, end, text } = item.excerpt ?? {};
+      if (item.type !== "file" || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start) throw new ControlError("invalid", "File excerpt requires a valid line range");
+      if (typeof text !== "string" || text.length > maxExcerptChars) throw new ControlError("invalid", `File excerpt text must be at most ${maxExcerptChars} characters`);
+    }
   }
   return structuredClone(value) as InputItem[];
 }
@@ -31,8 +37,9 @@ export { prefixedPrompt };
 
 export async function claudeInput(text: string, items: InputItem[] = []): Promise<string | unknown[]> {
   let prompt = prefixedPrompt(text, items, true);
+  const withExcerpts = () => [prompt, ...excerptBlocks(prompt, items)].filter(Boolean).join("\n");
   const images = items.filter(item => item.type === "image");
-  if (!images.length) return prompt;
+  if (!images.length) return withExcerpts();
   const blocks: unknown[] = [];
   let imageBytes = 0;
   for (const image of images) {
@@ -53,6 +60,7 @@ export async function claudeInput(text: string, items: InputItem[] = []): Promis
       throw new ControlError("invalid", "Cannot read image attachment");
     }
   }
+  prompt = withExcerpts();
   if (prompt) blocks.push({ type: "text", text: prompt });
   return blocks;
 }
@@ -63,13 +71,13 @@ export const codexFileBlock = /<agenthub_attached_files>\n[\s\S]*?\n<\/agenthub_
 
 export function codexInput(text: string, items: InputItem[] = []): unknown[] {
   const prompt = prefixedPrompt(text, items);
-  const files = items.flatMap(item => item.type === "file" ? [item.path] : []);
+  const files = items.flatMap(item => item.type === "file" && !item.excerpt ? [item.path] : []);
   const fileText = files.length ? `<agenthub_attached_files>\n${files.join("\n")}\n</agenthub_attached_files>` : "";
   return [
-    ...[prompt, fileText].filter(Boolean).map(value => ({ type: "text", text: value, text_elements: [] })),
+    ...[prompt, fileText, ...excerptBlocks(prompt, items)].filter(Boolean).map(value => ({ type: "text", text: value, text_elements: [] })),
     ...items.flatMap((item): unknown[] => {
       if (item.type === "image") return [{ type: "localImage", path: item.path }];
-      if (item.type === "file") return [{ type: "mention", name: item.name, path: item.path }];
+      if (item.type === "file") return item.excerpt ? [] : [{ type: "mention", name: item.name, path: item.path }];
       if (item.type === "skill") return [{ type: "skill", name: item.name, path: item.path }];
       return [];
     }),

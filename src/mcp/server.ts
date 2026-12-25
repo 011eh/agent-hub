@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { HubTools, truncate, localizeTimestamps, MAX_TEXT } from "./tools.ts";
 import type { HubAggregator, McpCaller } from "../core/aggregator.ts";
+import { maxExcerptChars } from "../model/index.ts";
 
 export const mcpToolDescriptions = {
   list_sessions: "Find sessions, newest first. Query matches title, directory or id. Compact mode omits cwd and healthy machines.",
@@ -56,7 +57,8 @@ export function createMcpServer(hub: HubAggregator, requestSignal: AbortSignal):
       interrupt: z.boolean().optional().describe("Default false. See dispatch guidance before enabling."),
       items: z.array(z.discriminatedUnion("type", [
         z.object({ type: z.literal("image"), path: z.string() }),
-        z.object({ type: z.literal("file"), path: z.string(), name: z.string() }),
+        z.object({ type: z.literal("file"), path: z.string(), name: z.string(),
+          excerpt: z.object({ start: z.number().int().min(1), end: z.number().int().min(1), text: z.string().max(maxExcerptChars) }).optional().describe("Send only these lines (1-based, inclusive) instead of the file.") }),
         z.object({ type: z.literal("skill"), name: z.string(), path: z.string() }),
         z.object({ type: z.literal("command"), name: z.string() }),
       ])).optional(),

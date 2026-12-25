@@ -45,6 +45,8 @@ const previewImageMime: Record<string, string> = {
   ".svg": "image/svg+xml", ".bmp": "image/bmp",
 };
 const imagePreviewLimit = 20 * 1024 * 1024;
+/** Prompts can carry file excerpts of up to 64 Ki characters each. */
+const promptBodyLimit = 1024 * 1024;
 
 function insideDirectory(path: string, cwd: string): boolean {
   const child = relative(cwd, path);
@@ -460,11 +462,11 @@ export class HubHttpServer {
       else json(res, this.jobs.get(id));
     } else if (edit) {
       const id = decodeURIComponent(job[1]!);
-      const body = await readJson(req);
+      const body = await readJson(req, false, promptBodyLimit);
       if (this.hub.ownsPeerJob(id)) this.writePeerResponse(res, await this.hub.forwardJob(id, "", "PATCH", body));
       else json(res, this.jobs.edit(id, body));
     } else if (!read && collection) {
-      const body = await readJson(req);
+      const body = await readJson(req, false, promptBodyLimit);
       if (body && typeof body === "object" && "sessionId" in body && typeof body.sessionId === "string" && this.hub.isPeerSession(body.sessionId)) {
         this.writePeerResponse(res, await this.hub.forwardSession(body.sessionId, "/api/jobs", "POST", body));
       } else json(res, await this.jobs.dispatchChecked(body), 201);
@@ -475,7 +477,7 @@ export class HubHttpServer {
       else if (job[2] === "retry") json(res, this.jobs.retry(id));
       else json(res, job[2] === "unqueue" ? await this.jobs.unqueue(id) : await this.jobs.cancel(id));
     } else if (!read && session) {
-      const body = await readJson(req, session[2] !== "approvals" && session[2] !== "steer");
+      const body = await readJson(req, session[2] !== "approvals" && session[2] !== "steer", session[2] === "steer" ? promptBodyLimit : undefined);
       const id = decodeURIComponent(session[1]!);
       if (this.hub.isPeerSession(id)) {
         this.writePeerResponse(res, await this.hub.forwardSession(id, `/api/sessions/{sessionId}/${session[2]}`, "POST", body));
@@ -537,7 +539,7 @@ export class HubHttpServer {
     if (read ? req.method !== "GET" && req.method !== "HEAD" : req.method !== "POST") throw new RequestError(405, "Method not allowed");
     const machine = url.searchParams.get("machine");
     if (!machine || url.searchParams.has("sessionId")) throw new RequestError(400, "A peer machine is required when starting a new conversation");
-    const body = read ? undefined : await readJson(req);
+    const body = read ? undefined : await readJson(req, false, path === "jobs" ? promptBodyLimit : undefined);
     if (path === "jobs" && body && typeof body === "object" && "sessionId" in body) throw new RequestError(400, "Use the existing session endpoint for a follow-up");
     url.searchParams.delete("machine");
     this.writePeerResponse(res, await this.peers.forwardNewConversation(machine, `/api/${path}${read ? url.search : ""}`, req.method!, body));
